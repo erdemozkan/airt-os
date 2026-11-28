@@ -176,31 +176,43 @@ fn model_llama_3_2_1b_instruct_q4_k_m() {
 
 /// A batch gives the same scores as its tokens one at a time: each token
 /// attends to the same positions and every product is computed the same way.
+/// On the integer kernels that is exact: the multi-input kernels add up each
+/// input's products in the single-input kernel's order.
 #[test]
 fn a_batch_matches_one_token_at_a_time() {
-    let Some(model) = model() else { return };
+    let Some(mut model) = model() else { return };
     let (tokens, _) = reference(BATCHED);
     let tokens = &tokens[..40];
     let v = model.cfg.n_vocab;
-    let mut one = Engine::with_threads(&model, TEST_THREADS);
-    let mut kv1 = VecKv::new(&model);
-    let mut want = Vec::new();
-    for (pos, &t) in tokens.iter().enumerate() {
-        one.forward(&model, &mut kv1, t, pos, true);
-        want.extend_from_slice(&one.logits);
+    for kernel in Kernel::ALL.into_iter().filter(|k| k.available()) {
+        model.kernel = kernel;
+        let mut one = Engine::with_threads(&model, TEST_THREADS);
+        let mut kv1 = VecKv::new(&model);
+        let mut want = Vec::new();
+        for (pos, &t) in tokens.iter().enumerate() {
+            one.forward(&model, &mut kv1, t, pos, true);
+            want.extend_from_slice(&one.logits);
+        }
+        // A prompt in batches of uneven size (whole tiles of four inputs and
+        // every remainder), scores after every token.
+        let mut batch = Engine::with_threads(&model, TEST_THREADS);
+        let mut kv2 = VecKv::new(&model);
+        let mut got = Vec::new();
+        let mut pos = 0;
+        for len in [1, 5, 6, 9, 19] {
+            batch.forward_batch(&model, &mut kv2, &tokens[pos..pos + len], pos, Logits::All);
+            got.extend_from_slice(&batch.logits_all);
+            pos += len;
+        }
+        assert_eq!(pos, tokens.len());
+        assert_eq!(got.len(), want.len());
+        if kernel == Kernel::Float {
+            let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(worst < 1e-3, "{kernel}: largest logit difference {worst}");
+        } else {
+            let differ = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            assert!(differ == 0, "{kernel}: {differ} of {} logits differ between the batch and one token at a time", got.len());
+        }
+        assert_eq!(batch.logits, want[(tokens.len() - 1) * v..], "{kernel}");
     }
-    // A prompt in three batches of uneven size, scores after every token.
-    let mut batch = Engine::with_threads(&model, TEST_THREADS);
-    let mut kv2 = VecKv::new(&model);
-    let mut got = Vec::new();
-    let mut pos = 0;
-    for len in [1, 16, 23] {
-        batch.forward_batch(&model, &mut kv2, &tokens[pos..pos + len], pos, Logits::All);
-        got.extend_from_slice(&batch.logits_all);
-        pos += len;
-    }
-    assert_eq!(got.len(), want.len());
-    let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-    assert!(worst < 1e-3, "largest logit difference {worst}");
-    assert_eq!(batch.logits, want[(tokens.len() - 1) * v..]);
 }

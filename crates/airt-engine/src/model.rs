@@ -11,7 +11,7 @@
 use crate::gguf::{GgufError, GgufHeader, GgufValue};
 pub use crate::blocks::DType;
 use crate::blocks::dequant_block;
-use crate::quant::{self, f16_scale, Kernel, Q8Vec, Q8_BLOCK_BYTES, QK as Q8_BLOCK};
+use crate::quant::{self, f16_scale, Kernel, Q8Batch, Q8Vec, Q8_BLOCK_BYTES, QK as Q8_BLOCK};
 use crate::kvcache::{KvFormat, KvLayout};
 use crate::pool::{Pool, SyncPtr};
 use crate::weights::Weights;
@@ -339,7 +339,7 @@ impl Model {
     /// `quantizes()` is true; it is only read for quantized matrices.
     pub fn matvec_q(&self, m: &Mat, x: &[f32], qx: &Q8Vec, y: &mut [f32]) {
         self.check(m, x, std::slice::from_ref(qx), 1, y.len());
-        self.rows_into(m, 0, m.rows, x, std::slice::from_ref(qx), 1, y.as_mut_ptr());
+        self.rows_into(m, 0, m.rows, x, std::slice::from_ref(qx), None, 1, y.as_mut_ptr());
     }
 
     /// Several products with the same input; see `matmuls`.
@@ -353,16 +353,20 @@ impl Model {
     /// `pool`'s threads in small chunks from a common counter, so faster
     /// cores take more; each weight row is read once for all `n` inputs, which
     /// is what makes a batch of tokens cheaper than one token at a time when
-    /// memory is the limit. Each output is computed whole by one thread, so
-    /// the result does not depend on the number of threads.
+    /// memory is the limit; with quantized inputs each block of weights is
+    /// also decoded once per four inputs (`Q8Batch`). Each output is computed
+    /// whole by one thread, in the same order as for a single input, so the
+    /// result depends neither on the number of threads nor on the batch.
     pub fn matmuls(&self, pool: &Pool, jobs: &mut [(&Mat, &mut [f32])], xs: &[f32], qxs: &[Q8Vec], n: usize) {
         for (m, y) in jobs.iter() {
             self.check(m, xs, qxs, n, y.len());
         }
+        let batch = (n > 1 && self.quantizes() && jobs.iter().any(|(m, _)| m.dtype.is_quantized())).then(|| Q8Batch::new(qxs));
+        let batch = batch.as_ref();
         let threads = pool.threads();
         if threads == 1 {
             for (m, y) in jobs.iter_mut() {
-                self.rows_into(m, 0, m.rows, xs, qxs, n, y.as_mut_ptr());
+                self.rows_into(m, 0, m.rows, xs, qxs, batch, n, y.as_mut_ptr());
             }
             return;
         }
@@ -389,7 +393,7 @@ impl Model {
             let (m, (rows, first)) = (mats[j].unwrap(), plan[j]);
             let start = (c - first) * rows;
             let end = (start + rows).min(m.rows);
-            self.rows_into(m, start, end - start, xs, qxs, n, outs[j].get());
+            self.rows_into(m, start, end - start, xs, qxs, batch, n, outs[j].get());
         });
     }
 
@@ -402,11 +406,17 @@ impl Model {
 
     /// Rows `first .. first + count` of `m` times each of the `n` inputs, into
     /// `out` (n rows of `m.rows`). Callers hand out disjoint row ranges.
+    /// `batch` (the quantized inputs in tiles) is used for quantized matrices.
     #[allow(clippy::too_many_arguments)]
-    fn rows_into(&self, m: &Mat, first: usize, count: usize, xs: &[f32], qxs: &[Q8Vec], n: usize, out: *mut f32) {
+    fn rows_into(&self, m: &Mat, first: usize, count: usize, xs: &[f32], qxs: &[Q8Vec], batch: Option<&Q8Batch>, n: usize, out: *mut f32) {
         let quant = m.dtype.is_quantized() && self.quantizes();
         for r in first..first + count {
             let row = self.row_bytes(m, r);
+            if let Some(batch) = batch.filter(|_| quant) {
+                // SAFETY: as below.
+                batch.dot_row(self.kernel, m.dtype, row, |t, v| unsafe { *out.add(t * m.rows + r) = v });
+                continue;
+            }
             for t in 0..n {
                 let v = if quant { quant::dot_row(self.kernel, m.dtype, row, &qxs[t]) } else { self.dot_row(m, r, &xs[t * m.cols..(t + 1) * m.cols]) };
                 // SAFETY: row r of input t is written by this call only (see

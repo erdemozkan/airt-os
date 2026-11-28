@@ -10,9 +10,17 @@
 //! (nibbles, plus high bits for Q5 and Q6), multiplied with the input bytes in
 //! integers, and scaled per block: for a block with scale d (and min m),
 //! `sum = dx * (d * Σ q*qx + m * Σ qx)`.
+//!
+//! Each format also has a four-input version (`dot_row_x4`, for batches):
+//! a block is decoded once, multiplied with four inputs' blocks (`dot4`,
+//! `dot2x4`: lane t holds input t's integer sum), and scaled in the four lanes
+//! of `I4`/`F4` with the single-input function's float operations in its
+//! order, so each input's result is the same to the bit. The lanes are
+//! vectors on `dotprod`, `avx2` and `simd128`, and arrays of scalars on
+//! `scalar` and `neon` (whose floats stay out of vector registers for kwemu).
 
 use crate::blocks::DType;
-use crate::quant::{f16_scale, Kernel, Q8Vec, QK};
+use crate::quant::{f16_scale, Kernel, Q8Vec, Q8x4, QK};
 
 /// Byte k of `BITS_10[b]` is 0x10 when bit k of b is set: a Q5 block's 32 high
 /// bits become 32 bytes with four lookups.
@@ -93,7 +101,92 @@ pub fn dot_row(kernel: Kernel, dtype: DType, row: &[u8], x: &Q8Vec) -> f32 {
     }
 }
 
+/// `dot_row` for the four inputs of `x` at once: each block of weights is
+/// decoded once, multiplied with the four inputs' blocks in integers, and the
+/// four sums are scaled and added in the lanes of `I4` and `F4` (vectors, or
+/// arrays of scalars on `scalar` and `neon`), each lane with the same
+/// operations in the same order as `dot_row`, so that every input's result is
+/// the same to the bit.
+pub fn dot_row_x4(kernel: Kernel, dtype: DType, row: &[u8], x: &Q8x4) -> [f32; 4] {
+    let n = x.blocks();
+    let blocks = n * QK / dtype.block_values();
+    assert!(
+        dtype.is_quantized() && dtype != DType::Q8_0 && (n * QK) % dtype.block_values() == 0
+            && row.len() == blocks * dtype.block_bytes() && x.holds(n),
+        "simd::dot_row_x4: {dtype} row of {} bytes against {} values",
+        row.len(),
+        n * QK
+    );
+    // SAFETY: lengths checked above; the caller picked an available kernel.
+    unsafe {
+        match kernel {
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Neon => neon::dot_row_x4(dtype, row, x),
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Dotprod => dotprod::dot_row_x4(dtype, row, x),
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2 => avx2::dot_row_x4(dtype, row, x),
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            Kernel::Simd128 => simd128::dot_row_x4(dtype, row, x),
+            _ => scalar::dot_row_x4(dtype, row, x),
+        }
+    }
+}
+
+/// Four lanes as arrays, scaled in scalar floats: for `scalar`, and for
+/// `neon`, which keeps floating point out of vectors (slow under kwemu).
+mod lanes {
+    pub(super) type I4 = [i32; 4];
+    pub(super) type F4 = [f32; 4];
+
+    #[inline(always)]
+    pub(super) fn imul(a: I4, c: i32) -> I4 {
+        a.map(|v| v * c)
+    }
+    #[inline(always)]
+    pub(super) fn iadd(a: I4, b: I4) -> I4 {
+        core::array::from_fn(|i| a[i] + b[i])
+    }
+    #[inline(always)]
+    pub(super) unsafe fn ild(p: *const i32) -> I4 {
+        (p as *const I4).read_unaligned()
+    }
+    #[inline(always)]
+    pub(super) unsafe fn fld(p: *const f32) -> F4 {
+        (p as *const F4).read_unaligned()
+    }
+    #[inline(always)]
+    pub(super) fn fzero() -> F4 {
+        [0.0; 4]
+    }
+    #[inline(always)]
+    pub(super) fn cvt(a: I4) -> F4 {
+        a.map(|v| v as f32)
+    }
+    #[inline(always)]
+    pub(super) fn fmul(a: F4, b: F4) -> F4 {
+        core::array::from_fn(|i| a[i] * b[i])
+    }
+    #[inline(always)]
+    pub(super) fn fmuls(a: F4, c: f32) -> F4 {
+        a.map(|v| v * c)
+    }
+    #[inline(always)]
+    pub(super) fn fadd(a: F4, b: F4) -> F4 {
+        core::array::from_fn(|i| a[i] + b[i])
+    }
+    #[inline(always)]
+    pub(super) fn fsub(a: F4, b: F4) -> F4 {
+        core::array::from_fn(|i| a[i] - b[i])
+    }
+    #[inline(always)]
+    pub(super) fn fout(a: F4) -> [f32; 4] {
+        a
+    }
+}
+
 mod scalar {
+    use super::lanes::*;
     use super::*;
 
     macro_rules! kernel {
@@ -145,6 +238,21 @@ mod scalar {
     fn dot2(w: V, x: V) -> (i32, i32) {
         let half = |r: core::ops::Range<usize>| r.map(|i| (w[i] as i8 as i32) * (x[i] as i8 as i32)).sum();
         (half(0..16), half(16..32))
+    }
+    /// `dot` of `w` with the 32 bytes at `off` of each of four inputs
+    /// (written out: through a closure, LLVM stops inlining `dot` and
+    /// vectorizing it).
+    #[inline(always)]
+    unsafe fn dot4(w: V, x: &[*const u8; 4], off: usize) -> I4 {
+        [dot(w, ld(x[0].add(off))), dot(w, ld(x[1].add(off))), dot(w, ld(x[2].add(off))), dot(w, ld(x[3].add(off)))]
+    }
+    #[inline(always)]
+    unsafe fn dot2x4(w: V, x: &[*const u8; 4], off: usize) -> (I4, I4) {
+        let (a0, b0) = dot2(w, ld(x[0].add(off)));
+        let (a1, b1) = dot2(w, ld(x[1].add(off)));
+        let (a2, b2) = dot2(w, ld(x[2].add(off)));
+        let (a3, b3) = dot2(w, ld(x[3].add(off)));
+        ([a0, a1, a2, a3], [b0, b1, b2, b3])
     }
 
     include!("dots.rs");
@@ -217,6 +325,7 @@ mod neon_ops {
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
+    use super::lanes::*;
     use super::neon_ops::*;
     use super::*;
 
@@ -273,6 +382,61 @@ mod neon {
             );
             (s0, s1)
         }
+
+        /// `dot` of `w` with four inputs, the four reductions done together
+        /// (`quant::neon::sum4`: SADDL, SADDL2, ADD, then ADDP).
+        #[inline]
+        unsafe fn dot4(w: V, x: &[*const u8; 4], off: usize) -> I4 {
+            let (mut lo, mut hi) = ([vdupq_n_s16(0); 4], [vdupq_n_s16(0); 4]);
+            for t in 0..4 {
+                let xv = ld(x[t].add(off));
+                lo[t] = pairs(w.0, xv.0);
+                hi[t] = pairs(w.1, xv.1);
+            }
+            core::mem::transmute::<int32x4_t, I4>(crate::quant::neon::sum4(lo, hi))
+        }
+
+        /// The two halves of `dot4` apart, each widened with a zero vector
+        /// (as `dot2` does).
+        #[inline]
+        unsafe fn dot2x4(w: V, x: &[*const u8; 4], off: usize) -> (I4, I4) {
+            let (mut lo, mut hi) = ([vdupq_n_s16(0); 4], [vdupq_n_s16(0); 4]);
+            for t in 0..4 {
+                let xv = ld(x[t].add(off));
+                lo[t] = pairs(w.0, xv.0);
+                hi[t] = pairs(w.1, xv.1);
+            }
+            let z = [vdupq_n_s16(0); 4];
+            (
+                core::mem::transmute::<int32x4_t, I4>(crate::quant::neon::sum4(lo, z)),
+                core::mem::transmute::<int32x4_t, I4>(crate::quant::neon::sum4(hi, z)),
+            )
+        }
+    }
+
+    // The float lanes as in `lanes`, each result passed through `scalar_f32`:
+    // LLVM would otherwise gather the four lanes' arithmetic into vector
+    // instructions, which kwemu runs slowly (this is the kernel that runs
+    // under kwemu).
+    #[inline(always)]
+    fn cvt(a: I4) -> F4 {
+        crate::quant::neon::scalar_f32(lanes::cvt(a))
+    }
+    #[inline(always)]
+    fn fmul(a: F4, b: F4) -> F4 {
+        crate::quant::neon::scalar_f32(lanes::fmul(a, b))
+    }
+    #[inline(always)]
+    fn fmuls(a: F4, c: f32) -> F4 {
+        crate::quant::neon::scalar_f32(lanes::fmuls(a, c))
+    }
+    #[inline(always)]
+    fn fadd(a: F4, b: F4) -> F4 {
+        crate::quant::neon::scalar_f32(lanes::fadd(a, b))
+    }
+    #[inline(always)]
+    fn fsub(a: F4, b: F4) -> F4 {
+        crate::quant::neon::scalar_f32(lanes::fsub(a, b))
     }
 
     include!("dots.rs");
@@ -286,6 +450,9 @@ mod dotprod {
     macro_rules! kernel {
         ($($item:item)*) => { $( #[target_feature(enable = "neon,dotprod")] $item )* };
     }
+
+    type I4 = int32x4_t;
+    type F4 = float32x4_t;
 
     kernel! {
         /// Four groups of four byte products added to each lane (SDOT).
@@ -309,6 +476,71 @@ mod dotprod {
         unsafe fn dot2(w: V, x: V) -> (i32, i32) {
             (vaddvq_s32(sdot(vdupq_n_s32(0), w.0, x.0)), vaddvq_s32(sdot(vdupq_n_s32(0), w.1, x.1)))
         }
+
+        /// Lane t: the sum of the lanes of `v[t]` (pairwise adds).
+        #[inline]
+        unsafe fn sum4(v: [int32x4_t; 4]) -> I4 {
+            vpaddq_s32(vpaddq_s32(v[0], v[1]), vpaddq_s32(v[2], v[3]))
+        }
+        #[inline]
+        unsafe fn dot4(w: V, x: &[*const u8; 4], off: usize) -> I4 {
+            sum4(core::array::from_fn(|t| {
+                let xv = ld(x[t].add(off));
+                sdot(sdot(vdupq_n_s32(0), w.0, xv.0), w.1, xv.1)
+            }))
+        }
+        #[inline]
+        unsafe fn dot2x4(w: V, x: &[*const u8; 4], off: usize) -> (I4, I4) {
+            let xv: [V; 4] = core::array::from_fn(|t| ld(x[t].add(off)));
+            (sum4(xv.map(|xv| sdot(vdupq_n_s32(0), w.0, xv.0))), sum4(xv.map(|xv| sdot(vdupq_n_s32(0), w.1, xv.1))))
+        }
+
+        // The four lanes in vectors: lane-wise IEEE operations, so each lane
+        // gets the results the single-input kernel gets in scalars.
+        #[inline]
+        unsafe fn imul(a: I4, c: i32) -> I4 {
+            vmulq_n_s32(a, c)
+        }
+        #[inline]
+        unsafe fn iadd(a: I4, b: I4) -> I4 {
+            vaddq_s32(a, b)
+        }
+        #[inline]
+        unsafe fn ild(p: *const i32) -> I4 {
+            vld1q_s32(p)
+        }
+        #[inline]
+        unsafe fn fld(p: *const f32) -> F4 {
+            vld1q_f32(p)
+        }
+        #[inline]
+        unsafe fn fzero() -> F4 {
+            vdupq_n_f32(0.0)
+        }
+        #[inline]
+        unsafe fn cvt(a: I4) -> F4 {
+            vcvtq_f32_s32(a)
+        }
+        #[inline]
+        unsafe fn fmul(a: F4, b: F4) -> F4 {
+            vmulq_f32(a, b)
+        }
+        #[inline]
+        unsafe fn fmuls(a: F4, c: f32) -> F4 {
+            vmulq_n_f32(a, c)
+        }
+        #[inline]
+        unsafe fn fadd(a: F4, b: F4) -> F4 {
+            vaddq_f32(a, b)
+        }
+        #[inline]
+        unsafe fn fsub(a: F4, b: F4) -> F4 {
+            vsubq_f32(a, b)
+        }
+        #[inline]
+        unsafe fn fout(a: F4) -> [f32; 4] {
+            core::mem::transmute(a)
+        }
     }
 
     include!("dots.rs");
@@ -324,6 +556,8 @@ mod avx2 {
     }
 
     type V = __m256i;
+    type I4 = __m128i;
+    type F4 = __m128;
 
     kernel! {
         #[inline]
@@ -382,6 +616,72 @@ mod avx2 {
             let s = sums(w, x);
             (hsum(_mm256_castsi256_si128(s)), hsum(_mm256_extracti128_si256(s, 1)))
         }
+
+        /// `w` with four inputs: lane t of the first result is input t's sum
+        /// over the first 16 bytes, of the second over the last 16
+        /// (horizontal adds within each 128-bit half).
+        #[inline]
+        unsafe fn halves4(w: V, x: &[*const u8; 4], off: usize) -> (I4, I4) {
+            let s: [__m256i; 4] = core::array::from_fn(|t| sums(w, ld(x[t].add(off))));
+            let s = _mm256_hadd_epi32(_mm256_hadd_epi32(s[0], s[1]), _mm256_hadd_epi32(s[2], s[3]));
+            (_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1))
+        }
+        #[inline]
+        unsafe fn dot4(w: V, x: &[*const u8; 4], off: usize) -> I4 {
+            let (a, b) = halves4(w, x, off);
+            _mm_add_epi32(a, b)
+        }
+        #[inline]
+        unsafe fn dot2x4(w: V, x: &[*const u8; 4], off: usize) -> (I4, I4) {
+            halves4(w, x, off)
+        }
+
+        // The four lanes in vectors: lane-wise IEEE operations, so each lane
+        // gets the results the single-input kernel gets in scalars.
+        #[inline]
+        unsafe fn imul(a: I4, c: i32) -> I4 {
+            _mm_mullo_epi32(a, _mm_set1_epi32(c))
+        }
+        #[inline]
+        unsafe fn iadd(a: I4, b: I4) -> I4 {
+            _mm_add_epi32(a, b)
+        }
+        #[inline]
+        unsafe fn ild(p: *const i32) -> I4 {
+            _mm_loadu_si128(p as *const __m128i)
+        }
+        #[inline]
+        unsafe fn fld(p: *const f32) -> F4 {
+            _mm_loadu_ps(p)
+        }
+        #[inline]
+        unsafe fn fzero() -> F4 {
+            _mm_setzero_ps()
+        }
+        #[inline]
+        unsafe fn cvt(a: I4) -> F4 {
+            _mm_cvtepi32_ps(a)
+        }
+        #[inline]
+        unsafe fn fmul(a: F4, b: F4) -> F4 {
+            _mm_mul_ps(a, b)
+        }
+        #[inline]
+        unsafe fn fmuls(a: F4, c: f32) -> F4 {
+            _mm_mul_ps(a, _mm_set1_ps(c))
+        }
+        #[inline]
+        unsafe fn fadd(a: F4, b: F4) -> F4 {
+            _mm_add_ps(a, b)
+        }
+        #[inline]
+        unsafe fn fsub(a: F4, b: F4) -> F4 {
+            _mm_sub_ps(a, b)
+        }
+        #[inline]
+        unsafe fn fout(a: F4) -> [f32; 4] {
+            core::mem::transmute(a)
+        }
     }
 
     include!("dots.rs");
@@ -401,6 +701,8 @@ mod simd128 {
 
     #[derive(Clone, Copy)]
     struct V(v128, v128);
+    type I4 = v128;
+    type F4 = v128;
 
     #[inline(always)]
     unsafe fn ld(p: *const u8) -> V {
@@ -468,6 +770,73 @@ mod simd128 {
     #[inline(always)]
     fn dot2(w: V, x: V) -> (i32, i32) {
         (hsum(i32x4_extadd_pairwise_i16x8(pairs(w.0, x.0))), hsum(i32x4_extadd_pairwise_i16x8(pairs(w.1, x.1))))
+    }
+    /// `dot` of `w` with four inputs, lane t input t's sum (`quant::simd128::sum4`).
+    #[inline(always)]
+    unsafe fn dot4(w: V, x: &[*const u8; 4], off: usize) -> I4 {
+        crate::quant::simd128::sum4(core::array::from_fn(|t| {
+            // SAFETY: the caller hands four inputs with 32 bytes at `off`.
+            let xv = unsafe { ld(x[t].add(off)) };
+            i32x4_extadd_pairwise_i16x8(i16x8_add(pairs(w.0, xv.0), pairs(w.1, xv.1)))
+        }))
+    }
+    #[inline(always)]
+    unsafe fn dot2x4(w: V, x: &[*const u8; 4], off: usize) -> (I4, I4) {
+        // SAFETY: as for `dot4`.
+        let xv: [V; 4] = core::array::from_fn(|t| unsafe { ld(x[t].add(off)) });
+        (
+            crate::quant::simd128::sum4(xv.map(|xv| i32x4_extadd_pairwise_i16x8(pairs(w.0, xv.0)))),
+            crate::quant::simd128::sum4(xv.map(|xv| i32x4_extadd_pairwise_i16x8(pairs(w.1, xv.1)))),
+        )
+    }
+
+    // The four lanes in vectors: lane-wise IEEE operations, so each lane gets
+    // the results the single-input kernel gets in scalars.
+    #[inline(always)]
+    fn imul(a: I4, c: i32) -> I4 {
+        i32x4_mul(a, i32x4_splat(c))
+    }
+    #[inline(always)]
+    fn iadd(a: I4, b: I4) -> I4 {
+        i32x4_add(a, b)
+    }
+    #[inline(always)]
+    unsafe fn ild(p: *const i32) -> I4 {
+        // SAFETY: the caller hands four readable values.
+        unsafe { v128_load(p as *const v128) }
+    }
+    #[inline(always)]
+    unsafe fn fld(p: *const f32) -> F4 {
+        // SAFETY: the caller hands four readable values.
+        unsafe { v128_load(p as *const v128) }
+    }
+    #[inline(always)]
+    fn fzero() -> F4 {
+        f32x4_splat(0.0)
+    }
+    #[inline(always)]
+    fn cvt(a: I4) -> F4 {
+        f32x4_convert_i32x4(a)
+    }
+    #[inline(always)]
+    fn fmul(a: F4, b: F4) -> F4 {
+        f32x4_mul(a, b)
+    }
+    #[inline(always)]
+    fn fmuls(a: F4, c: f32) -> F4 {
+        f32x4_mul(a, f32x4_splat(c))
+    }
+    #[inline(always)]
+    fn fadd(a: F4, b: F4) -> F4 {
+        f32x4_add(a, b)
+    }
+    #[inline(always)]
+    fn fsub(a: F4, b: F4) -> F4 {
+        f32x4_sub(a, b)
+    }
+    #[inline(always)]
+    fn fout(a: F4) -> [f32; 4] {
+        [f32x4_extract_lane::<0>(a), f32x4_extract_lane::<1>(a), f32x4_extract_lane::<2>(a), f32x4_extract_lane::<3>(a)]
     }
 
     include!("dots.rs");
@@ -553,6 +922,43 @@ mod tests {
                     }
                     let got = dot_row(k, dtype, &row, &q) as f64;
                     assert!((got - want).abs() <= 1e-5 * norm + 1e-6, "{dtype} {k} on {values} values: {got} vs {want} (scale {norm})");
+                }
+            }
+        }
+    }
+
+    /// Random inputs, quantized; every few values at the extremes (+-127).
+    fn random_inputs(n: usize, values: usize, next: &mut impl FnMut() -> u64) -> Vec<Q8Vec> {
+        (0..n)
+            .map(|t| {
+                let x: Vec<f32> = (0..values).map(|i| if (i + t) % 13 == 0 { -4.0 } else { (next() % 4001) as f32 / 1000.0 - 2.0 }).collect();
+                let mut q = Q8Vec::new();
+                q.quantize(&x);
+                q
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_kernel_gives_a_batch_the_single_input_results_to_the_bit() {
+        let mut next = rng(17);
+        for dtype in [DType::Q4_0, DType::Q4_1, DType::Q5_0, DType::Q5_1, DType::Q4K, DType::Q5K, DType::Q6K] {
+            for values in [256, 768] {
+                let row = random_row(dtype, values, &mut next);
+                for n in 1..=9 {
+                    let xs = random_inputs(n, values, &mut next);
+                    let batch = crate::quant::Q8Batch::new(&xs);
+                    for k in Kernel::ALL {
+                        if !k.available() {
+                            continue;
+                        }
+                        let mut got = vec![f32::NAN; n];
+                        batch.dot_row(k, dtype, &row, |t, v| got[t] = v);
+                        for (t, x) in xs.iter().enumerate() {
+                            let want = dot_row(k, dtype, &row, x);
+                            assert_eq!(got[t].to_bits(), want.to_bits(), "{dtype} {k}, {values} values, input {t} of {n}: {} vs {want}", got[t]);
+                        }
+                    }
                 }
             }
         }

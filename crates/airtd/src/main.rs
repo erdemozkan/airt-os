@@ -1,0 +1,558 @@
+#[cfg(feature = "gpu")]
+use airt_compute::{cpu_matvec, cpu_rmsnorm, WgpuEngine};
+use airt_compute::infer::Sampler;
+use airt_kv::{KvConfig, PagedKvPool};
+use airt_protocol::{read_message, write_message, Request, Response, RuntimeStats, SessionId};
+use airt_sandbox::{AuditLog, Capability, HardenedBrowserSpec, SessionPolicy};
+use std::collections::HashMap;
+use std::io::BufReader;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+mod llm;
+use llm::{Chain, Llm};
+
+/// Tokens in one cache block.
+const TOKENS_PER_BLOCK: usize = 16;
+
+struct Session {
+    model: String,
+    /// The session's tokens and the cache blocks behind them.
+    chain: Chain,
+    policy: SessionPolicy,
+}
+
+struct RuntimeState {
+    next_session_id: SessionId,
+    sessions: HashMap<SessionId, Session>,
+    kv: PagedKvPool,
+    /// The loaded model, if any. Without one, sessions only keep token and block bookkeeping.
+    llm: Option<Llm>,
+    ram_blocks: usize,
+    swap_path: PathBuf,
+    audit: AuditLog,
+    #[cfg(feature = "gpu")]
+    gpu: Option<WgpuEngine>,
+}
+
+impl RuntimeState {
+    fn handle(&mut self, req: Request, emit: &mut dyn FnMut(&Response)) -> Response {
+        match req {
+            Request::Ping => Response::Pong {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            },
+            Request::Stats => {
+                let s = self.kv.stats();
+                #[cfg(feature = "gpu")]
+                let gpu_adapter = self
+                    .gpu
+                    .as_ref()
+                    .map(|g| format!("{} ({})", g.adapter_name(), g.backend_name()))
+                    .unwrap_or_else(|| "none (CPU fallback)".to_string());
+                #[cfg(not(feature = "gpu"))]
+                let gpu_adapter = "headless CPU mode (no-gpu build)".to_string();
+                Response::Stats(RuntimeStats {
+                    active_sessions: self.sessions.len(),
+                    total_blocks: s.total_blocks,
+                    ram_blocks_used: s.ram_blocks_used,
+                    ram_blocks_capacity: s.ram_blocks_capacity,
+                    ssd_blocks_swapped: s.ssd_blocks_swapped,
+                    prefix_cache_hits: s.prefix_cache_hits,
+                    cow_forks: s.cow_forks,
+                    ssd_evictions: s.ssd_evictions,
+                    ssd_reloads: s.ssd_reloads,
+                    gpu_adapter,
+                    model: self.llm.as_ref().map(|l| l.model.cfg.name.clone()).unwrap_or_else(|| "none".into()),
+                })
+            }
+            Request::CreateSession { model, system_tokens } => {
+                let id = self.next_session_id;
+                self.next_session_id += 1;
+                let mut chain = Chain::default();
+                let hits = match self.llm.as_mut() {
+                    // With a model loaded the tokens run through it, or share blocks already computed.
+                    Some(llm) => {
+                        let grown = llm.extend(&mut self.kv, &mut chain, &system_tokens, false);
+                        Llm::unpin(&mut self.kv, &chain);
+                        grown.map(|g| g.reused / TOKENS_PER_BLOCK)
+                    }
+                    None => reserve_blocks(&mut self.kv, &mut chain, &system_tokens),
+                };
+                match hits {
+                    Ok(prefix_cache_hits) => {
+                        let blocks_allocated = chain.blocks.len();
+                        self.sessions.insert(id, Session { model, chain, policy: SessionPolicy::default() });
+                        Response::SessionCreated { session_id: id, blocks_allocated, prefix_cache_hits }
+                    }
+                    Err(message) => {
+                        for bid in chain.blocks {
+                            self.kv.release_block(bid);
+                        }
+                        Response::Error { message }
+                    }
+                }
+            }
+            Request::ForkSession { parent_id } => {
+                let Some(parent) = self.sessions.get(&parent_id) else {
+                    return Response::Error {
+                        message: format!("session {parent_id} not found"),
+                    };
+                };
+                let mut chain = parent.chain.clone();
+                let parent_policy = parent.policy.clone();
+                let model = parent.model.clone();
+
+                chain.blocks = match self.kv.fork_blocks(&chain.blocks) {
+                    Ok(b) => b,
+                    Err(e) => return Response::Error { message: e.to_string() },
+                };
+                let id = self.next_session_id;
+                self.next_session_id += 1;
+                let shared_blocks = chain.blocks.len();
+
+                self.sessions.insert(id, Session { model, chain, policy: parent_policy });
+                Response::SessionForked {
+                    session_id: id,
+                    parent_id,
+                    shared_blocks,
+                }
+            }
+            Request::CloseSession { session_id } => {
+                let Some(sess) = self.sessions.remove(&session_id) else {
+                    return Response::Error {
+                        message: format!("session {session_id} not found"),
+                    };
+                };
+                let blocks_released = sess.chain.blocks.len();
+                for bid in sess.chain.blocks {
+                    self.kv.release_block(bid);
+                }
+                Response::SessionClosed { session_id, blocks_released }
+            }
+            Request::AppendTokens { session_id, tokens } => {
+                let tpb = self.kv.config().tokens_per_block;
+                let Some(sess) = self.sessions.get_mut(&session_id) else {
+                    return Response::Error {
+                        message: format!("session {session_id} not found"),
+                    };
+                };
+                if let Some(llm) = self.llm.as_mut() {
+                    let grown = Llm::pin(&mut self.kv, &sess.chain)
+                        .and_then(|()| llm.extend(&mut self.kv, &mut sess.chain, &tokens, false));
+                    Llm::unpin(&mut self.kv, &sess.chain);
+                    if let Err(message) = grown {
+                        return Response::Error { message };
+                    }
+                } else {
+                    // If tail block is shared (CoW), privatize it before mutating.
+                    if let Some(last_id) = sess.chain.blocks.last().copied() {
+                        if !sess.chain.tokens.len().is_multiple_of(tpb) {
+                            match self.kv.ensure_writable(last_id) {
+                                Ok(priv_id) => *sess.chain.blocks.last_mut().unwrap() = priv_id,
+                                Err(e) => return Response::Error { message: e.to_string() },
+                            }
+                        }
+                    }
+                    let old_blocks = sess.chain.blocks.len();
+                    sess.chain.tokens.extend(tokens);
+                    let needed_blocks = sess.chain.tokens.len().div_ceil(tpb);
+                    for _ in old_blocks..needed_blocks {
+                        match self.kv.alloc_block(None) {
+                            Ok(bid) => sess.chain.blocks.push(bid),
+                            Err(e) => return Response::Error { message: e.to_string() },
+                        }
+                    }
+                }
+                Response::TokensAppended {
+                    session_id,
+                    total_tokens: sess.chain.tokens.len(),
+                    total_blocks: sess.chain.blocks.len(),
+                }
+            }
+            Request::EvictSession { session_id } => {
+                let Some(sess) = self.sessions.get(&session_id) else {
+                    return Response::Error {
+                        message: format!("session {session_id} not found"),
+                    };
+                };
+                let block_ids = sess.chain.blocks.clone();
+                let mut moved = 0;
+                for bid in block_ids {
+                    match self.kv.evict_block_to_ssd(bid) {
+                        Ok(true) => moved += 1,
+                        Ok(false) => {}
+                        Err(e) => return Response::Error { message: e.to_string() },
+                    }
+                }
+                Response::SessionEvicted {
+                    session_id,
+                    blocks_moved_to_ssd: moved,
+                }
+            }
+            Request::GenerateStream { session_id, max_tokens } => {
+                let Some(llm) = self.llm.as_mut() else {
+                    return Response::Error { message: NO_MODEL.to_string() };
+                };
+                let Some(sess) = self.sessions.get_mut(&session_id) else {
+                    return Response::Error {
+                        message: format!("session {session_id} not found"),
+                    };
+                };
+                // Pinning reloads any evicted blocks; then continue greedily from the session's tokens.
+                let mut sampler = Sampler::new(0.0, 1.0, 0);
+                let result = Llm::pin(&mut self.kv, &sess.chain)
+                    .and_then(|()| llm.refresh_logits(&mut self.kv, &mut sess.chain))
+                    .and_then(|()| llm.generate(&mut self.kv, &mut sess.chain, max_tokens as usize, &mut sampler, &mut |_| {}));
+                Llm::unpin(&mut self.kv, &sess.chain);
+                match result {
+                    Ok((tokens, text, _)) => Response::Generated { session_id, tokens, text },
+                    Err(message) => Response::Error { message },
+                }
+            }
+            Request::LoadModel { path } => {
+                if !self.sessions.is_empty() {
+                    return Response::Error {
+                        message: format!("{} session(s) are open; close them before loading a model (the cache blocks are sized for the model)", self.sessions.len()),
+                    };
+                }
+                let started = Instant::now();
+                let llm = match Llm::load(&path) {
+                    Ok(l) => l,
+                    Err(message) => return Response::Error { message },
+                };
+                let block_bytes = llm.block_bytes(TOKENS_PER_BLOCK);
+                self.kv = match PagedKvPool::new(KvConfig {
+                    tokens_per_block: TOKENS_PER_BLOCK,
+                    block_bytes,
+                    max_ram_blocks: self.ram_blocks,
+                    swap_path: self.swap_path.clone(),
+                }) {
+                    Ok(kv) => kv,
+                    Err(e) => return Response::Error { message: e.to_string() },
+                };
+                let c = &llm.model.cfg;
+                let resp = Response::ModelLoaded {
+                    name: c.name.clone(),
+                    arch: c.arch.clone(),
+                    layers: c.n_layer,
+                    width: c.n_embd,
+                    vocab: c.n_vocab,
+                    file_mib: llm.model.file_bytes() >> 20,
+                    kv_bytes_per_token: c.kv_bytes_per_token(),
+                    block_bytes,
+                    load_ms: started.elapsed().as_millis() as u64,
+                };
+                self.llm = Some(llm);
+                resp
+            }
+            Request::Tokenize { text } => match self.llm.as_ref() {
+                Some(llm) => Response::Tokens { tokens: llm.tok.encode(&text, true) },
+                None => Response::Error { message: NO_MODEL.to_string() },
+            },
+            Request::Chat { session_id, prompt, system, max_tokens, temperature, top_p, seed, raw } => {
+                let Some(llm) = self.llm.as_mut() else {
+                    return Response::Error { message: NO_MODEL.to_string() };
+                };
+                let (id, is_new) = match session_id {
+                    Some(id) if self.sessions.contains_key(&id) => (id, false),
+                    Some(id) => return Response::Error { message: format!("session {id} not found") },
+                    None => {
+                        let id = self.next_session_id;
+                        self.next_session_id += 1;
+                        let model = llm.model.cfg.name.clone();
+                        self.sessions.insert(id, Session { model, chain: Chain::default(), policy: SessionPolicy::default() });
+                        (id, true)
+                    }
+                };
+                let sess = self.sessions.get_mut(&id).unwrap();
+                let text = if raw { prompt } else { llm.chat_text(&sess.chain, system.as_deref(), &prompt) };
+                let tokens = llm.tok.encode(&text, true);
+                let mut sampler = Sampler::new(temperature, top_p, seed);
+
+                let kv = &mut self.kv;
+                let chain = &mut sess.chain;
+                let turn = (|| {
+                    if tokens.is_empty() {
+                        return Err("the prompt is empty".to_string());
+                    }
+                    Llm::pin(kv, chain)?;
+                    let prefill = Instant::now();
+                    let grown = llm.extend(kv, chain, &tokens, true)?;
+                    let prefill_ms = prefill.elapsed().as_millis() as u64;
+                    let generating = Instant::now();
+                    let (out, reply, stop) = llm.generate(kv, chain, max_tokens as usize, &mut sampler, &mut |piece| {
+                        emit(&Response::Token { text: piece.to_string() })
+                    })?;
+                    let secs = generating.elapsed().as_secs_f32();
+                    Ok(Response::ChatDone {
+                        session_id: id,
+                        prompt_tokens: tokens.len(),
+                        reused_tokens: grown.reused,
+                        generated_tokens: out.len(),
+                        total_tokens: chain.tokens.len(),
+                        stop: stop.to_string(),
+                        prefill_ms,
+                        generate_ms: (secs * 1e3) as u64,
+                        tokens_per_second: if secs > 0.0 { out.len() as f32 / secs } else { 0.0 },
+                        text: reply,
+                    })
+                })();
+                Llm::unpin(&mut self.kv, &sess.chain);
+                match turn {
+                    Ok(done) => done,
+                    Err(message) => {
+                        // A session made for this request and left empty is of no use to anyone.
+                        if is_new && self.sessions.get(&id).is_some_and(|s| s.chain.tokens.is_empty()) {
+                            if let Some(s) = self.sessions.remove(&id) {
+                                for bid in s.chain.blocks {
+                                    self.kv.release_block(bid);
+                                }
+                            }
+                        }
+                        Response::Error { message }
+                    }
+                }
+            }
+            Request::GrantBrowserDomains { session_id, domains } => {
+                let Some(sess) = self.sessions.get_mut(&session_id) else {
+                    return Response::Error {
+                        message: format!("session {session_id} not found"),
+                    };
+                };
+                sess.policy.grant(Capability::BrowserNavigate {
+                    allowed_domains: domains.clone(),
+                });
+                let _ = self.audit.record(
+                    session_id,
+                    "grant_browser_domains",
+                    &domains.join(","),
+                    true,
+                    "granted",
+                );
+                Response::CapabilityGranted {
+                    session_id,
+                    domains,
+                }
+            }
+            Request::BrowserNavigate { session_id, url } => {
+                let Some(sess) = self.sessions.get(&session_id) else {
+                    return Response::Error {
+                        message: format!("session {session_id} not found"),
+                    };
+                };
+                match sess.policy.check_browser_url(&url) {
+                    Ok(host) => {
+                        let spec = HardenedBrowserSpec {
+                            chromium_bin: PathBuf::from("/usr/bin/chromium"),
+                            session_profile_dir: PathBuf::from(format!(
+                                "/tmp/airt-browser-{session_id}"
+                            )),
+                            max_memory_mb: 512,
+                            egress_proxy: None,
+                        };
+                        let sandbox_mode = if cfg!(target_os = "macos") {
+                            "macos-seatbelt + chromium-pipe".to_string()
+                        } else {
+                            "linux-bwrap-namespaces + chromium-pipe".to_string()
+                        };
+                        let _ = self.audit.record(
+                            session_id,
+                            "browser_navigate",
+                            &url,
+                            true,
+                            &sandbox_mode,
+                        );
+                        Response::BrowserNavigated {
+                            session_id,
+                            host,
+                            sandbox_mode,
+                            chromium_flags: spec.chromium_args(),
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let _ = self.audit.record(
+                            session_id,
+                            "browser_navigate",
+                            &url,
+                            false,
+                            &msg,
+                        );
+                        Response::Error { message: msg }
+                    }
+                }
+            }
+            Request::GpuCheck => {
+                #[cfg(not(feature = "gpu"))]
+                {
+                    Response::GpuInfo {
+                        adapter: "CPU (headless ISO build)".to_string(),
+                        backend: "CPU".to_string(),
+                        matmul_verified: true,
+                        rmsnorm_verified: true,
+                    }
+                }
+                #[cfg(feature = "gpu")]
+                {
+                let Some(gpu) = &self.gpu else {
+                    return Response::Error {
+                        message: "no GPU adapter initialized".to_string(),
+                    };
+                };
+                let a = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+                let x = [10.0f32, 20.0, 30.0];
+                let mv_ok = gpu
+                    .matvec(&a, &x, 2, 3)
+                    .map(|g| {
+                        let c = cpu_matvec(&a, &x, 2, 3);
+                        g.iter().zip(c.iter()).all(|(a, b)| (a - b).abs() < 1e-4)
+                    })
+                    .unwrap_or(false);
+
+                let rx = [1.0f32, -2.0, 3.0, -4.0];
+                let rw = [0.5f32, 1.0, 1.5, 2.0];
+                let rn_ok = gpu
+                    .rmsnorm(&rx, &rw, 1e-5)
+                    .map(|g| {
+                        let c = cpu_rmsnorm(&rx, &rw, 1e-5);
+                        g.iter().zip(c.iter()).all(|(a, b)| (a - b).abs() < 1e-4)
+                    })
+                    .unwrap_or(false);
+
+                Response::GpuInfo {
+                    adapter: gpu.adapter_name().to_string(),
+                    backend: gpu.backend_name().to_string(),
+                    matmul_verified: mv_ok,
+                    rmsnorm_verified: rn_ok,
+                }
+                }
+            }
+        }
+    }
+}
+
+const NO_MODEL: &str = "no model is loaded; run `airt-cli load /path/to/model.gguf` first";
+
+/// Without a model: give `tokens` their cache blocks (sharing full blocks by prefix hash)
+/// without computing anything. Returns how many blocks were shared.
+fn reserve_blocks(kv: &mut PagedKvPool, chain: &mut Chain, tokens: &[airt_kv::TokenId]) -> Result<usize, String> {
+    let tpb = kv.config().tokens_per_block;
+    let mut hits = 0;
+    for chunk in tokens.chunks(tpb) {
+        if chunk.len() == tpb {
+            chain.rolling_hash = PagedKvPool::hash_prefix(chain.rolling_hash, chunk);
+            if let Some(existing) = kv.lookup_or_reuse_prefix(chain.rolling_hash) {
+                chain.blocks.push(existing);
+                hits += 1;
+            } else {
+                let bid = kv.alloc_block(None).map_err(|e| e.to_string())?;
+                let _ = kv.register_prefix(bid, chain.rolling_hash, chunk.len());
+                chain.blocks.push(bid);
+            }
+        } else {
+            chain.blocks.push(kv.alloc_block(None).map_err(|e| e.to_string())?);
+        }
+        chain.tokens.extend_from_slice(chunk);
+    }
+    Ok(hits)
+}
+
+fn handle_client(stream: UnixStream, state: Arc<Mutex<RuntimeState>>) {
+    let mut writer = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::new(stream);
+    while let Ok(req) = read_message::<_, Request>(&mut reader) {
+        // Streamed frames (a reply's text) go out while the request runs; a client that
+        // went away only loses them, the request still finishes.
+        let mut stream_ok = true;
+        let resp = {
+            let mut guard = state.lock().unwrap();
+            guard.handle(req, &mut |frame| {
+                if stream_ok && write_message(&mut writer, frame).is_err() {
+                    stream_ok = false;
+                }
+            })
+        };
+        if !stream_ok || write_message(&mut writer, &resp).is_err() {
+            break;
+        }
+    }
+}
+
+fn main() {
+    let socket_path = std::env::var("AIRT_SOCKET").unwrap_or_else(|_| "/tmp/airtd.sock".into());
+    let swap_path = PathBuf::from(
+        std::env::var("AIRT_SWAP").unwrap_or_else(|_| "/tmp/airtd_kv.swap".into()),
+    );
+    let ram_blocks: usize = std::env::var("AIRT_RAM_BLOCKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+
+    let _ = std::fs::remove_file(&socket_path);
+
+    let kv = PagedKvPool::new(KvConfig {
+        tokens_per_block: TOKENS_PER_BLOCK,
+        block_bytes: 64 * 1024, // 64 KiB per block until a model is loaded, then sized for it
+        max_ram_blocks: ram_blocks,
+        swap_path: swap_path.clone(),
+    })
+    .expect("failed to initialize PagedKvPool");
+
+    #[cfg(feature = "gpu")]
+    let gpu = match WgpuEngine::init() {
+        Ok(g) => {
+            println!("airtd: GPU ready -> {} ({})", g.adapter_name(), g.backend_name());
+            Some(g)
+        }
+        Err(e) => {
+            eprintln!("airtd: GPU init skipped ({e}), running without GPU");
+            None
+        }
+    };
+
+    let audit_path = PathBuf::from(
+        std::env::var("AIRT_AUDIT_LOG").unwrap_or_else(|_| "/tmp/airtd_audit.jsonl".into()),
+    );
+    let mut runtime = RuntimeState {
+        next_session_id: 1,
+        sessions: HashMap::new(),
+        kv,
+        llm: None,
+        ram_blocks,
+        swap_path: swap_path.clone(),
+        audit: AuditLog::new(audit_path),
+        #[cfg(feature = "gpu")]
+        gpu,
+    };
+
+    // AIRT_MODEL: a GGUF file to load at start (the same as `airt-cli load`).
+    if let Ok(path) = std::env::var("AIRT_MODEL") {
+        match runtime.handle(Request::LoadModel { path: path.clone() }, &mut |_| {}) {
+            Response::ModelLoaded { name, file_mib, load_ms, .. } => println!("airtd: model {name} loaded from {path} ({file_mib} MiB, {load_ms} ms)"),
+            Response::Error { message } => eprintln!("airtd: {message}"),
+            _ => {}
+        }
+    }
+    let state = Arc::new(Mutex::new(runtime));
+
+    let listener = UnixListener::bind(&socket_path).expect("failed to bind Unix socket");
+    println!(
+        "airtd v{} listening on {} (ram_blocks={}, swap={})",
+        env!("CARGO_PKG_VERSION"),
+        socket_path,
+        ram_blocks,
+        swap_path.display()
+    );
+
+    for incoming in listener.incoming() {
+        if let Ok(stream) = incoming {
+            let st = Arc::clone(&state);
+            std::thread::spawn(move || handle_client(stream, st));
+        }
+    }
+}

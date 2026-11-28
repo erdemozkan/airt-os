@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AIRT-OS</title>
+<style>
+	:root { color-scheme: dark; --bg: #0d1117; --panel: #161b22; --line: #30363d; --text: #d7dde5; --dim: #8b949e; --ok: #3fb950; --warn: #d29922; --bad: #f85149; }
+	* { box-sizing: border-box; }
+	html, body { height: 100%; margin: 0; }
+	body { display: flex; flex-direction: column; background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+	header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+	h1 { margin: 0; font-size: 15px; font-weight: 600; }
+	#status { display: flex; align-items: center; gap: 8px; color: var(--dim); min-width: 0; }
+	#dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--warn); }
+	#dot.ok { background: var(--ok); } #dot.bad { background: var(--bad); }
+	#facts { margin-left: auto; color: var(--dim); font-variant-numeric: tabular-nums; }
+	button { font: inherit; color: var(--text); background: transparent; border: 1px solid var(--line); border-radius: 6px; padding: 4px 12px; cursor: pointer; }
+	button:hover { border-color: var(--dim); }
+	button:focus-visible { outline: 2px solid #58a6ff; outline-offset: -2px; }
+	#screen { position: relative; flex: 1; min-height: 0; overflow-y: auto; padding: 10px 16px; cursor: text; border: 2px solid transparent; }
+	#screen:focus-within { border-color: #1f6feb; }
+	#term { margin: 0; white-space: pre; font: 13px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+	#term .cur { background: var(--text); color: var(--bg); }
+	#screen:not(:focus-within) #term .cur { background: transparent; color: inherit; outline: 1px solid var(--dim); outline-offset: -1px; }
+	/* Takes the keyboard: typed, pasted and composed text arrives here, unseen. */
+	#kbd { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; resize: none; font-size: 16px; }
+	#problems { margin: 0; padding: 12px 16px; color: var(--bad); white-space: pre-wrap; }
+	#problems:empty { display: none; }
+</style>
+</head>
+<body>
+<header>
+	<h1>AIRT-OS</h1>
+	<div id="status"><span id="dot"></span><span id="state">Starting…</span></div>
+	<div id="facts"></div>
+	<button id="restart" type="button">Restart</button>
+</header>
+<pre id="problems" role="alert"></pre>
+<div id="screen"><pre id="term" aria-live="off"></pre><textarea id="kbd" aria-label="AIRT-OS console input" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea></div>
+
+<script type="module">
+// AIRT-OS in the browser: the image's initramfs on unkernel (Linux compiled to
+// WebAssembly). URL parameters: ?mem=MiB (default 1024), ?verbose=1 (kernel log).
+import { checkSupport, createKernel } from "/unkernel/web.mjs";
+
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const memoryMiB = Math.max(64, Number(params.get("mem")) || 1024);
+const cmdline = "console=hvc0 rdinit=/init" + (params.get("verbose") ? "" : " quiet");
+
+function setState(text, kind) {
+	$("state").textContent = text;
+	$("dot").className = kind ?? "";
+}
+
+/**
+ * A small terminal: enough of VT100 for a shell with line editing (cursor
+ * moves, erase, clear, cursor position report). Colours are ignored.
+ */
+class Term {
+	constructor(pre, scroller, send) {
+		this.pre = pre; this.scroller = scroller; this.send = send;
+		this.cols = 80; this.rows = 24;
+		this.lines = [[]]; this.top = 0; this.r = 0; this.c = 0;
+		this.state = 0; this.args = "";
+		this.decoder = new TextDecoder("utf-8");
+		this.dirty = false;
+	}
+	write(bytes) {
+		for (const ch of this.decoder.decode(bytes, { stream: true })) this.feed(ch);
+		if (!this.dirty) { this.dirty = true; requestAnimationFrame(() => this.render()); }
+	}
+	line(r) {
+		while (this.lines.length <= r) this.lines.push([]);
+		if (r - this.top >= this.rows) this.top = r - this.rows + 1;
+		const extra = this.lines.length - 5000;
+		if (extra > 0) { this.lines.splice(0, extra); this.top = Math.max(0, this.top - extra); this.r -= extra; r -= extra; }
+		return this.lines[r];
+	}
+	feed(ch) {
+		const code = ch.codePointAt(0);
+		if (this.state === 1) {                              // after ESC
+			this.state = ch === "[" ? 2 : ch === "]" ? 3 : ch === "(" || ch === ")" ? 5 : 0;
+			this.args = "";
+		} else if (this.state === 2) {                       // CSI
+			if (code >= 0x30 && code <= 0x3f) this.args += ch;
+			else if (code >= 0x40) { this.state = 0; this.csi(ch); }
+		} else if (this.state === 3) {                       // OSC: skip to BEL or ESC \
+			if (ch === "\x07") this.state = 0; else if (ch === "\x1b") this.state = 4;
+		} else if (this.state === 4 || this.state === 5) {   // ESC \ of an OSC; a charset letter
+			this.state = 0;
+		} else if (ch === "\x1b") this.state = 1;
+		else if (ch === "\n") { this.r++; this.line(this.r); }
+		else if (ch === "\r") this.c = 0;
+		else if (ch === "\b") this.c = Math.max(0, this.c - 1);
+		else if (ch === "\t") this.c = Math.min(this.cols - 1, (this.c & ~7) + 8);
+		else if (code >= 0x20 && code !== 0x7f) {
+			if (this.c >= this.cols) { this.r++; this.c = 0; }
+			const l = this.line(this.r);
+			while (l.length < this.c) l.push(" ");
+			l[this.c++] = ch;
+		}
+	}
+	csi(final) {
+		const p = this.args.replace(/^\?/, "").split(";").map((s) => parseInt(s, 10));
+		const n = p[0] > 0 ? p[0] : 1;
+		const l = this.line(this.r);
+		if (final === "A") this.r = Math.max(this.top, this.r - n);
+		else if (final === "B") { this.r += n; this.line(this.r); }
+		else if (final === "C") this.c = Math.min(this.cols - 1, this.c + n);
+		else if (final === "D") this.c = Math.max(0, this.c - n);
+		else if (final === "G") this.c = Math.min(this.cols - 1, n - 1);
+		else if (final === "H" || final === "f") {
+			this.r = this.top + Math.min(this.rows, n) - 1;
+			this.c = Math.min(this.cols, p[1] > 0 ? p[1] : 1) - 1;
+			this.line(this.r);
+		} else if (final === "J") {
+			if (p[0] === 2 || p[0] === 3) { this.lines.length = this.top; this.line(this.r); }
+			else if (!p[0]) { l.length = Math.min(l.length, this.c); this.lines.length = this.r + 1; }
+		} else if (final === "K") {
+			if (p[0] === 2) l.length = 0;
+			else if (p[0] === 1) for (let i = 0; i <= this.c && i < l.length; i++) l[i] = " ";
+			else l.length = Math.min(l.length, this.c);
+		} else if (final === "n" && p[0] === 6) this.send(`\x1b[${this.r - this.top + 1};${this.c + 1}R`);
+	}
+	render() {
+		this.dirty = false;
+		const atBottom = this.scroller.scrollHeight - this.scroller.scrollTop - this.scroller.clientHeight < 40;
+		const text = (from, to) => this.lines.slice(from, to).map((l) => l.join("")).join("\n");
+		const cur = this.line(this.r);
+		const cursor = document.createElement("span");
+		cursor.className = "cur";
+		cursor.textContent = cur[this.c] ?? " ";
+		const head = text(0, this.r) + (this.r > 0 ? "\n" : "") + cur.slice(0, this.c).join("").padEnd(this.c, " ");
+		const rest = this.lines.length > this.r + 1 ? "\n" + text(this.r + 1) : "";
+		this.pre.replaceChildren(head, cursor, cur.slice(this.c + 1).join("") + rest);
+		if (atBottom) this.scroller.scrollTop = this.scroller.scrollHeight;
+	}
+	/** Fit to the scroller; returns true if the size changed. */
+	fit() {
+		const probe = document.createElement("span");
+		probe.textContent = "M".repeat(20);
+		this.pre.append(probe);
+		const box = probe.getBoundingClientRect();
+		probe.remove();
+		const style = getComputedStyle(this.scroller);
+		const w = this.scroller.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+		const h = this.scroller.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+		const cols = Math.max(40, Math.floor(w / (box.width / 20)));
+		const rows = Math.max(10, Math.floor(h / box.height));
+		if (cols === this.cols && rows === this.rows) return false;
+		this.cols = cols; this.rows = rows;
+		return true;
+	}
+}
+
+const KEYS = {
+	Enter: "\r", Backspace: "\x7f", Tab: "\t", Escape: "\x1b", Delete: "\x1b[3~",
+	ArrowUp: "\x1b[A", ArrowDown: "\x1b[B", ArrowRight: "\x1b[C", ArrowLeft: "\x1b[D", Home: "\x1b[H", End: "\x1b[F",
+};
+
+async function main() {
+	let vm = null;
+	const screen = $("screen");
+	const term = new Term($("term"), screen, (s) => vm?.write(s));
+	term.fit();
+	$("restart").onclick = () => location.reload();
+	$("facts").textContent = `${memoryMiB} MiB`;
+
+	setState("Checking the browser…");
+	const support = await checkSupport();
+	if (!support.ok) {
+		setState("This browser cannot run it", "bad");
+		$("problems").textContent = (support.problems ?? ["WebAssembly JSPI is missing (Chrome 137+, Firefox 153+, Safari 27+)."]).join("\n");
+		return;
+	}
+
+	setState("Loading the kernel…");
+	const started = performance.now();
+	vm = await createKernel({
+		initrd: "/initramfs.cpio.gz",
+		cmdline,
+		memoryMiB,
+		consoleSize: { cols: term.cols, rows: term.rows },
+		onProgress: (p) => { if (p.stage !== "download") setState(`Booting (${p.stage})…`); },
+	});
+	window.vm = vm;   // for the browser console: vm.write("airt-cli stats\n")
+	vm.onOutput((bytes) => term.write(bytes));
+	setState("Running", "ok");
+	$("facts").textContent = `${memoryMiB} MiB · booted in ${((performance.now() - started) / 1000).toFixed(2)} s`;
+
+	// Keys with no text (Enter, arrows, Ctrl-C) come as keydown; text (typed,
+	// pasted, composed by an input method) comes through the hidden textarea.
+	const kbd = $("kbd");
+	kbd.addEventListener("keydown", (e) => {
+		if (e.metaKey || e.isComposing) return;   // leave Cmd-C, Cmd-V and the like to the browser
+		let out = KEYS[e.key];
+		if (e.ctrlKey && !e.altKey && /^[a-z\[\]\\^_]$/i.test(e.key)) out = String.fromCharCode(e.key.toUpperCase().charCodeAt(0) & 0x1f);
+		if (out === undefined) return;
+		e.preventDefault();
+		vm.write(out);
+	});
+	const flush = () => {
+		if (kbd.value) vm.write(kbd.value.replace(/\r?\n/g, "\r"));
+		kbd.value = "";
+	};
+	kbd.addEventListener("input", (e) => { if (!e.isComposing) flush(); });
+	kbd.addEventListener("compositionend", flush);
+	// A click focuses the keyboard, unless it ended a text selection (so copying works).
+	screen.addEventListener("click", () => { if (String(getSelection()) === "") kbd.focus({ preventScroll: true }); });
+	new ResizeObserver(() => { if (term.fit()) vm.resize(term.cols, term.rows); }).observe(screen);
+	kbd.focus({ preventScroll: true });
+
+	const end = await vm.exited;
+	const how = end.kind === "halt" && end.code === 0 ? "Powered off" : `Stopped: ${end.reason || end.kind} (code ${end.code})`;
+	setState(how, end.code === 0 ? "" : "bad");
+}
+
+main().catch((e) => {
+	setState("Failed to start", "bad");
+	$("problems").textContent = String(e?.stack ?? e);
+});
+</script>
+</body>
+</html>

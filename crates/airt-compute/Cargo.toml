@@ -1,0 +1,15 @@
+[package]
+name = "airt-compute"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["gpu"]
+gpu = ["dep:wgpu", "dep:pollster"]
+
+[dependencies]
+bytemuck.workspace = true
+memmap2.workspace = true
+pollster = { workspace = true, optional = true }
+thiserror.workspace = true
+wgpu = { workspace = true, optional = true }

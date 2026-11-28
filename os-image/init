@@ -1,0 +1,71 @@
+#!/bin/sh
+# Minimal PID 1 init for AIRT-OS (AI Runtime Appliance)
+export PATH=/usr/bin:/bin:/sbin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /tmp /run /var/lib/airt
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+
+clear 2>/dev/null || true
+echo "============================================================"
+echo "   AIRT-OS v0.1.0  |  Minimal AI Runtime Appliance (PID 1)  "
+echo "============================================================"
+echo "  Kernel : $(uname -srm)"
+echo "  Memory : $(awk '/MemTotal/ {printf "%.0f MiB", $2/1024}' /proc/meminfo)"
+echo "------------------------------------------------------------"
+
+# Start the AI Runtime Daemon (airtd)
+export AIRT_SOCKET=/run/airtd.sock
+export AIRT_SWAP=/tmp/airtd_kv.swap
+export AIRT_RAM_BLOCKS=128
+
+# A model packed into the image (/models/*.gguf) is loaded when airtd starts.
+for m in /models/*.gguf; do
+    if [ -f "$m" ]; then
+        export AIRT_MODEL="$m"
+        echo "[init] Model  : $m"
+        break
+    fi
+done
+
+echo "[init] Starting airtd on $AIRT_SOCKET ..."
+/usr/bin/airtd &
+AIRTD_PID=$!
+
+# Wait for the socket (airtd loads the model before it listens)
+i=0
+while [ ! -S "$AIRT_SOCKET" ] && [ "$i" -lt 300 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+
+if [ -S "$AIRT_SOCKET" ]; then
+    echo "[init] airtd ready (pid $AIRTD_PID). Live stats:"
+    /usr/bin/airt-cli stats
+else
+    echo "[init] Warning: airtd socket did not appear yet."
+fi
+
+echo ""
+echo "Try commands:"
+if [ -n "${AIRT_MODEL:-}" ]; then
+    echo "  airt-cli chat What is the capital of France?"
+    echo "  airt-cli chat --session 1 And of Italy?"
+    echo "  airt-cli fork 1"
+    echo "  airt-cli stats"
+    echo "  airt-cli help"
+else
+    echo "  airt-cli ping"
+    echo "  airt-cli stats"
+    echo "  airt-cli create qwen3-4b 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16"
+    echo "  airt-cli fork 1"
+    echo "  airt-cli evict 1"
+    echo "  airt-cli load /path/to/model.gguf    (no model is packed into this image)"
+fi
+echo ""
+
+# Drop into interactive shell on the active console
+exec /bin/sh

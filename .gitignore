@@ -1,0 +1,7 @@
+# Build outputs
+/target/
+
+# Images, downloads (Alpine ISO, models, the unkernel package) and extracted initramfs
+/dist/
+
+.DS_Store

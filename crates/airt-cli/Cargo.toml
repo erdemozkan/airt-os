@@ -1,0 +1,8 @@
+[package]
+name = "airt-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+airt-protocol = { path = "../airt-protocol" }
+serde_json.workspace = true

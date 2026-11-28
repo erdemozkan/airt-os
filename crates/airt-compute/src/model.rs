@@ -1,0 +1,336 @@
+//! A GGUF language model as the CPU engine sees it: its shape (from the file's
+//! metadata) and its weight tensors, read in place from the mapped file.
+//!
+//! Supported: decoder-only "llama family" models (RMSNorm, rotary positions,
+//! grouped-query attention, SwiGLU) as llama.cpp writes them, with weights
+//! stored as F32, F16 or Q8_0. Qwen3's per-head query/key norms are applied
+//! when the file has them.
+
+use crate::gguf::{GgufError, GgufHeader, GgufValue};
+use crate::MappedWeights;
+use std::path::Path;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ModelError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("not a usable GGUF file: {0}")]
+    Gguf(#[from] GgufError),
+    #[error("the model file has no `{0}`")]
+    Missing(String),
+    #[error("unsupported model: {0}")]
+    Unsupported(String),
+}
+
+/// How a tensor's numbers are stored (GGML type ids 0, 1 and 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DType {
+    F32,
+    F16,
+    /// Blocks of 32 values: one f16 scale, then 32 signed bytes.
+    Q8_0,
+}
+
+const Q8_BLOCK: usize = 32;
+const Q8_BLOCK_BYTES: usize = 2 + Q8_BLOCK;
+
+/// A matrix of `rows` x `cols` inside the mapped file (row-major).
+#[derive(Debug, Clone, Copy)]
+pub struct Mat {
+    off: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub dtype: DType,
+    row_bytes: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelConfig {
+    pub arch: String,
+    pub name: String,
+    pub n_layer: usize,
+    pub n_embd: usize,
+    pub n_ff: usize,
+    pub n_head: usize,
+    pub n_kv_head: usize,
+    pub head_dim: usize,
+    pub n_ctx: usize,
+    pub n_vocab: usize,
+    pub rms_eps: f32,
+    pub rope_base: f32,
+    /// Rotary pairs are (i, i + head_dim/2) instead of (2i, 2i+1), as llama.cpp does for Qwen.
+    pub rope_neox: bool,
+}
+
+impl ModelConfig {
+    /// Floats of keys (or of values) one token adds to the cache in one layer.
+    pub fn kv_dim(&self) -> usize {
+        self.n_kv_head * self.head_dim
+    }
+
+    /// Bytes of cache one token occupies: keys and values of every layer, as f32.
+    pub fn kv_bytes_per_token(&self) -> usize {
+        self.n_layer * 2 * self.kv_dim() * 4
+    }
+}
+
+pub struct Layer {
+    pub attn_norm: Vec<f32>,
+    pub wq: Mat,
+    pub wk: Mat,
+    pub wv: Mat,
+    pub wo: Mat,
+    /// Qwen3: RMSNorm weights applied to each head's query and key (length head_dim).
+    pub q_norm: Option<Vec<f32>>,
+    pub k_norm: Option<Vec<f32>>,
+    pub ffn_norm: Vec<f32>,
+    pub w_gate: Mat,
+    pub w_up: Mat,
+    pub w_down: Mat,
+}
+
+pub struct Model {
+    weights: MappedWeights,
+    pub header: GgufHeader,
+    pub cfg: ModelConfig,
+    pub tok_embd: Mat,
+    pub layers: Vec<Layer>,
+    pub out_norm: Vec<f32>,
+    /// The output projection; the token embedding again when the model ties them.
+    pub out: Mat,
+}
+
+#[inline]
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let frac = (h & 0x3ff) as u32;
+    let bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            // Subnormal: shift the fraction up until its top bit is the implicit one.
+            let shift = frac.leading_zeros() - 21;
+            sign | ((113 - shift) << 23) | ((frac << shift) & 0x3ff) << 13
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (frac << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (frac << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// Sum of `q[i] * x[i]` over one 32-value block, in 8 independent lanes so the
+/// compiler can use SIMD without reordering any single lane's additions.
+#[inline]
+fn dot_q8_block(q: &[u8], x: &[f32]) -> f32 {
+    let mut acc = [0f32; 8];
+    for (qc, xc) in q.chunks_exact(8).zip(x.chunks_exact(8)) {
+        for j in 0..8 {
+            acc[j] += (qc[j] as i8) as f32 * xc[j];
+        }
+    }
+    (acc[0] + acc[4]) + (acc[1] + acc[5]) + ((acc[2] + acc[6]) + (acc[3] + acc[7]))
+}
+
+#[inline]
+fn dot_f32_bytes(w: &[u8], x: &[f32]) -> f32 {
+    let mut acc = [0f32; 8];
+    let mut wc = w.chunks_exact(32);
+    let mut xc = x.chunks_exact(8);
+    for (wb, xb) in (&mut wc).zip(&mut xc) {
+        for j in 0..8 {
+            acc[j] += f32::from_le_bytes([wb[4 * j], wb[4 * j + 1], wb[4 * j + 2], wb[4 * j + 3]]) * xb[j];
+        }
+    }
+    let mut s = (acc[0] + acc[4]) + (acc[1] + acc[5]) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+    for (wb, xv) in wc.remainder().chunks_exact(4).zip(xc.remainder()) {
+        s += f32::from_le_bytes([wb[0], wb[1], wb[2], wb[3]]) * xv;
+    }
+    s
+}
+
+impl Model {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, ModelError> {
+        let weights = MappedWeights::open(path).map_err(|e| match e {
+            crate::ComputeError::Io(io) => ModelError::Io(io),
+            other => ModelError::Unsupported(other.to_string()),
+        })?;
+        let header = GgufHeader::parse(weights.as_bytes())?;
+        let arch = header.architecture().ok_or_else(|| ModelError::Missing("general.architecture".into()))?.to_string();
+
+        let meta = |key: &str| -> Result<&GgufValue, ModelError> {
+            let full = format!("{arch}.{key}");
+            header.metadata.get(&full).ok_or(ModelError::Missing(full))
+        };
+        let int = |key: &str| -> Result<usize, ModelError> {
+            meta(key)?.as_usize().ok_or_else(|| ModelError::Unsupported(format!("{arch}.{key} is not an integer")))
+        };
+
+        let n_layer = int("block_count")?;
+        let n_embd = int("embedding_length")?;
+        let n_ff = int("feed_forward_length")?;
+        let n_head = int("attention.head_count")?;
+        let n_kv_head = int("attention.head_count_kv").unwrap_or(n_head);
+        let head_dim = int("attention.key_length").unwrap_or(n_embd / n_head.max(1));
+        let n_ctx = int("context_length").unwrap_or(2048);
+        let rms_eps = meta("attention.layer_norm_rms_epsilon").ok().and_then(GgufValue::as_f32).unwrap_or(1e-5);
+        let rope_base = meta("rope.freq_base").ok().and_then(GgufValue::as_f32).unwrap_or(10000.0);
+        if n_head == 0 || n_kv_head == 0 || n_head % n_kv_head != 0 || head_dim % 2 != 0 {
+            return Err(ModelError::Unsupported(format!("attention shape {n_head} heads, {n_kv_head} key/value heads, head size {head_dim}")));
+        }
+        let name = header.metadata.get("general.name").and_then(GgufValue::as_str).unwrap_or(&arch).to_string();
+
+        let bytes = weights.as_bytes();
+        let mat = |name: &str, rows: usize, cols: usize| -> Result<Mat, ModelError> {
+            let info = header.tensors.get(name).ok_or_else(|| ModelError::Missing(name.to_string()))?;
+            // GGUF lists the innermost dimension first: a [rows, cols] matrix is stored as dims [cols, rows].
+            if info.dims.len() != 2 || info.dims[0] as usize != cols || info.dims[1] as usize != rows {
+                return Err(ModelError::Unsupported(format!("{name} has shape {:?}, expected [{cols}, {rows}]", info.dims)));
+            }
+            let (dtype, row_bytes) = match info.ggml_type {
+                0 => (DType::F32, cols * 4),
+                1 => (DType::F16, cols * 2),
+                8 if cols % Q8_BLOCK == 0 => (DType::Q8_0, cols / Q8_BLOCK * Q8_BLOCK_BYTES),
+                t => return Err(ModelError::Unsupported(format!("{name} uses weight format {t}; only F32, F16 and Q8_0 are supported"))),
+            };
+            let off = header.data_offset.checked_add(info.offset as usize).ok_or_else(|| ModelError::Unsupported(format!("{name} offset")))?;
+            let end = rows.checked_mul(row_bytes).and_then(|n| off.checked_add(n));
+            if end.is_none_or(|e| e > bytes.len()) {
+                return Err(ModelError::Unsupported(format!("{name} runs past the end of the file")));
+            }
+            Ok(Mat { off, rows, cols, dtype, row_bytes })
+        };
+        let vec = |name: &str, len: usize| -> Result<Vec<f32>, ModelError> {
+            let info = header.tensors.get(name).ok_or_else(|| ModelError::Missing(name.to_string()))?;
+            if info.dims.len() != 1 || info.dims[0] as usize != len || info.ggml_type != 0 {
+                return Err(ModelError::Unsupported(format!("{name}: expected {len} f32 values")));
+            }
+            let raw = header.tensor_slice(bytes, name, len * 4).ok_or_else(|| ModelError::Unsupported(format!("{name} runs past the end of the file")))?;
+            Ok(raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        };
+        let opt_vec = |name: &str, len: usize| -> Result<Option<Vec<f32>>, ModelError> {
+            if header.tensors.contains_key(name) { vec(name, len).map(Some) } else { Ok(None) }
+        };
+
+        let n_vocab = header.tensors.get("token_embd.weight").map(|t| t.dims.get(1).copied().unwrap_or(0) as usize)
+            .ok_or_else(|| ModelError::Missing("token_embd.weight".into()))?;
+        let tok_embd = mat("token_embd.weight", n_vocab, n_embd)?;
+        let kv = n_kv_head * head_dim;
+        let qd = n_head * head_dim;
+        let mut layers = Vec::with_capacity(n_layer);
+        for i in 0..n_layer {
+            let p = |s: &str| format!("blk.{i}.{s}");
+            layers.push(Layer {
+                attn_norm: vec(&p("attn_norm.weight"), n_embd)?,
+                wq: mat(&p("attn_q.weight"), qd, n_embd)?,
+                wk: mat(&p("attn_k.weight"), kv, n_embd)?,
+                wv: mat(&p("attn_v.weight"), kv, n_embd)?,
+                wo: mat(&p("attn_output.weight"), n_embd, qd)?,
+                q_norm: opt_vec(&p("attn_q_norm.weight"), head_dim)?,
+                k_norm: opt_vec(&p("attn_k_norm.weight"), head_dim)?,
+                ffn_norm: vec(&p("ffn_norm.weight"), n_embd)?,
+                w_gate: mat(&p("ffn_gate.weight"), n_ff, n_embd)?,
+                w_up: mat(&p("ffn_up.weight"), n_ff, n_embd)?,
+                w_down: mat(&p("ffn_down.weight"), n_embd, n_ff)?,
+            });
+        }
+        let out_norm = vec("output_norm.weight", n_embd)?;
+        let out = if header.tensors.contains_key("output.weight") { mat("output.weight", n_vocab, n_embd)? } else { tok_embd };
+
+        let rope_neox = matches!(arch.as_str(), "qwen2" | "qwen3");
+        let cfg = ModelConfig { arch, name, n_layer, n_embd, n_ff, n_head, n_kv_head, head_dim, n_ctx, n_vocab, rms_eps, rope_base, rope_neox };
+        Ok(Self { weights, header, cfg, tok_embd, layers, out_norm, out })
+    }
+
+    pub fn file_bytes(&self) -> usize {
+        self.weights.len()
+    }
+
+    #[inline]
+    fn row_bytes(&self, m: &Mat, r: usize) -> &[u8] {
+        let start = m.off + r * m.row_bytes;
+        &self.weights.as_bytes()[start..start + m.row_bytes]
+    }
+
+    /// `y = m * x`.
+    pub fn matvec(&self, m: &Mat, x: &[f32], y: &mut [f32]) {
+        assert!(x.len() == m.cols && y.len() == m.rows, "matvec shape");
+        for (r, out) in y.iter_mut().enumerate() {
+            *out = self.dot_row(m, r, x);
+        }
+    }
+
+    /// Dot product of row `r` of `m` with `x`.
+    #[inline]
+    pub fn dot_row(&self, m: &Mat, r: usize, x: &[f32]) -> f32 {
+        let row = self.row_bytes(m, r);
+        match m.dtype {
+            DType::Q8_0 => {
+                let mut s = 0f32;
+                for (blk, xb) in row.chunks_exact(Q8_BLOCK_BYTES).zip(x.chunks_exact(Q8_BLOCK)) {
+                    let scale = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    s += scale * dot_q8_block(&blk[2..], xb);
+                }
+                s
+            }
+            DType::F32 => dot_f32_bytes(row, x),
+            DType::F16 => {
+                let mut s = 0f32;
+                for (wb, xv) in row.chunks_exact(2).zip(x) {
+                    s += f16_to_f32(u16::from_le_bytes([wb[0], wb[1]])) * xv;
+                }
+                s
+            }
+        }
+    }
+
+    /// Row `r` of `m` as f32 (a token's embedding).
+    pub fn row(&self, m: &Mat, r: usize, out: &mut [f32]) {
+        assert!(out.len() == m.cols && r < m.rows, "row shape");
+        let row = self.row_bytes(m, r);
+        match m.dtype {
+            DType::Q8_0 => {
+                for (blk, ob) in row.chunks_exact(Q8_BLOCK_BYTES).zip(out.chunks_exact_mut(Q8_BLOCK)) {
+                    let scale = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    for (o, &q) in ob.iter_mut().zip(&blk[2..]) {
+                        *o = (q as i8) as f32 * scale;
+                    }
+                }
+            }
+            DType::F32 => {
+                for (o, c) in out.iter_mut().zip(row.chunks_exact(4)) {
+                    *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                }
+            }
+            DType::F16 => {
+                for (o, c) in out.iter_mut().zip(row.chunks_exact(2)) {
+                    *o = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_floats_convert_exactly() {
+        for (h, f) in [(0x0000u16, 0.0f32), (0x3c00, 1.0), (0xc000, -2.0), (0x3555, 0.333_251_95), (0x0001, 5.960_464_5e-8), (0x7bff, 65504.0), (0x0400, 6.103_515_6e-5)] {
+            assert_eq!(f16_to_f32(h), f, "{h:#06x}");
+        }
+        assert!(f16_to_f32(0x7c00).is_infinite() && f16_to_f32(0x7e00).is_nan());
+    }
+
+    #[test]
+    fn q8_block_dot_matches_plain_sum() {
+        let q: Vec<u8> = (0..32).map(|i| (i as i8 * 7 - 100) as u8).collect();
+        let x: Vec<f32> = (0..32).map(|i| (i as f32 - 15.5) * 0.25).collect();
+        let want: f32 = q.iter().zip(&x).map(|(&a, &b)| (a as i8) as f32 * b).sum();
+        assert!((dot_q8_block(&q, &x) - want).abs() < 1e-2);
+    }
+}

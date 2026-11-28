@@ -4,7 +4,9 @@
 //! - [`blocks`]: the weight formats (F32, F16, Q4_0 ... Q8_0, Q4_K, Q5_K, Q6_K).
 //! - [`quant`]: the integer matrix kernels, chosen from the CPU at start-up.
 //! - [`infer`]: the forward pass, the key/value cache interface and sampling.
+//! - [`kvcache`]: how the attention cache stores keys and values (f32, int8, rotated int8).
 //! - [`pool`]: the threads the matrix-vector products are shared out between.
+//! - [`draft`]: drafting the next tokens from the context (prompt lookup).
 //! - [`sample`]: choosing tokens (penalties, top-k/p, min-p, temperature, seeds, stop strings).
 //! - [`tokenizer`]: byte-level BPE as llama.cpp does it.
 //! - [`grammar`]: structured output: a JSON Schema compiled to a byte grammar,
@@ -17,9 +19,11 @@
 //! One optional dependency (`memmap2`, the `mmap` feature, on by default).
 
 pub mod blocks;
+pub mod draft;
 pub mod gguf;
 pub mod grammar;
 pub mod infer;
+pub mod kvcache;
 pub mod json;
 pub mod model;
 pub mod pool;

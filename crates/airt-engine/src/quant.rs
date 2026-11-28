@@ -12,12 +12,15 @@
 //! | `dotprod` | arm64 with SDOT (Pi 5, Jetson Orin, M1+) | 2 dot products |
 //! | `neon`    | any arm64 (Pi 4), and unkernel's kwemu  | widening multiply-adds |
 //! | `avx2`    | x86-64 with AVX2 and FMA (2013+)        | 1 multiply-add pair |
+//! | `simd128` | WebAssembly built with `+simd128`       | 4 widening multiplies |
 //! | `scalar`  | anything else                           | plain Rust     |
 //! | `float`   | the old reference: weights times f32    | no quantized input |
 //!
-//! `AIRT_KERNEL=float|scalar|neon|dotprod|avx2` picks one by name (for tests
-//! and comparisons); a kernel the CPU cannot run is refused and the best one
-//! is used. The `neon` kernel only uses instructions that kwemu, unkernel's
+//! `AIRT_KERNEL=float|scalar|neon|dotprod|avx2|simd128` picks one by name
+//! (for tests and comparisons); a kernel the CPU cannot run is refused and the
+//! best one is used. WebAssembly has no run-time feature detection: a module
+//! that uses SIMD instructions does not load at all where they are missing, so
+//! `simd128` exists only in modules compiled with `-C target-feature=+simd128`. The `neon` kernel only uses instructions that kwemu, unkernel's
 //! arm64 emulator, compiles to WebAssembly (SMULL/SMLAL, SXTL, ADD, ADDV),
 //! so the same binary is fast there and on hardware.
 
@@ -35,10 +38,11 @@ pub enum Kernel {
     Neon,
     Dotprod,
     Avx2,
+    Simd128,
 }
 
 impl Kernel {
-    pub const ALL: [Kernel; 5] = [Kernel::Float, Kernel::Scalar, Kernel::Neon, Kernel::Dotprod, Kernel::Avx2];
+    pub const ALL: [Kernel; 6] = [Kernel::Float, Kernel::Scalar, Kernel::Neon, Kernel::Dotprod, Kernel::Avx2, Kernel::Simd128];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -47,6 +51,7 @@ impl Kernel {
             Kernel::Neon => "neon",
             Kernel::Dotprod => "dotprod",
             Kernel::Avx2 => "avx2",
+            Kernel::Simd128 => "simd128",
         }
     }
 
@@ -64,6 +69,8 @@ impl Kernel {
             Kernel::Dotprod => std::arch::is_aarch64_feature_detected!("dotprod"),
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx2 => is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"),
+            // Fixed when the module is compiled (see the module comment).
+            Kernel::Simd128 => cfg!(all(target_arch = "wasm32", target_feature = "simd128")),
             #[allow(unreachable_patterns)]
             _ => false,
         }
@@ -71,7 +78,7 @@ impl Kernel {
 
     /// The fastest kernel this CPU can run.
     pub fn best() -> Kernel {
-        [Kernel::Dotprod, Kernel::Avx2, Kernel::Neon].into_iter().find(|k| k.available()).unwrap_or(Kernel::Scalar)
+        [Kernel::Dotprod, Kernel::Avx2, Kernel::Simd128, Kernel::Neon].into_iter().find(|k| k.available()).unwrap_or(Kernel::Scalar)
     }
 
     /// `AIRT_KERNEL` if it names a kernel this CPU can run, else the best one.
@@ -176,6 +183,9 @@ pub fn dot_q8(kernel: Kernel, row: &[u8], x: &Q8Vec) -> f32 {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: lengths checked above; the caller chose an available kernel.
         Kernel::Avx2 => unsafe { avx2::dot(row, &x.qs, &x.d) },
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        // SAFETY: lengths checked above; the module was compiled with simd128.
+        Kernel::Simd128 => unsafe { simd128::dot(row, &x.qs, &x.d) },
         _ => dot_scalar(row, &x.qs, &x.d),
     }
 }
@@ -337,6 +347,53 @@ mod avx2 {
     }
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod simd128 {
+    use super::{f16_scale, Q8_BLOCK_BYTES, QK};
+    use core::arch::wasm32::*;
+
+    /// One block's 32 byte products as four 32-bit lanes. Each 16-bit lane
+    /// adds two products, at most 2 * 128 * 127 = 32512, which fits because
+    /// input bytes are never -128 (`Q8Vec::quantize` keeps them in -127..=127).
+    #[inline(always)]
+    unsafe fn block_sums(blk: *const u8, xq: *const i8) -> v128 {
+        // SAFETY: the caller hands 34 readable weight bytes and 32 input bytes;
+        // wasm loads have no alignment requirement.
+        unsafe {
+            let w0 = v128_load(blk.add(2) as *const v128);
+            let w1 = v128_load(blk.add(18) as *const v128);
+            let x0 = v128_load(xq as *const v128);
+            let x1 = v128_load(xq.add(16) as *const v128);
+            let p0 = i16x8_add(i16x8_extmul_low_i8x16(w0, x0), i16x8_extmul_high_i8x16(w0, x0));
+            let p1 = i16x8_add(i16x8_extmul_low_i8x16(w1, x1), i16x8_extmul_high_i8x16(w1, x1));
+            i32x4_add(i32x4_extadd_pairwise_i16x8(p0), i32x4_extadd_pairwise_i16x8(p1))
+        }
+    }
+
+    /// WebAssembly SIMD (128-bit). Per block: widening multiplies into 16 bits,
+    /// pairwise widening adds into 32, an add across the lanes, then the block
+    /// is scaled and added in floats exactly as `dot_scalar` does, so the
+    /// result is the same to the bit (and a wasm build writes the same tokens
+    /// as the scalar and neon kernels). Under V8 this is as fast as keeping
+    /// per-lane float accumulators, which would round differently.
+    pub unsafe fn dot(row: &[u8], qs: &[i8], d: &[f32]) -> f32 {
+        let (wp, xp) = (row.as_ptr(), qs.as_ptr());
+        let mut s = 0f32;
+        for (b, &dx) in d.iter().enumerate() {
+            // SAFETY: the caller checked row.len() == d.len() * 34 and qs.len() == d.len() * 32.
+            unsafe {
+                let blk = wp.add(b * Q8_BLOCK_BYTES);
+                let dw = f16_scale(u16::from_le((blk as *const u16).read_unaligned()));
+                let v = block_sums(blk, xp.add(b * QK));
+                let v = i32x4_add(v, i32x4_shuffle::<2, 3, 0, 1>(v, v));
+                let v = i32x4_add(v, i32x4_shuffle::<1, 0, 3, 2>(v, v));
+                s += dw * dx * i32x4_extract_lane::<0>(v) as f32;
+            }
+        }
+        s
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,6 +484,10 @@ mod tests {
                 let got = dot_q8(k, &row, &q);
                 let tol = 1e-5 * want.abs().max(1.0);
                 assert!((got - want).abs() <= tol, "{k} on {blocks} blocks: {got} vs {want}");
+                if matches!(k, Kernel::Neon | Kernel::Simd128) {
+                    // These two add up blocks in the scalar kernel's order.
+                    assert_eq!(got.to_bits(), want.to_bits(), "{k} on {blocks} blocks rounds differently");
+                }
             }
             // And the integer result is close to the float one (weights times unquantized x).
             let float: f32 = row.chunks_exact(Q8_BLOCK_BYTES).zip(x.chunks_exact(QK))
@@ -445,6 +506,8 @@ mod tests {
             assert_eq!(Kernel::parse(k.name()), Some(k));
         }
         assert_eq!(Kernel::parse("NEON"), Some(Kernel::Neon));
+        assert_eq!(Kernel::parse("simd128"), Some(Kernel::Simd128));
+        assert_eq!(Kernel::Simd128.available(), cfg!(all(target_arch = "wasm32", target_feature = "simd128")));
         assert_eq!(Kernel::parse("gpu"), None);
         assert!(Kernel::best().available());
     }

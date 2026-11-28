@@ -6,6 +6,7 @@
 //! likes: `VecKv` is a plain buffer; `airtd` keeps it in its shared,
 //! copy-on-write cache blocks.
 
+use crate::kvcache::KvLayout;
 use crate::model::Model;
 use crate::pool::{Pool, SyncPtr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -67,7 +68,7 @@ fn lap(clock: &mut Option<Instant>, times: &mut Option<PhaseTimes>, phase: fn(&m
 /// Where the keys and values of earlier tokens are kept.
 ///
 /// A slot holds one token's keys then its values for one layer:
-/// `2 * cfg.kv_dim()` little-endian f32, so `8 * cfg.kv_dim()` bytes.
+/// `model.kv.slot_bytes()` bytes in the model's cache format (see `kvcache`).
 /// Shared by the pool's threads during attention (read only), hence `Sync`.
 pub trait KvStore: Sync {
     fn slot(&self, layer: usize, pos: usize) -> &[u8];
@@ -83,7 +84,7 @@ pub struct VecKv {
 
 impl VecKv {
     pub fn new(model: &Model) -> Self {
-        Self { n_layer: model.cfg.n_layer, slot_bytes: 8 * model.cfg.kv_dim(), data: Vec::new() }
+        Self { n_layer: model.cfg.n_layer, slot_bytes: model.kv.slot_bytes(), data: Vec::new() }
     }
     fn range(&self, layer: usize, pos: usize) -> std::ops::Range<usize> {
         let start = (pos * self.n_layer + layer) * self.slot_bytes;
@@ -104,10 +105,6 @@ impl KvStore for VecKv {
     }
 }
 
-#[inline]
-fn f32_at(bytes: &[u8], i: usize) -> f32 {
-    f32::from_le_bytes([bytes[4 * i], bytes[4 * i + 1], bytes[4 * i + 2], bytes[4 * i + 3]])
-}
 
 /// `x . y` where `y` is stored as little-endian f32 bytes.
 #[inline]
@@ -115,10 +112,10 @@ fn f32_at(bytes: &[u8], i: usize) -> f32 {
 /// of `q` against the cached keys of key/value head `kvh`, softmax, and the
 /// weighted sum of the cached values into `out`.
 #[allow(clippy::too_many_arguments)]
-fn attend(kv: &dyn KvStore, l: usize, kvh: usize, kvd: usize, hd: usize, q: &[f32], scale: f32, scores: &mut [f32], out: &mut [f32]) {
+fn attend(kv: &dyn KvStore, layout: &KvLayout, l: usize, kvh: usize, q: &[f32], scale: f32, scores: &mut [f32], out: &mut [f32]) {
     let mut max = f32::NEG_INFINITY;
     for (p, s) in scores.iter_mut().enumerate() {
-        *s = dot_bytes(q, &kv.slot(l, p)[kvh * hd * 4..(kvh + 1) * hd * 4]) * scale;
+        *s = layout.key_dot(kv.slot(l, p), kvh, q) * scale;
         max = max.max(*s);
     }
     let mut sum = 0.0;
@@ -128,29 +125,10 @@ fn attend(kv: &dyn KvStore, l: usize, kvh: usize, kvd: usize, hd: usize, q: &[f3
     }
     out.fill(0.0);
     for (p, &e) in scores.iter().enumerate() {
-        let w = e / sum;
-        let vals = &kv.slot(l, p)[(kvd + kvh * hd) * 4..(kvd + (kvh + 1) * hd) * 4];
-        for (o, vb) in out.iter_mut().zip(vals.chunks_exact(4)) {
-            *o += w * f32::from_le_bytes([vb[0], vb[1], vb[2], vb[3]]);
-        }
+        layout.add_value(kv.slot(l, p), kvh, e / sum, out);
     }
 }
 
-fn dot_bytes(x: &[f32], y: &[u8]) -> f32 {
-    let mut acc = [0f32; 8];
-    let mut xc = x.chunks_exact(8);
-    let mut yc = y.chunks_exact(32);
-    for (xb, yb) in (&mut xc).zip(&mut yc) {
-        for j in 0..8 {
-            acc[j] += xb[j] * f32_at(yb, j);
-        }
-    }
-    let mut s = (acc[0] + acc[4]) + (acc[1] + acc[5]) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
-    for (i, xv) in xc.remainder().iter().enumerate() {
-        s += xv * f32_at(yc.remainder(), i);
-    }
-    s
-}
 
 /// `out = x / rms(x) * weight`.
 fn rmsnorm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
@@ -163,6 +141,7 @@ fn rmsnorm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
 
 /// Scratch space and tables for running one model. Holds no conversation state.
 pub struct Engine {
+    // Per-token buffers, `n` tokens of each in a batch.
     x: Vec<f32>,
     h: Vec<f32>,
     q: Vec<f32>,
@@ -175,13 +154,28 @@ pub struct Engine {
     norm_tmp: Vec<f32>,
     /// Rotary frequencies, one per pair of a head's dimensions.
     inv_freq: Vec<f32>,
+    /// The scores of every possible next token after the last token run.
     pub logits: Vec<f32>,
-    /// The current matrix input, quantized (when the model's kernel is not `float`).
-    qx: Q8Vec,
+    /// With `Logits::All`: the scores after each token of the batch, one row
+    /// of `n_vocab` per token.
+    pub logits_all: Vec<f32>,
+    /// The current matrix inputs, quantized (when the model's kernel is not `float`).
+    qx: Vec<Q8Vec>,
     /// Threads for the matrix-vector products.
     pool: Pool,
     /// Some: every forward pass adds its time per phase here.
     pub profile: Option<PhaseTimes>,
+}
+
+/// Which next-token scores a forward pass computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Logits {
+    /// None: the tokens only fill the cache (a prompt's beginning).
+    None,
+    /// After the last token, into `Engine::logits`.
+    Last,
+    /// After every token, into `Engine::logits_all` (checking drafted tokens).
+    All,
 }
 
 impl Engine {
@@ -197,19 +191,20 @@ impl Engine {
             .map(|i| c.rope_base.powf(-2.0 * i as f32 / c.head_dim as f32) / c.rope_factors.get(i).copied().unwrap_or(1.0))
             .collect();
         Self {
-            x: vec![0.0; c.n_embd],
-            h: vec![0.0; c.n_embd],
-            q: vec![0.0; c.n_head * c.head_dim],
-            kv: vec![0.0; 2 * c.kv_dim()],
-            att_out: vec![0.0; c.n_head * c.head_dim],
-            proj: vec![0.0; c.n_embd],
-            gate: vec![0.0; c.n_ff],
-            up: vec![0.0; c.n_ff],
+            x: Vec::new(),
+            h: Vec::new(),
+            q: Vec::new(),
+            kv: Vec::new(),
+            att_out: Vec::new(),
+            proj: Vec::new(),
+            gate: Vec::new(),
+            up: Vec::new(),
             scores: Vec::new(),
             norm_tmp: vec![0.0; c.head_dim],
             inv_freq,
             logits: vec![0.0; c.n_vocab],
-            qx: Q8Vec::new(),
+            logits_all: Vec::new(),
+            qx: Vec::new(),
             pool: Pool::new(threads),
             profile: None,
         }
@@ -220,39 +215,52 @@ impl Engine {
         self.pool.threads()
     }
 
-    /// Rotate each head of `v` (heads of `head_dim` floats) to position `pos`.
-    fn rope(&self, v: &mut [f32], head_dim: usize, pos: usize, neox: bool) {
-        let half = head_dim / 2;
-        for head in v.chunks_exact_mut(head_dim) {
-            for i in 0..half {
-                let (a, b) = if neox { (i, i + half) } else { (2 * i, 2 * i + 1) };
-                let (sin, cos) = (pos as f32 * self.inv_freq[i]).sin_cos();
-                let (x0, x1) = (head[a], head[b]);
-                head[a] = x0 * cos - x1 * sin;
-                head[b] = x0 * sin + x1 * cos;
-            }
-        }
-    }
 
     /// Run `token` at position `pos` (every earlier position must be in `kv`),
     /// storing its keys and values there. With `want_logits`, `self.logits`
     /// then holds the scores of every possible next token.
     pub fn forward(&mut self, model: &Model, kv: &mut dyn KvStore, token: u32, pos: usize, want_logits: bool) {
+        self.forward_batch(model, kv, &[token], pos, if want_logits { Logits::Last } else { Logits::None });
+    }
+
+    /// Run `tokens` at positions `pos .. pos + tokens.len()` together (every
+    /// earlier position must be in `kv`), storing their keys and values. Each
+    /// weight row is read once for the whole batch, so on hardware where
+    /// memory is the limit a batch costs little more than one token: a
+    /// prompt, or drafted tokens to check. Each token attends to the
+    /// positions up to its own, so the result is the same as one at a time
+    /// (up to the order of float additions in the attention).
+    pub fn forward_batch(&mut self, model: &Model, kv: &mut dyn KvStore, tokens: &[u32], pos: usize, want: Logits) {
+        let n = tokens.len();
+        if n == 0 {
+            return;
+        }
         let c = &model.cfg;
-        let (hd, kvd) = (c.head_dim, c.kv_dim());
+        let (hd, kvd, qd, e) = (c.head_dim, c.kv_dim(), c.n_head * c.head_dim, c.n_embd);
         let group = c.n_head / c.n_kv_head;
         let scale = 1.0 / (hd as f32).sqrt();
+        for (buf, len) in [(&mut self.x, e), (&mut self.h, e), (&mut self.q, qd), (&mut self.kv, 2 * kvd), (&mut self.att_out, qd), (&mut self.proj, e), (&mut self.gate, c.n_ff), (&mut self.up, c.n_ff)] {
+            buf.resize(n * len, 0.0);
+        }
+        self.qx.resize_with(n, Q8Vec::new);
         let mut clock = self.profile.is_some().then(Instant::now);
-        model.row(&model.tok_embd, token as usize, &mut self.x);
+        for (t, &token) in tokens.iter().enumerate() {
+            model.row(&model.tok_embd, token as usize, &mut self.x[t * e..(t + 1) * e]);
+        }
         lap(&mut clock, &mut self.profile, |t| &mut t.embed);
 
         for (l, layer) in model.layers.iter().enumerate() {
             // Attention.
-            rmsnorm(&self.x, &layer.attn_norm, c.rms_eps, &mut self.h);
+            for t in 0..n {
+                rmsnorm(&self.x[t * e..(t + 1) * e], &layer.attn_norm, c.rms_eps, &mut self.h[t * e..(t + 1) * e]);
+            }
             lap(&mut clock, &mut self.profile, |t| &mut t.norms);
-            quantize(model, &self.h, &mut self.qx);
-            let (k, v) = self.kv.split_at_mut(kvd);
-            model.matvecs(&self.pool, &mut [(&layer.wq, &mut self.q), (&layer.wk, k), (&layer.wv, v)], &self.h, &self.qx);
+            quantize_all(model, &self.h, e, &mut self.qx);
+            // Keys and values of token t are kv[t * 2kvd ..][..kvd] and [kvd..2kvd]:
+            // projected into separate buffers, then interleaved.
+            let mut k = vec![0f32; n * kvd];
+            let mut v = vec![0f32; n * kvd];
+            model.matmuls(&self.pool, &mut [(&layer.wq, &mut self.q), (&layer.wk, &mut k), (&layer.wv, &mut v)], &self.h, &self.qx, n);
             lap(&mut clock, &mut self.profile, |t| &mut t.qkv);
             if let Some(w) = &layer.q_norm {
                 for head in self.q.chunks_exact_mut(hd) {
@@ -261,62 +269,70 @@ impl Engine {
                 }
             }
             if let Some(w) = &layer.k_norm {
-                for head in self.kv[..kvd].chunks_exact_mut(hd) {
+                for head in k.chunks_exact_mut(hd) {
                     self.norm_tmp.copy_from_slice(head);
                     rmsnorm(&self.norm_tmp, w, c.rms_eps, head);
                 }
             }
-            let mut q = std::mem::take(&mut self.q);
-            let mut keys = std::mem::take(&mut self.kv);
-            self.rope(&mut q, hd, pos, c.rope_neox);
-            self.rope(&mut keys[..kvd], hd, pos, c.rope_neox);
-            for (dst, src) in kv.slot_mut(l, pos).chunks_exact_mut(4).zip(&keys) {
-                dst.copy_from_slice(&src.to_le_bytes());
+            for t in 0..n {
+                let (qt, kt) = (&mut self.q[t * qd..(t + 1) * qd], &mut k[t * kvd..(t + 1) * kvd]);
+                rope(&self.inv_freq, qt, hd, pos + t, c.rope_neox);
+                rope(&self.inv_freq, kt, hd, pos + t, c.rope_neox);
+                if model.kv.rotates() {
+                    model.kv.rotate(qt);
+                    model.kv.rotate(kt);
+                }
+                model.kv.write(kv.slot_mut(l, pos + t), kt, &v[t * kvd..(t + 1) * kvd]);
             }
-            self.kv = keys;
             lap(&mut clock, &mut self.profile, |t| &mut t.rope_cache);
 
-            // Attention, one head at a time on each of the pool's threads.
-            let n_ctx = pos + 1;
-            self.scores.resize(c.n_head * n_ctx, 0.0);
+            // Attention, one (token, head) at a time on each of the pool's threads.
+            let n_ctx = pos + n;
+            self.scores.resize(n * c.n_head * n_ctx, 0.0);
             {
                 let (scores, att) = (SyncPtr(self.scores.as_mut_ptr()), SyncPtr(self.att_out.as_mut_ptr()));
-                let (kv_read, q_all): (&dyn KvStore, &[f32]) = (&*kv, &q);
+                let (kv_read, q_all): (&dyn KvStore, &[f32]) = (&*kv, &self.q);
                 let next = AtomicUsize::new(0);
                 self.pool.run(&|_| loop {
-                    let head = next.fetch_add(1, Ordering::Relaxed);
-                    if head >= c.n_head {
+                    let job = next.fetch_add(1, Ordering::Relaxed);
+                    if job >= n * c.n_head {
                         break;
                     }
-                    // SAFETY: each head is taken once; its scores and output
-                    // ranges are disjoint from every other head's.
+                    let (t, head) = (job / c.n_head, job % c.n_head);
+                    // SAFETY: each (token, head) is taken once; its scores and
+                    // output ranges are disjoint from every other's.
                     let (sc, out) = unsafe {
-                        (std::slice::from_raw_parts_mut(scores.get().add(head * n_ctx), n_ctx), std::slice::from_raw_parts_mut(att.get().add(head * hd), hd))
+                        (
+                            std::slice::from_raw_parts_mut(scores.get().add(job * n_ctx), pos + t + 1),
+                            std::slice::from_raw_parts_mut(att.get().add(t * qd + head * hd), hd),
+                        )
                     };
-                    attend(kv_read, l, head / group, kvd, hd, &q_all[head * hd..(head + 1) * hd], scale, sc, out);
+                    let qh = &q_all[t * qd + head * hd..t * qd + (head + 1) * hd];
+                    attend(kv_read, &model.kv, l, head / group, qh, scale, sc, out);
                 });
             }
-            self.q = q;
             lap(&mut clock, &mut self.profile, |t| &mut t.attention);
-            quantize(model, &self.att_out, &mut self.qx);
-            model.matvecs(&self.pool, &mut [(&layer.wo, &mut self.proj)], &self.att_out, &self.qx);
+            quantize_all(model, &self.att_out, qd, &mut self.qx);
+            model.matmuls(&self.pool, &mut [(&layer.wo, &mut self.proj)], &self.att_out, &self.qx, n);
             lap(&mut clock, &mut self.profile, |t| &mut t.attn_out);
             for (x, p) in self.x.iter_mut().zip(&self.proj) {
                 *x += p;
             }
 
             // Feed-forward: down(silu(gate(h)) * up(h)).
-            rmsnorm(&self.x, &layer.ffn_norm, c.rms_eps, &mut self.h);
+            for t in 0..n {
+                rmsnorm(&self.x[t * e..(t + 1) * e], &layer.ffn_norm, c.rms_eps, &mut self.h[t * e..(t + 1) * e]);
+            }
             lap(&mut clock, &mut self.profile, |t| &mut t.norms);
-            quantize(model, &self.h, &mut self.qx);
-            model.matvecs(&self.pool, &mut [(&layer.w_gate, &mut self.gate), (&layer.w_up, &mut self.up)], &self.h, &self.qx);
+            quantize_all(model, &self.h, e, &mut self.qx);
+            model.matmuls(&self.pool, &mut [(&layer.w_gate, &mut self.gate), (&layer.w_up, &mut self.up)], &self.h, &self.qx, n);
             lap(&mut clock, &mut self.profile, |t| &mut t.ffn_gate_up);
             for (g, u) in self.gate.iter_mut().zip(&self.up) {
                 *g = *g / (1.0 + (-*g).exp()) * u;
             }
             lap(&mut clock, &mut self.profile, |t| &mut t.norms);
-            quantize(model, &self.gate, &mut self.qx);
-            model.matvecs(&self.pool, &mut [(&layer.w_down, &mut self.proj)], &self.gate, &self.qx);
+            quantize_all(model, &self.gate, c.n_ff, &mut self.qx);
+            model.matmuls(&self.pool, &mut [(&layer.w_down, &mut self.proj)], &self.gate, &self.qx, n);
             lap(&mut clock, &mut self.profile, |t| &mut t.ffn_down);
             for (x, p) in self.x.iter_mut().zip(&self.proj) {
                 *x += p;
@@ -324,15 +340,50 @@ impl Engine {
             lap(&mut clock, &mut self.profile, |t| &mut t.norms);
         }
 
-        if want_logits {
-            rmsnorm(&self.x, &model.out_norm, c.rms_eps, &mut self.h);
-            quantize(model, &self.h, &mut self.qx);
-            model.matvecs(&self.pool, &mut [(&model.out, &mut self.logits)], &self.h, &self.qx);
+        match want {
+            Logits::None => {}
+            Logits::Last => {
+                rmsnorm(&self.x[(n - 1) * e..], &model.out_norm, c.rms_eps, &mut self.h[..e]);
+                quantize_all(model, &self.h[..e], e, &mut self.qx[..1]);
+                model.matmuls(&self.pool, &mut [(&model.out, &mut self.logits)], &self.h[..e], &self.qx[..1], 1);
+            }
+            Logits::All => {
+                for t in 0..n {
+                    rmsnorm(&self.x[t * e..(t + 1) * e], &model.out_norm, c.rms_eps, &mut self.h[t * e..(t + 1) * e]);
+                }
+                quantize_all(model, &self.h, e, &mut self.qx);
+                self.logits_all.resize(n * c.n_vocab, 0.0);
+                model.matmuls(&self.pool, &mut [(&model.out, &mut self.logits_all)], &self.h, &self.qx, n);
+                self.logits.copy_from_slice(&self.logits_all[(n - 1) * c.n_vocab..]);
+            }
+        }
+        if want != Logits::None {
             lap(&mut clock, &mut self.profile, |t| &mut t.logits);
         }
         if let Some(t) = self.profile.as_mut() {
-            t.tokens += 1;
+            t.tokens += n as u64;
         }
+    }
+}
+
+/// Rotate each head of `v` (heads of `head_dim` floats) to position `pos`.
+fn rope(inv_freq: &[f32], v: &mut [f32], head_dim: usize, pos: usize, neox: bool) {
+    let half = head_dim / 2;
+    for head in v.chunks_exact_mut(head_dim) {
+        for (i, &f) in inv_freq.iter().enumerate().take(half) {
+            let (a, b) = if neox { (i, i + half) } else { (2 * i, 2 * i + 1) };
+            let (sin, cos) = (pos as f32 * f).sin_cos();
+            let (x0, x1) = (head[a], head[b]);
+            head[a] = x0 * cos - x1 * sin;
+            head[b] = x0 * sin + x1 * cos;
+        }
+    }
+}
+
+/// Quantize each of the `qx.len()` inputs of `dim` values in `x` (see `quantize`).
+fn quantize_all(model: &Model, x: &[f32], dim: usize, qx: &mut [Q8Vec]) {
+    for (xt, q) in x.chunks_exact(dim).zip(qx.iter_mut()) {
+        quantize(model, xt, q);
     }
 }
 
@@ -346,16 +397,3 @@ fn quantize(model: &Model, x: &[f32], qx: &mut Q8Vec) {
 
 pub use crate::sample::{Sampler, Sampling};
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dot_bytes_matches_plain_dot() {
-        let x: Vec<f32> = (0..19).map(|i| i as f32 * 0.5 - 3.0).collect();
-        let y: Vec<f32> = (0..19).map(|i| 1.0 - i as f32 * 0.25).collect();
-        let bytes: Vec<u8> = y.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let want: f32 = x.iter().zip(&y).map(|(a, b)| a * b).sum();
-        assert!((dot_bytes(&x, &bytes) - want).abs() < 1e-4);
-    }
-}

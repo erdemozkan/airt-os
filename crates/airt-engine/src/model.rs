@@ -12,6 +12,7 @@ use crate::gguf::{GgufError, GgufHeader, GgufValue};
 pub use crate::blocks::DType;
 use crate::blocks::dequant_block;
 use crate::quant::{self, f16_scale, Kernel, Q8Vec, Q8_BLOCK_BYTES, QK as Q8_BLOCK};
+use crate::kvcache::{KvFormat, KvLayout};
 use crate::pool::{Pool, SyncPtr};
 use crate::weights::Weights;
 use std::fmt;
@@ -111,10 +112,6 @@ impl ModelConfig {
         self.n_kv_head * self.head_dim
     }
 
-    /// Bytes of cache one token occupies: keys and values of every layer, as f32.
-    pub fn kv_bytes_per_token(&self) -> usize {
-        self.n_layer * 2 * self.kv_dim() * 4
-    }
 }
 
 pub struct Layer {
@@ -144,6 +141,9 @@ pub struct Model {
     /// How Q8_0 matrix-vector products are computed (see `quant`); from
     /// `AIRT_KERNEL` or the CPU when the model is opened.
     pub kernel: Kernel,
+    /// How the attention cache stores keys and values (see `kvcache`); from
+    /// `AIRT_KV` when the model is opened.
+    pub kv: KvLayout,
 }
 
 #[inline]
@@ -296,7 +296,18 @@ impl Model {
         let rope_neox = matches!(arch.as_str(), "qwen2" | "qwen3");
         let rope_factors = opt_vec("rope_freqs.weight", head_dim / 2)?.unwrap_or_default();
         let cfg = ModelConfig { arch, name, n_layer, n_embd, n_ff, n_head, n_kv_head, head_dim, n_ctx, n_vocab, rms_eps, rope_base, rope_neox, rope_factors };
-        Ok(Self { weights, header, cfg, tok_embd, layers, out_norm, out, kernel: Kernel::from_env() })
+        let kv = KvLayout::new(KvFormat::from_env(), cfg.n_kv_head, cfg.head_dim);
+        Ok(Self { weights, header, cfg, tok_embd, layers, out_norm, out, kernel: Kernel::from_env(), kv })
+    }
+
+    /// Bytes of cache one token occupies: keys and values of every layer.
+    pub fn kv_bytes_per_token(&self) -> usize {
+        self.cfg.n_layer * self.kv.slot_bytes()
+    }
+
+    /// Store the cache in `format` from now on (before any cache is filled).
+    pub fn set_kv_format(&mut self, format: KvFormat) {
+        self.kv = KvLayout::new(format, self.cfg.n_kv_head, self.cfg.head_dim);
     }
 
     pub fn file_bytes(&self) -> usize {
@@ -327,28 +338,36 @@ impl Model {
     /// `y = m * x`, where `qx` is `x` quantized (`Q8Vec::quantize`) when
     /// `quantizes()` is true; it is only read for quantized matrices.
     pub fn matvec_q(&self, m: &Mat, x: &[f32], qx: &Q8Vec, y: &mut [f32]) {
-        self.check_matvec(m, x, qx, y.len());
-        self.rows_into(m, 0, x, qx, y);
+        self.check(m, x, std::slice::from_ref(qx), 1, y.len());
+        self.rows_into(m, 0, m.rows, x, std::slice::from_ref(qx), 1, y.as_mut_ptr());
     }
 
-    /// Several products with the same input (`qx` as for `matvec_q`), their
-    /// rows shared out between `pool`'s threads in small chunks taken from a
-    /// common counter, so that faster cores take more of them. Each row is
-    /// computed whole by one thread, so the result does not depend on the
-    /// number of threads.
+    /// Several products with the same input; see `matmuls`.
     pub fn matvecs(&self, pool: &Pool, jobs: &mut [(&Mat, &mut [f32])], x: &[f32], qx: &Q8Vec) {
+        self.matmuls(pool, jobs, x, std::slice::from_ref(qx), 1);
+    }
+
+    /// Products of up to four matrices with the same `n` inputs (`xs`: n rows
+    /// of `cols`; `qxs`: each quantized, as for `matvec_q`), into outputs of
+    /// n rows of `m.rows` each. The matrix rows are shared out between
+    /// `pool`'s threads in small chunks from a common counter, so faster
+    /// cores take more; each weight row is read once for all `n` inputs, which
+    /// is what makes a batch of tokens cheaper than one token at a time when
+    /// memory is the limit. Each output is computed whole by one thread, so
+    /// the result does not depend on the number of threads.
+    pub fn matmuls(&self, pool: &Pool, jobs: &mut [(&Mat, &mut [f32])], xs: &[f32], qxs: &[Q8Vec], n: usize) {
         for (m, y) in jobs.iter() {
-            self.check_matvec(m, x, qx, y.len());
+            self.check(m, xs, qxs, n, y.len());
         }
         let threads = pool.threads();
         if threads == 1 {
             for (m, y) in jobs.iter_mut() {
-                self.rows_into(m, 0, x, qx, y);
+                self.rows_into(m, 0, m.rows, xs, qxs, n, y.as_mut_ptr());
             }
             return;
         }
         const MAX_JOBS: usize = 4;
-        assert!(jobs.len() <= MAX_JOBS, "matvecs: at most {MAX_JOBS} matrices at once");
+        assert!(jobs.len() <= MAX_JOBS, "matmuls: at most {MAX_JOBS} matrices at once");
         // Per matrix: rows per chunk and the first chunk number.
         let mut plan = [(0usize, 0usize); MAX_JOBS];
         let mut total = 0;
@@ -370,29 +389,29 @@ impl Model {
             let (m, (rows, first)) = (mats[j].unwrap(), plan[j]);
             let start = (c - first) * rows;
             let end = (start + rows).min(m.rows);
-            // SAFETY: chunk c is handed out once, so this range of output j
-            // is written by this thread only; the outputs outlive `run`.
-            let y = unsafe { std::slice::from_raw_parts_mut(outs[j].get().add(start), end - start) };
-            self.rows_into(m, start, x, qx, y);
+            self.rows_into(m, start, end - start, xs, qxs, n, outs[j].get());
         });
     }
 
-    fn check_matvec(&self, m: &Mat, x: &[f32], qx: &Q8Vec, rows: usize) {
-        assert!(x.len() == m.cols && rows == m.rows, "matvec shape");
+    fn check(&self, m: &Mat, xs: &[f32], qxs: &[Q8Vec], n: usize, out: usize) {
+        assert!(xs.len() == n * m.cols && out == n * m.rows, "matmul shape");
         if m.dtype.is_quantized() && self.quantizes() {
-            assert!(qx.len() == m.cols, "matvec_q: the quantized input has {} values, the matrix {} columns", qx.len(), m.cols);
+            assert!(qxs.len() == n && qxs.iter().all(|q| q.len() == m.cols), "matmul: the quantized inputs do not match the matrix's {} columns", m.cols);
         }
     }
 
-    /// Rows `first .. first + y.len()` of `m` times the input, into `y`.
-    fn rows_into(&self, m: &Mat, first: usize, x: &[f32], qx: &Q8Vec, y: &mut [f32]) {
-        if m.dtype.is_quantized() && self.quantizes() {
-            for (r, out) in y.iter_mut().enumerate() {
-                *out = quant::dot_row(self.kernel, m.dtype, self.row_bytes(m, first + r), qx);
-            }
-        } else {
-            for (r, out) in y.iter_mut().enumerate() {
-                *out = self.dot_row(m, first + r, x);
+    /// Rows `first .. first + count` of `m` times each of the `n` inputs, into
+    /// `out` (n rows of `m.rows`). Callers hand out disjoint row ranges.
+    #[allow(clippy::too_many_arguments)]
+    fn rows_into(&self, m: &Mat, first: usize, count: usize, xs: &[f32], qxs: &[Q8Vec], n: usize, out: *mut f32) {
+        let quant = m.dtype.is_quantized() && self.quantizes();
+        for r in first..first + count {
+            let row = self.row_bytes(m, r);
+            for t in 0..n {
+                let v = if quant { quant::dot_row(self.kernel, m.dtype, row, &qxs[t]) } else { self.dot_row(m, r, &xs[t * m.cols..(t + 1) * m.cols]) };
+                // SAFETY: row r of input t is written by this call only (see
+                // `matmuls`), and `out` holds n * m.rows values.
+                unsafe { *out.add(t * m.rows + r) = v };
             }
         }
     }

@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AIRT direct</title>
+<style>
+	:root { color-scheme: dark; --bg: #0d1117; --panel: #161b22; --line: #30363d; --text: #d7dde5; --dim: #8b949e; --ok: #3fb950; --warn: #d29922; --bad: #f85149; --user: #1f2a37; }
+	* { box-sizing: border-box; }
+	html, body { height: 100%; margin: 0; }
+	body { display: flex; flex-direction: column; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+	header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+	h1 { margin: 0; font-size: 15px; font-weight: 600; }
+	#status { display: flex; align-items: center; gap: 8px; color: var(--dim); min-width: 0; }
+	#dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--warn); }
+	#dot.ok { background: var(--ok); } #dot.bad { background: var(--bad); }
+	#facts { margin-left: auto; color: var(--dim); font-variant-numeric: tabular-nums; }
+	button { font: inherit; color: var(--text); background: transparent; border: 1px solid var(--line); border-radius: 6px; padding: 4px 12px; cursor: pointer; }
+	button:hover:not(:disabled) { border-color: var(--dim); }
+	button:disabled { opacity: 0.5; cursor: default; }
+	button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px solid #58a6ff; outline-offset: -2px; }
+	#problems { margin: 0; padding: 12px 16px; color: var(--bad); white-space: pre-wrap; }
+	#problems:empty { display: none; }
+	#chat { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 16px; }
+	.msg { max-width: 860px; margin: 0 auto 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+	.msg.user { background: var(--user); border-radius: 8px; padding: 8px 12px; }
+	.msg .stats { display: block; margin-top: 4px; color: var(--dim); font-size: 12px; font-variant-numeric: tabular-nums; }
+	form { display: flex; flex-direction: column; gap: 8px; padding: 10px 16px 14px; background: var(--panel); border-top: 1px solid var(--line); }
+	.row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; max-width: 860px; width: 100%; margin: 0 auto; }
+	textarea { flex: 1; min-width: 0; resize: vertical; min-height: 44px; max-height: 40vh; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; }
+	label { color: var(--dim); font-size: 12px; display: flex; align-items: center; gap: 6px; }
+	input[type=number] { width: 70px; font: inherit; font-size: 12px; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; }
+	#send { align-self: stretch; }
+</style>
+</head>
+<body>
+<header>
+	<h1>AIRT direct</h1>
+	<div id="status"><span id="dot"></span><span id="state">Starting…</span></div>
+	<div id="facts"></div>
+	<button id="reset" type="button" disabled>New chat</button>
+</header>
+<pre id="problems" role="alert"></pre>
+<div id="chat" aria-live="polite"></div>
+<form id="form" novalidate>
+	<div class="row">
+		<textarea id="prompt" rows="2" placeholder="Ask something (Enter sends, Shift+Enter is a new line)" aria-label="Prompt" disabled></textarea>
+		<button id="send" type="submit" disabled>Send</button>
+	</div>
+	<div class="row">
+		<label>temperature <input id="temp" type="number" min="0" max="2" step="any" value="0"></label>
+		<label>top-k <input id="topk" type="number" min="0" step="1" value="40"></label>
+		<label>top-p <input id="topp" type="number" min="0.01" max="1" step="any" value="0.95"></label>
+		<label>max tokens <input id="max" type="number" min="1" step="1" value="256"></label>
+	</div>
+</form>
+
+<script type="module">
+// airt-engine compiled straight to WebAssembly: the model runs in this tab, on
+// its own thread, with no emulator. URL parameters: ?model=URL of a GGUF file
+// (default the SmolLM2 135M Q8_0 under /models/), ?wasm=URL of the module,
+// ?kernel=scalar|simd128 (the matrix kernel; default the best this module has).
+import { Airt, chatFormat, userTurn } from "./airt.mjs";
+
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const modelUrl = params.get("model") ?? "/models/SmolLM2-135M-Instruct-Q8_0.gguf";
+const wasmUrl = params.get("wasm") ?? "/airt.wasm";
+const mib = (b) => `${(b / 1048576).toFixed(0)} MiB`;
+
+function setState(text, kind) {
+	$("state").textContent = text;
+	$("dot").className = kind ?? "";
+}
+
+function addMessage(kind, text) {
+	const div = document.createElement("div");
+	div.className = `msg ${kind}`;
+	div.textContent = text;
+	$("chat").append(div);
+	div.scrollIntoView({ block: "end" });
+	return div;
+}
+
+let airt, format, turns = 0, ended = true, busy = null;
+
+function setBusy(controller) {
+	busy = controller;
+	$("send").textContent = controller ? "Stop" : "Send";
+	$("prompt").disabled = !!controller;
+	$("reset").disabled = !!controller;
+}
+
+async function send(user) {
+	const settings = {
+		temperature: Math.max(0, Number($("temp").value) || 0),
+		topK: Math.max(0, Math.floor(Number($("topk").value) || 0)),
+		topP: Math.min(1, Math.max(0.01, Number($("topp").value) || 1)),
+		seed: (Math.random() * 2 ** 32) >>> 0,
+	};
+	airt.setSampler(settings);
+	addMessage("user", user);
+	const reply = addMessage("assistant", "");
+	const body = document.createTextNode("");
+	const stats = document.createElement("span");
+	stats.className = "stats";
+	reply.append(body, stats);
+	const controller = new AbortController();
+	setBusy(controller);
+	setState("Reading the prompt…");
+	const prompt = userTurn(format, airt.info.arch, user, { first: turns === 0, ended });
+	let prefill = null;
+	try {
+		for await (const ev of airt.generate(prompt, { maxTokens: Math.max(1, Number($("max").value) || 256), signal: controller.signal })) {
+			const chat = $("chat");
+			const atBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
+			if (ev.kind === "prefill") {
+				prefill = ev;
+				setState("Writing…", "ok");
+			} else if (ev.kind === "token") {
+				body.textContent += ev.text;
+				stats.textContent = `${ev.n} tokens · ${(ev.n / ev.ms * 1000).toFixed(1)} tok/s`;
+			} else if (ev.kind === "done") {
+				turns++;
+				ended = ev.stopped === "stop";
+				const how = ev.stopped === "stop" ? "" : ev.stopped === "abort" ? " · stopped" : " · max tokens";
+				stats.textContent = `prompt ${prefill.tokens} tokens in ${(prefill.ms / 1000).toFixed(2)} s (${(prefill.tokens / prefill.ms * 1000).toFixed(1)} tok/s) · `
+					+ `reply ${ev.tokens} tokens in ${(ev.ms / 1000).toFixed(2)} s (${(ev.tokens / Math.max(ev.ms, 1e-3) * 1000).toFixed(1)} tok/s)${how} · context ${airt.pos}/${airt.info.n_ctx}`;
+			}
+			if (atBottom) chat.scrollTop = chat.scrollHeight;
+		}
+		setState("Ready", "ok");
+	} catch (e) {
+		if (airt.dead) {
+			stats.textContent = String(e.message ?? e);
+			setState("The engine stopped (reload the page)", "bad");
+			$("problems").textContent = String(e.message ?? e);
+		} else {
+			// The cache may hold half a turn: start the conversation over.
+			airt.reset();
+			turns = 0;
+			ended = true;
+			stats.textContent = `${e.message ?? e} (the conversation starts over)`;
+			setState("Ready", "ok");
+		}
+	} finally {
+		setBusy(null);
+		if (!airt.dead) $("prompt").focus();
+	}
+}
+
+async function main() {
+	if (typeof WebAssembly !== "object") throw new Error("This browser has no WebAssembly.");
+	setState("Loading the engine…");
+	airt = await Airt.create(wasmUrl);
+
+	setState("Downloading the model…");
+	const started = performance.now();
+	const res = await fetch(modelUrl);
+	let lastShown = 0;
+	const info = await airt.loadResponse(res, (done, total) => {
+		const t = performance.now();
+		if (t - lastShown > 100 || done === total) {
+			lastShown = t;
+			setState(`Downloading the model… ${mib(done)} of ${mib(total)}`);
+		}
+	});
+	if (params.get("kernel")) airt.setKernel(params.get("kernel"));
+	format = chatFormat(airt);
+	const loaded = ((performance.now() - started) / 1000).toFixed(1);
+	$("facts").textContent = `${info.name} · ${mib(info.file_bytes)} · kernel ${airt.info.kernel} · ${format} · loaded in ${loaded} s`;
+	window.airt = airt;   // for the browser console
+
+	$("form").addEventListener("submit", (e) => {
+		e.preventDefault();
+		if (busy) { busy.abort(); return; }
+		const user = $("prompt").value.trim();
+		if (!user) return;
+		$("prompt").value = "";
+		send(user);
+	});
+	$("prompt").addEventListener("keydown", (e) => {
+		if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+			e.preventDefault();
+			$("form").requestSubmit();
+		}
+	});
+	$("reset").addEventListener("click", () => {
+		airt.reset();
+		turns = 0;
+		ended = true;
+		$("chat").replaceChildren();
+		$("prompt").focus();
+	});
+	for (const id of ["prompt", "send", "reset"]) $(id).disabled = false;
+	$("prompt").focus();
+	setState("Ready", "ok");
+}
+
+main().catch((e) => {
+	setState("Failed to start", "bad");
+	$("problems").textContent = String(e?.stack ?? e);
+});
+</script>
+</body>
+</html>

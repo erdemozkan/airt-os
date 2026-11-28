@@ -75,11 +75,27 @@ still needs one real boot in UTM. The first run installs the `unkernel` npm pack
 ```
 
 Serves `os-image/web/` (a console page and a small static server), which boots the same initramfs on unkernel
-inside the tab. Page parameters: `?mem=2048` (guest MiB, default 1024), `?cpus=4` (guest CPUs, each in a Web
+inside the tab. Page parameters: `?mem=2048` (guest MiB; default: enough to unpack the image, at least 1024), `?cpus=4` (guest CPUs, each in a Web
 Worker; default half the device's threads, at most 4), `?verbose=1` (show the kernel log). The engine uses one
 thread per guest CPU (`AIRT_THREADS` overrides it): SmolLM2-135M Q8_0 answers at about 8 tokens/s on one CPU and
 22 on four, once warm (the first reply after boot is slower while each CPU compiles its hot code).
 `PORT=9000 ./os-image/run-browser.sh` picks another port. Same coverage limits as the boot test above.
+
+## Running the engine directly in a browser tab (no emulator)
+
+```bash
+./os-image/run-direct.sh               # then open http://localhost:8790/ (any browser with WebAssembly SIMD)
+node os-image/web-direct/bench.mjs     # the same engine under Node: greedy text and tokens/s
+```
+
+Builds `crates/airt-wasm` (airt-engine compiled to `wasm32-unknown-unknown` with the `simd128` kernels) and
+serves `os-image/web-direct/` (a chat page, the module wrapper `airt.mjs`, a static server) with
+`dist/cache/models/` at `/models/`. The page fetches a GGUF file straight into WebAssembly memory (4 GiB at
+most) and runs it on the tab's thread. Page parameters: `?model=/models/Qwen3-0.6B-Q8_0.gguf` (default
+SmolLM2-135M-Instruct-Q8_0), `?kernel=scalar`. SmolLM2-135M Q8_0 writes about 160 tokens/s on one M-series core
+(native: about 170 with the neon kernel, 225-260 with dotprod), Qwen3-0.6B Q8_0 about 40. Greedy output is the
+native scalar/neon kernels' token for token, except where the transcendental functions (exp, sin, cos) of
+Rust's WebAssembly math library round differently from the host's.
 
 ## Booting in UTM (M3 Air)
 1. Open **UTM** → **Create a New Virtual Machine** → **Virtualize** → **Other** (or **Linux** with UEFI boot).

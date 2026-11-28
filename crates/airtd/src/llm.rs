@@ -8,7 +8,7 @@
 //! shares every block; the first token it adds to a shared, partly filled
 //! tail block copies that block.
 
-use airt_engine::infer::{Engine, KvStore};
+use airt_engine::infer::{Engine, KvStore, Logits};
 use airt_engine::grammar::{GrammarMatcher, TokenTable};
 use airt_engine::json::Json;
 use airt_engine::sample::{stop_scan, Sampler};
@@ -138,7 +138,7 @@ impl Llm {
 
     /// Bytes of one cache block holding `tokens_per_block` tokens.
     pub fn block_bytes(&self, tokens_per_block: usize) -> usize {
-        tokens_per_block * self.model.cfg.kv_bytes_per_token()
+        tokens_per_block * self.model.kv_bytes_per_token()
     }
 
     pub fn is_stop(&self, id: TokenId) -> bool {
@@ -232,9 +232,22 @@ impl Llm {
             pool: kv,
             blocks: &chain.blocks,
             n_layer: self.model.cfg.n_layer,
-            slot_bytes: 8 * self.model.cfg.kv_dim(),
+            slot_bytes: self.model.kv.slot_bytes(),
         };
         self.engine.forward(&self.model, &mut store, token, pos, want_logits);
+    }
+
+    /// `tokens` at `pos ..` together; their positions must be in `chain`'s blocks.
+    fn forward_batch(&mut self, kv: &mut PagedKvPool, chain: &Chain, tokens: &[TokenId], pos: usize, want_logits: bool) {
+        let mut store = PoolKv {
+            tokens_per_block: kv.config().tokens_per_block,
+            pool: kv,
+            blocks: &chain.blocks,
+            n_layer: self.model.cfg.n_layer,
+            slot_bytes: self.model.kv.slot_bytes(),
+        };
+        let want = if want_logits { Logits::Last } else { Logits::None };
+        self.engine.forward_batch(&self.model, &mut store, tokens, pos, want);
     }
 
     /// Append `new` to a pinned chain. Whole blocks that another session already
@@ -278,10 +291,13 @@ impl Llm {
                 self.own_block(kv, chain, chain.blocks.len() - 1)?;
                 tail_is_ours = true;
             }
-            self.forward(kv, chain, new[i], pos, want_logits && i + 1 == new.len());
-            chain.tokens.push(new[i]);
-            grow.computed += 1;
-            i += 1;
+            // The tokens up to the end of this block, in one batch.
+            let run = (tpb - pos % tpb).min(new.len() - i).min(n_ctx - pos);
+            let last = i + run == new.len();
+            self.forward_batch(kv, chain, &new[i..i + run], pos, want_logits && last);
+            chain.tokens.extend_from_slice(&new[i..i + run]);
+            grow.computed += run;
+            i += run;
 
             let n = chain.tokens.len();
             if n % tpb == 0 {

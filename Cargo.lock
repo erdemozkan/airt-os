@@ -53,6 +53,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "airt-wasm"
+version = "0.1.0"
+dependencies = [
+ "airt-engine",
+]
+
+[[package]]
 name = "airtd"
 version = "0.1.0"
 dependencies = [

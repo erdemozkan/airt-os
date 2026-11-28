@@ -41,12 +41,19 @@
 
 <script type="module">
 // AIRT-OS in the browser: the image's initramfs on unkernel (Linux compiled to
-// WebAssembly). URL parameters: ?mem=MiB (default 1024), ?verbose=1 (kernel log).
+// WebAssembly). URL parameters: ?mem=MiB (default: sized from the image), ?cpus=N, ?verbose=1 (kernel log).
 import { checkSupport, createKernel } from "/unkernel/web.mjs";
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
-const memoryMiB = Math.max(64, Number(params.get("mem")) || 1024);
+// Guest memory: ?mem= in MiB, else enough for the image's initramfs, which the
+// kernel holds whole while it writes the files out (and the files, a packed
+// model among them, then stay in RAM): twice its size and 512 MiB, at least 1024.
+const initrdBytes = await fetch("/initramfs.cpio.gz", { method: "HEAD" })
+	.then((r) => Number(r.headers.get("Content-Length")) || 0)
+	.catch(() => 0);
+const autoMiB = Math.min(3072, Math.max(1024, Math.ceil((2 * initrdBytes / 2 ** 20 + 512) / 512) * 512));
+const memoryMiB = Math.max(64, Number(params.get("mem")) || autoMiB);
 // Guest CPUs, each in a Web Worker; the engine uses one thread per CPU.
 // Default as unkernel's own page: half the device's threads, at most 4.
 const cpus = Math.max(1, Math.min(16, Number(params.get("cpus")) || Math.min(4, Math.floor((navigator.hardwareConcurrency || 2) / 2))));

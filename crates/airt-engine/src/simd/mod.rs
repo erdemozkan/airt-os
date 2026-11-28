@@ -5,7 +5,8 @@
 //! Each format is written once (dots.rs) over a 32-value byte vector and a few
 //! helpers, and compiled once per instruction set: `scalar` (plain Rust),
 //! `neon` (ARMv8.0, only instructions unkernel's kwemu compiles), `dotprod`
-//! (SDOT) and `avx2`. Weights are decoded to small integers in registers
+//! (SDOT), `avx2` and `simd128` (WebAssembly SIMD, in modules compiled with
+//! `+simd128`). Weights are decoded to small integers in registers
 //! (nibbles, plus high bits for Q5 and Q6), multiplied with the input bytes in
 //! integers, and scaled per block: for a block with scale d (and min m),
 //! `sum = dx * (d * Σ q*qx + m * Σ qx)`.
@@ -85,6 +86,8 @@ pub fn dot_row(kernel: Kernel, dtype: DType, row: &[u8], x: &Q8Vec) -> f32 {
             Kernel::Dotprod => dotprod::dot_row(dtype, row, x),
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx2 => avx2::dot_row(dtype, row, x),
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            Kernel::Simd128 => simd128::dot_row(dtype, row, x),
             _ => scalar::dot_row(dtype, row, x),
         }
     }
@@ -379,6 +382,92 @@ mod avx2 {
             let s = sums(w, x);
             (hsum(_mm256_castsi256_si128(s)), hsum(_mm256_extracti128_si256(s, 1)))
         }
+    }
+
+    include!("dots.rs");
+}
+
+/// WebAssembly SIMD. Only compiled when the whole module is built with
+/// simd128 (WebAssembly cannot test for it at run time: an engine without it
+/// rejects the module), so the helpers need no target-feature attributes.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod simd128 {
+    use super::*;
+    use core::arch::wasm32::*;
+
+    macro_rules! kernel {
+        ($($item:item)*) => { $( $item )* };
+    }
+
+    #[derive(Clone, Copy)]
+    struct V(v128, v128);
+
+    #[inline(always)]
+    unsafe fn ld(p: *const u8) -> V {
+        // SAFETY: the caller hands 32 readable bytes; wasm loads may be unaligned.
+        unsafe { V(v128_load(p as *const v128), v128_load(p.add(16) as *const v128)) }
+    }
+    #[inline(always)]
+    unsafe fn nib16(p: *const u8) -> V {
+        // SAFETY: as for `ld`, 16 bytes.
+        let b = unsafe { v128_load(p as *const v128) };
+        V(v128_and(b, u8x16_splat(15)), u8x16_shr(b, 4))
+    }
+    #[inline(always)]
+    unsafe fn nib32(p: *const u8) -> (V, V) {
+        // SAFETY: as for `ld`.
+        let q = unsafe { ld(p) };
+        let m = u8x16_splat(15);
+        (V(v128_and(q.0, m), v128_and(q.1, m)), V(u8x16_shr(q.0, 4), u8x16_shr(q.1, 4)))
+    }
+    #[inline(always)]
+    fn sub(v: V, c: u8) -> V {
+        let c = u8x16_splat(c);
+        V(u8x16_sub(v.0, c), u8x16_sub(v.1, c))
+    }
+    #[inline(always)]
+    fn or(a: V, b: V) -> V {
+        V(v128_or(a.0, b.0), v128_or(a.1, b.1))
+    }
+    /// `((byte >> shift) & mask) << 4` for each byte.
+    #[inline(always)]
+    fn field4(a: v128, shift: u32, mask: u8) -> v128 {
+        u8x16_shl(v128_and(u8x16_shr(a, shift), u8x16_splat(mask)), 4)
+    }
+    #[inline(always)]
+    unsafe fn bit1(p: *const u8, bit: u32) -> V {
+        // SAFETY: as for `ld`.
+        let q = unsafe { ld(p) };
+        V(field4(q.0, bit, 1), field4(q.1, bit, 1))
+    }
+    #[inline(always)]
+    unsafe fn bits2(p: *const u8, shift: u32) -> V {
+        // SAFETY: as for `ld`.
+        let q = unsafe { ld(p) };
+        V(field4(q.0, shift, 3), field4(q.1, shift, 3))
+    }
+    /// 16 byte products as 8 lanes of two products each, in 16 bits.
+    #[inline(always)]
+    fn pairs(w: v128, x: v128) -> v128 {
+        i16x8_add(i16x8_extmul_low_i8x16(w, x), i16x8_extmul_high_i8x16(w, x))
+    }
+    #[inline(always)]
+    fn hsum(v: v128) -> i32 {
+        let v = i32x4_add(v, i32x4_shuffle::<2, 3, 0, 1>(v, v));
+        let v = i32x4_add(v, i32x4_shuffle::<1, 0, 3, 2>(v, v));
+        i32x4_extract_lane::<0>(v)
+    }
+    /// The weights in these formats are at most 32 in size (a nibble, a
+    /// nibble with one or two high bits, or such a value minus its offset) and
+    /// input bytes at most 127, so the 16-bit lanes can add all four products
+    /// they receive here: 4 * 32 * 127 = 16256.
+    #[inline(always)]
+    fn dot(w: V, x: V) -> i32 {
+        hsum(i32x4_extadd_pairwise_i16x8(i16x8_add(pairs(w.0, x.0), pairs(w.1, x.1))))
+    }
+    #[inline(always)]
+    fn dot2(w: V, x: V) -> (i32, i32) {
+        (hsum(i32x4_extadd_pairwise_i16x8(pairs(w.0, x.0))), hsum(i32x4_extadd_pairwise_i16x8(pairs(w.1, x.1))))
     }
 
     include!("dots.rs");

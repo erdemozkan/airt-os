@@ -21,6 +21,7 @@
 //! two 8-bit runs (KL 1.4e-3, 99% top-1).
 
 use airt_engine::quality::{self, Gate, ScoreRow, Summary};
+use airt_engine::infer::Logits;
 use airt_engine::{Engine, Kernel, Model, Tokenizer, VecKv};
 use std::path::PathBuf;
 
@@ -171,4 +172,35 @@ fn model_qwen3_0_6b_q8_0() {
 #[test]
 fn model_llama_3_2_1b_instruct_q4_k_m() {
     check_format("Llama-3.2-1B-Instruct-Q4_K_M.gguf", include_str!("reference/llama-3.2-1b-instruct-q4_k_m.batched.scores"), FLOAT_GATE);
+}
+
+/// A batch gives the same scores as its tokens one at a time: each token
+/// attends to the same positions and every product is computed the same way.
+#[test]
+fn a_batch_matches_one_token_at_a_time() {
+    let Some(model) = model() else { return };
+    let (tokens, _) = reference(BATCHED);
+    let tokens = &tokens[..40];
+    let v = model.cfg.n_vocab;
+    let mut one = Engine::with_threads(&model, TEST_THREADS);
+    let mut kv1 = VecKv::new(&model);
+    let mut want = Vec::new();
+    for (pos, &t) in tokens.iter().enumerate() {
+        one.forward(&model, &mut kv1, t, pos, true);
+        want.extend_from_slice(&one.logits);
+    }
+    // A prompt in three batches of uneven size, scores after every token.
+    let mut batch = Engine::with_threads(&model, TEST_THREADS);
+    let mut kv2 = VecKv::new(&model);
+    let mut got = Vec::new();
+    let mut pos = 0;
+    for len in [1, 16, 23] {
+        batch.forward_batch(&model, &mut kv2, &tokens[pos..pos + len], pos, Logits::All);
+        got.extend_from_slice(&batch.logits_all);
+        pos += len;
+    }
+    assert_eq!(got.len(), want.len());
+    let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    assert!(worst < 1e-3, "largest logit difference {worst}");
+    assert_eq!(batch.logits, want[(tokens.len() - 1) * v..]);
 }

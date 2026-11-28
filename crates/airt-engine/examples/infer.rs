@@ -6,11 +6,14 @@
 //! The prompt is used as written (markers such as `<|im_start|>` are parsed),
 //! generation is greedy, and the token ids are printed so that they can be
 //! compared one by one. `--tokenize` prints only the prompt's ids.
+//! `--batch=N` reads the prompt N tokens at a time (default 16).
+//! `--draft=N` drafts up to N tokens from the context per step and checks them
+//! in one batched pass (the text is the same as without).
 //! `--threads=N` sets the engine's threads (default `AIRT_THREADS`, or every
 //! CPU). `--profile` times each phase of the forward pass and prints where the
 //! time went, for the prompt and for generation apart.
 
-use airt_engine::infer::{Engine, PhaseTimes, Sampler, VecKv};
+use airt_engine::infer::{Engine, Logits, PhaseTimes, Sampler, VecKv};
 use airt_engine::model::Model;
 use airt_engine::tokenizer::Tokenizer;
 use std::time::Instant;
@@ -70,9 +73,9 @@ fn main() {
     });
     let c = &model.cfg;
     eprintln!(
-        "model: {} ({}), kernel {}, {} layers, width {}, {} heads ({} key/value), vocabulary {}, {} MiB, cache {} KiB/token, loaded in {:.0} ms",
-        c.name, c.arch, model.kernel, c.n_layer, c.n_embd, c.n_head, c.n_kv_head, c.n_vocab,
-        model.file_bytes() >> 20, c.kv_bytes_per_token() >> 10, t0.elapsed().as_secs_f64() * 1e3
+        "model: {} ({}), kernel {}, cache {}, {} layers, width {}, {} heads ({} key/value), vocabulary {}, {} MiB, cache {} KiB/token, loaded in {:.0} ms",
+        c.name, c.arch, model.kernel, model.kv.format, c.n_layer, c.n_embd, c.n_head, c.n_kv_head, c.n_vocab,
+        model.file_bytes() >> 20, model.kv_bytes_per_token() >> 10, t0.elapsed().as_secs_f64() * 1e3
     );
 
     let ids = tok.encode(prompt, true);
@@ -110,29 +113,67 @@ fn main() {
     }
     let c0 = counter();
     let t1 = Instant::now();
-    for (pos, &id) in ids.iter().enumerate() {
-        engine.forward(&model, &mut kv, id, pos, pos + 1 == ids.len());
+    // The prompt in batches of `--batch=N` tokens (default 16; 1: one at a time).
+    let batch: usize = flag("--batch=").and_then(|v| v.parse().ok()).filter(|&b| b >= 1).unwrap_or(16);
+    for (i, chunk) in ids.chunks(batch).enumerate() {
+        let last = (i + 1) * batch >= ids.len();
+        engine.forward_batch(&model, &mut kv, chunk, i * batch, if last { Logits::Last } else { Logits::None });
     }
     let prefill = t1.elapsed().as_secs_f64();
     let c1 = counter();
     let prefill_times = engine.profile.replace(PhaseTimes::default());
 
     let mut sampler = Sampler::new(0.0, 1.0, 0);
+    // --draft=N: guess up to N tokens from the context and check them in one
+    // batched pass (greedy, so the text is the same as without).
+    let draft_max: usize = flag("--draft=").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let (mut passes, mut drafted, mut kept) = (0usize, 0usize, 0usize);
     let mut out = Vec::new();
     let t2 = Instant::now();
     let mut pos = ids.len();
-    while out.len() < max_tokens {
+    let v = model.cfg.n_vocab;
+    'gen: while out.len() < max_tokens {
         let next = sampler.pick(&engine.logits, &[], None);
         out.push(next);
-        if Some(next) == tok.eos {
+        if Some(next) == tok.eos || out.len() >= max_tokens {
             break;
         }
-        engine.forward(&model, &mut kv, next, pos, true);
-        pos += 1;
+        let mut ctx = ids.clone();
+        ctx.extend_from_slice(&out);
+        let draft = if draft_max > 0 { airt_engine::draft::lookup_draft(&ctx, draft_max.min(max_tokens - out.len())) } else { Vec::new() };
+        passes += 1;
+        if draft.is_empty() {
+            engine.forward(&model, &mut kv, next, pos, true);
+            pos += 1;
+            continue;
+        }
+        let mut batch = vec![next];
+        batch.extend_from_slice(&draft);
+        engine.forward_batch(&model, &mut kv, &batch, pos, Logits::All);
+        drafted += draft.len();
+        // Row i holds the scores after batch[i]: keep drafted tokens while the model agrees.
+        let mut i = 0;
+        while i < draft.len() {
+            let row = &engine.logits_all[i * v..(i + 1) * v];
+            if sampler.pick(row, &[], None) != draft[i] {
+                break;
+            }
+            out.push(draft[i]);
+            kept += 1;
+            i += 1;
+            if Some(draft[i - 1]) == tok.eos || out.len() >= max_tokens {
+                break 'gen;
+            }
+        }
+        engine.logits.copy_from_slice(&engine.logits_all[i * v..(i + 1) * v]);
+        pos += 1 + i;
     }
     let gen = t2.elapsed().as_secs_f64();
     let c2 = counter();
 
+    if draft_max > 0 {
+        eprintln!("drafting: {passes} passes for {} tokens; {kept} of {drafted} drafted tokens kept", out.len());
+    }
     println!("generated_tokens: {}", out.iter().map(u32::to_string).collect::<Vec<_>>().join(" "));
     println!("text: {}", tok.decode(&out, false));
     eprintln!(

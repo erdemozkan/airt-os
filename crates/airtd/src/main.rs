@@ -31,6 +31,9 @@ struct RuntimeState {
     /// The loaded model, if any. Without one, sessions only keep token and block bookkeeping.
     llm: Option<Llm>,
     ram_blocks: usize,
+    /// `AIRT_KV_RAM_MIB`: the cache's RAM in bytes; when set, a loaded model's
+    /// block count comes from it, so a smaller cache format holds more tokens.
+    kv_ram_bytes: Option<usize>,
     swap_path: PathBuf,
     audit: AuditLog,
     #[cfg(feature = "gpu")]
@@ -223,10 +226,11 @@ impl RuntimeState {
                     Err(message) => return Response::Error { message },
                 };
                 let block_bytes = llm.block_bytes(TOKENS_PER_BLOCK);
+                let max_ram_blocks = self.kv_ram_bytes.map_or(self.ram_blocks, |b| (b / block_bytes).max(4));
                 self.kv = match PagedKvPool::new(KvConfig {
                     tokens_per_block: TOKENS_PER_BLOCK,
                     block_bytes,
-                    max_ram_blocks: self.ram_blocks,
+                    max_ram_blocks,
                     swap_path: self.swap_path.clone(),
                 }) {
                     Ok(kv) => kv,
@@ -240,7 +244,7 @@ impl RuntimeState {
                     width: c.n_embd,
                     vocab: c.n_vocab,
                     file_mib: llm.model.file_bytes() >> 20,
-                    kv_bytes_per_token: c.kv_bytes_per_token(),
+                    kv_bytes_per_token: llm.model.kv_bytes_per_token(),
                     block_bytes,
                     load_ms: started.elapsed().as_millis() as u64,
                 };
@@ -501,6 +505,7 @@ fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(64);
+    let kv_ram_bytes = std::env::var("AIRT_KV_RAM_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|mib| mib << 20);
 
     let _ = std::fs::remove_file(&socket_path);
 
@@ -533,6 +538,7 @@ fn main() {
         kv,
         llm: None,
         ram_blocks,
+        kv_ram_bytes,
         swap_path: swap_path.clone(),
         audit: AuditLog::new(audit_path),
         #[cfg(feature = "gpu")]
@@ -543,9 +549,10 @@ fn main() {
     if let Ok(path) = std::env::var("AIRT_MODEL") {
         match runtime.handle(Request::LoadModel { path: path.clone() }, &mut |_| {}) {
             Response::ModelLoaded { name, file_mib, load_ms, .. } => {
-                let (threads, kernel, chat) =
-                    runtime.llm.as_ref().map_or((1, "?".to_string(), "?".to_string()), |l| (l.threads(), l.model.kernel.to_string(), format!("{:?}", l.format())));
-                println!("airtd: model {name} loaded from {path} ({file_mib} MiB, {load_ms} ms; {kernel} kernel, {threads} threads, chat format {chat})")
+                let (threads, kernel, cache, chat) = runtime.llm.as_ref().map_or((1, "?".to_string(), "?".to_string(), "?".to_string()), |l| {
+                    (l.threads(), l.model.kernel.to_string(), l.model.kv.format.to_string(), format!("{:?}", l.format()))
+                });
+                println!("airtd: model {name} loaded from {path} ({file_mib} MiB, {load_ms} ms; {kernel} kernel, {threads} threads, {cache} cache, chat format {chat})")
             }
             Response::Error { message } => eprintln!("airtd: {message}"),
             _ => {}

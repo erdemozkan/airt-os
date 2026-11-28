@@ -5,6 +5,7 @@ members = [
     "crates/airt-kv",
     "crates/airt-compute",
     "crates/airt-engine",
+    "crates/airt-wasm",
     "crates/airt-sandbox",
     "crates/airtd",
     "crates/airt-cli",

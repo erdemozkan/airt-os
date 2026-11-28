@@ -12,6 +12,13 @@
 //! Measured on an M3 (398 positions): float against the batched reference KL
 //! 1e-6 and 100% top-1; every integer kernel KL 2.1e-3 to 2.6e-3 and 96.0% to
 //! 97.5% top-1, while llama.cpp's own two paths differ by KL 2.0e-3 and 97.2%.
+//!
+//! The lower-bit formats are checked on models that make_models.py makes from
+//! the Q8_0 one (`*.requant.gguf`), against llama.cpp's batched scores of the
+//! first 128 positions (`--batched --k=16 --positions=128`). Float matches
+//! them at KL ~1e-6 except Q4_0: llama.cpp built with REPACK (arm64) runs
+//! Q4_0 on 8-bit inputs even in a batch, so there float is only as close as
+//! two 8-bit runs (KL 1.4e-3, 99% top-1).
 
 use airt_engine::quality::{self, Gate, ScoreRow, Summary};
 use airt_engine::{Kernel, Model, Tokenizer};
@@ -23,6 +30,10 @@ const ONE_TOKEN: &str = include_str!("reference/smollm2-135m-instruct-q8_0.score
 /// What 8-bit matrix inputs may cost: PWL's KL limit, and top-1 agreement a
 /// little under llama.cpp's own (97.2% between its generation and batch paths).
 const INTEGER_GATE: Gate = Gate { max_mean_kl: 0.01, min_top1: 0.95 };
+/// The integer kernels on the 128-position format references: KL is as stable
+/// as on 398 positions, but each top-1 miss there costs 0.8%, so the top-1
+/// floor is lower (on all 398 positions every format scores 96.2% to 98.2%).
+const FORMAT_GATE: Gate = Gate { max_mean_kl: 0.01, min_top1: 0.90 };
 /// The float kernel against llama.cpp's float path: the same computation.
 const FLOAT_GATE: Gate = Gate { max_mean_kl: 1e-4, min_top1: 0.99 };
 
@@ -81,3 +92,43 @@ fn integer_kernels_pass_the_gate() {
     }
     assert!(tested >= 1, "no integer kernel ran");
 }
+
+/// One lower-bit format: float against llama.cpp's float path (decoding is
+/// right), every integer kernel within the gate (the kernels are right).
+fn check_format(file: &str, reference_text: &str, float_gate: Gate) {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dist/cache/models").join(file);
+    if !path.exists() {
+        eprintln!("skipped: no {} (run tests/reference/make_models.py)", path.display());
+        return;
+    }
+    let mut model = Model::open(&path).expect("the test model loads");
+    let (tokens, rows) = reference(reference_text);
+    let tokens = &tokens[..rows.len() + 1];
+    model.kernel = Kernel::Float;
+    check(float_gate, &format!("{file}: float vs llama.cpp (batched)"), &rows, &quality::score_tokens(&model, tokens, 16));
+    for kernel in Kernel::ALL.into_iter().filter(|&k| k != Kernel::Float && k.available()) {
+        model.kernel = kernel;
+        check(FORMAT_GATE, &format!("{file}: {kernel} vs llama.cpp (batched)"), &rows, &quality::score_tokens(&model, tokens, 16));
+    }
+}
+
+macro_rules! format_test {
+    ($name:ident, $file:literal, $gate:expr) => {
+        #[test]
+        fn $name() {
+            check_format(
+                concat!("SmolLM2-135M-Instruct-", $file, ".requant.gguf"),
+                include_str!(concat!("reference/smollm2-135m-instruct-", $file, ".requant.batched.scores")),
+                $gate,
+            );
+        }
+    };
+}
+
+format_test!(format_q4_0, "Q4_0", FORMAT_GATE);
+format_test!(format_q4_1, "Q4_1", FLOAT_GATE);
+format_test!(format_q5_0, "Q5_0", FLOAT_GATE);
+format_test!(format_q5_1, "Q5_1", FLOAT_GATE);
+format_test!(format_q4_k_m, "Q4_K_M", FLOAT_GATE);
+format_test!(format_q5_k_m, "Q5_K_M", FLOAT_GATE);
+format_test!(format_q6_k, "Q6_K", FLOAT_GATE);

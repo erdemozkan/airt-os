@@ -1,0 +1,471 @@
+//! Integer dot products of quantized rows in the 4-, 5- and 6-bit formats
+//! (Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K) against a vector quantized to
+//! 8 bits per 32 values (`Q8Vec`). Q8_0 has its own kernels in `quant`.
+//!
+//! Each format is written once (dots.rs) over a 32-value byte vector and a few
+//! helpers, and compiled once per instruction set: `scalar` (plain Rust),
+//! `neon` (ARMv8.0, only instructions unkernel's kwemu compiles), `dotprod`
+//! (SDOT) and `avx2`. Weights are decoded to small integers in registers
+//! (nibbles, plus high bits for Q5 and Q6), multiplied with the input bytes in
+//! integers, and scaled per block: for a block with scale d (and min m),
+//! `sum = dx * (d * Σ q*qx + m * Σ qx)`.
+
+use crate::blocks::DType;
+use crate::quant::{f16_scale, Kernel, Q8Vec, QK};
+
+/// Byte k of `BITS_10[b]` is 0x10 when bit k of b is set: a Q5 block's 32 high
+/// bits become 32 bytes with four lookups.
+static BITS_10: [u64; 256] = {
+    let mut t = [0u64; 256];
+    let mut b = 0;
+    while b < 256 {
+        let mut k = 0;
+        while k < 8 {
+            if b & (1 << k) != 0 {
+                t[b] |= 0x10 << (8 * k);
+            }
+            k += 1;
+        }
+        b += 1;
+    }
+    t
+};
+
+#[inline(always)]
+fn high_bits(qh: u32) -> [u64; 4] {
+    [BITS_10[(qh & 0xff) as usize], BITS_10[((qh >> 8) & 0xff) as usize], BITS_10[((qh >> 16) & 0xff) as usize], BITS_10[(qh >> 24) as usize]]
+}
+
+/// The 8 scales and 8 mins of a Q4_K or Q5_K block from its 12 scale bytes,
+/// in 32-bit integer steps as llama.cpp does (byte-wise code here becomes
+/// vector shuffles that unkernel's kwemu does not compile).
+#[inline(always)]
+unsafe fn scales_mins_k4(p: *const u8) -> ([u8; 8], [u8; 8]) {
+    const M1: u32 = 0x3f3f_3f3f;
+    const M2: u32 = 0x0f0f_0f0f;
+    const M3: u32 = 0x0303_0303;
+    let (a, b, c) = (rd_u32(p), rd_u32(p.add(4)), rd_u32(p.add(8)));
+    let sc_hi = (c & M2) | (((a >> 6) & M3) << 4);
+    let mn_hi = ((c >> 4) & M2) | (((b >> 6) & M3) << 4);
+    let (s0, s1, m0, m1) = ((a & M1).to_le_bytes(), sc_hi.to_le_bytes(), (b & M1).to_le_bytes(), mn_hi.to_le_bytes());
+    (
+        [s0[0], s0[1], s0[2], s0[3], s1[0], s1[1], s1[2], s1[3]],
+        [m0[0], m0[1], m0[2], m0[3], m1[0], m1[1], m1[2], m1[3]],
+    )
+}
+
+#[inline(always)]
+unsafe fn f16p(p: *const u8) -> f32 {
+    f16_scale(u16::from_le((p as *const u16).read_unaligned()))
+}
+
+#[inline(always)]
+unsafe fn rd_u32(p: *const u8) -> u32 {
+    u32::from_le((p as *const u32).read_unaligned())
+}
+
+/// Dot product of one row in `dtype` (not Q8_0, F32 or F16) with `x`, on `kernel`
+/// (which must be available; `Float` runs the scalar one).
+pub fn dot_row(kernel: Kernel, dtype: DType, row: &[u8], x: &Q8Vec) -> f32 {
+    let n = x.d.len();
+    let blocks = n * QK / dtype.block_values();
+    assert!(
+        dtype.is_quantized() && dtype != DType::Q8_0 && (n * QK) % dtype.block_values() == 0
+            && row.len() == blocks * dtype.block_bytes() && x.qs.len() == n * QK && x.qsum.len() == n,
+        "simd::dot_row: {dtype} row of {} bytes against {} values",
+        row.len(),
+        x.qs.len()
+    );
+    // SAFETY: lengths checked above; the caller picked an available kernel.
+    unsafe {
+        match kernel {
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Neon => neon::dot_row(dtype, row, x),
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Dotprod => dotprod::dot_row(dtype, row, x),
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2 => avx2::dot_row(dtype, row, x),
+            _ => scalar::dot_row(dtype, row, x),
+        }
+    }
+}
+
+mod scalar {
+    use super::*;
+
+    macro_rules! kernel {
+        ($($item:item)*) => { $( $item )* };
+    }
+
+    type V = [u8; 32];
+
+    #[inline(always)]
+    unsafe fn ld(p: *const u8) -> V {
+        (p as *const V).read_unaligned()
+    }
+    #[inline(always)]
+    unsafe fn nib16(p: *const u8) -> V {
+        let mut v = [0u8; 32];
+        for i in 0..16 {
+            let b = *p.add(i);
+            v[i] = b & 15;
+            v[i + 16] = b >> 4;
+        }
+        v
+    }
+    #[inline(always)]
+    unsafe fn nib32(p: *const u8) -> (V, V) {
+        let b = ld(p);
+        (b.map(|e| e & 15), b.map(|e| e >> 4))
+    }
+    #[inline(always)]
+    fn sub(v: V, c: u8) -> V {
+        v.map(|e| e.wrapping_sub(c))
+    }
+    #[inline(always)]
+    fn or(a: V, b: V) -> V {
+        core::array::from_fn(|i| a[i] | b[i])
+    }
+    #[inline(always)]
+    unsafe fn bit1(p: *const u8, bit: u32) -> V {
+        ld(p).map(|e| ((e >> bit) & 1) << 4)
+    }
+    #[inline(always)]
+    unsafe fn bits2(p: *const u8, shift: u32) -> V {
+        ld(p).map(|e| ((e >> shift) & 3) << 4)
+    }
+    #[inline(always)]
+    fn dot(w: V, x: V) -> i32 {
+        w.iter().zip(&x).map(|(&a, &b)| (a as i8 as i32) * (b as i8 as i32)).sum()
+    }
+    #[inline(always)]
+    fn dot2(w: V, x: V) -> (i32, i32) {
+        let half = |r: core::ops::Range<usize>| r.map(|i| (w[i] as i8 as i32) * (x[i] as i8 as i32)).sum();
+        (half(0..16), half(16..32))
+    }
+
+    include!("dots.rs");
+}
+
+/// NEON helpers shared by the `neon` and `dotprod` modules (ARMv8.0 only).
+#[cfg(target_arch = "aarch64")]
+mod neon_ops {
+    pub(super) use core::arch::aarch64::*;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct V(pub uint8x16_t, pub uint8x16_t);
+
+    #[inline(always)]
+    pub(super) unsafe fn ld(p: *const u8) -> V {
+        V(vld1q_u8(p), vld1q_u8(p.add(16)))
+    }
+    #[inline(always)]
+    pub(super) unsafe fn nib16(p: *const u8) -> V {
+        let b = vld1q_u8(p);
+        V(vandq_u8(b, vdupq_n_u8(15)), vshrq_n_u8::<4>(b))
+    }
+    #[inline(always)]
+    pub(super) unsafe fn nib32(p: *const u8) -> (V, V) {
+        let (a, b) = (vld1q_u8(p), vld1q_u8(p.add(16)));
+        let m = vdupq_n_u8(15);
+        (V(vandq_u8(a, m), vandq_u8(b, m)), V(vshrq_n_u8::<4>(a), vshrq_n_u8::<4>(b)))
+    }
+    #[inline(always)]
+    pub(super) unsafe fn sub(v: V, c: u8) -> V {
+        let c = vdupq_n_u8(c);
+        V(vsubq_u8(v.0, c), vsubq_u8(v.1, c))
+    }
+    #[inline(always)]
+    pub(super) unsafe fn or(a: V, b: V) -> V {
+        V(vorrq_u8(a.0, b.0), vorrq_u8(a.1, b.1))
+    }
+    /// `(byte & (1 << bit))` moved to 0x10 (shifts by constants only).
+    #[inline(always)]
+    unsafe fn to_bit4(a: uint8x16_t, bit: u32) -> uint8x16_t {
+        match bit {
+            0 => vshlq_n_u8::<4>(a),
+            1 => vshlq_n_u8::<3>(a),
+            2 => vshlq_n_u8::<2>(a),
+            3 => vshlq_n_u8::<1>(a),
+            4 => a,
+            5 => vshrq_n_u8::<1>(a),
+            6 => vshrq_n_u8::<2>(a),
+            _ => vshrq_n_u8::<3>(a),
+        }
+    }
+    #[inline(always)]
+    pub(super) unsafe fn bit1(p: *const u8, bit: u32) -> V {
+        let (q, m) = (ld(p), vdupq_n_u8(1 << bit));
+        V(to_bit4(vandq_u8(q.0, m), bit), to_bit4(vandq_u8(q.1, m), bit))
+    }
+    /// `((byte >> shift) & 3) << 4` for shift 0, 2, 4 or 6.
+    #[inline(always)]
+    pub(super) unsafe fn bits2(p: *const u8, shift: u32) -> V {
+        let (q, m) = (ld(p), vdupq_n_u8(3 << shift));
+        let f = |a: uint8x16_t| match shift {
+            0 => vshlq_n_u8::<4>(a),
+            2 => vshlq_n_u8::<2>(a),
+            4 => a,
+            _ => vshrq_n_u8::<2>(a),
+        };
+        V(f(vandq_u8(q.0, m)), f(vandq_u8(q.1, m)))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::neon_ops::*;
+    use super::*;
+
+    macro_rules! kernel {
+        ($($item:item)*) => { $( #[target_feature(enable = "neon")] $item )* };
+    }
+
+    /// Products of 16 bytes as 8 lanes of two products each (at most 2 * 128 * 127).
+    #[inline(always)]
+    unsafe fn pairs(w: uint8x16_t, x: uint8x16_t) -> int16x8_t {
+        let (w, x) = (vreinterpretq_s8_u8(w), vreinterpretq_s8_u8(x));
+        vmlal_high_s8(vmull_s8(vget_low_s8(w), vget_low_s8(x)), w, x)
+    }
+
+    // The widening reductions are in assembly: from intrinsics LLVM picks
+    // SADDLP, which kwemu does not compile.
+    kernel! {
+        #[inline]
+        unsafe fn dot(w: V, x: V) -> i32 {
+            let (h0, h1) = (pairs(w.0, x.0), pairs(w.1, x.1));
+            let s: i32;
+            core::arch::asm!(
+                "saddl  {a:v}.4s, {h0:v}.4h, {h1:v}.4h",
+                "saddl2 {b:v}.4s, {h0:v}.8h, {h1:v}.8h",
+                "add    {a:v}.4s, {a:v}.4s, {b:v}.4s",
+                "addv   {a:s}, {a:v}.4s",
+                "fmov   {s:w}, {a:s}",
+                h0 = in(vreg) h0, h1 = in(vreg) h1, a = out(vreg) _, b = out(vreg) _, s = out(reg) s,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+            s
+        }
+
+        #[inline]
+        unsafe fn dot2(w: V, x: V) -> (i32, i32) {
+            let (h0, h1) = (pairs(w.0, x.0), pairs(w.1, x.1));
+            let (s0, s1): (i32, i32);
+            // Widening adds with a zero vector (SADDL, which kwemu compiles).
+            core::arch::asm!(
+                "movi   {z:v}.2d, #0",
+                "saddl  {a:v}.4s, {h0:v}.4h, {z:v}.4h",
+                "saddl2 {b:v}.4s, {h0:v}.8h, {z:v}.8h",
+                "add    {a:v}.4s, {a:v}.4s, {b:v}.4s",
+                "addv   {a:s}, {a:v}.4s",
+                "fmov   {s0:w}, {a:s}",
+                "saddl  {a:v}.4s, {h1:v}.4h, {z:v}.4h",
+                "saddl2 {b:v}.4s, {h1:v}.8h, {z:v}.8h",
+                "add    {a:v}.4s, {a:v}.4s, {b:v}.4s",
+                "addv   {a:s}, {a:v}.4s",
+                "fmov   {s1:w}, {a:s}",
+                h0 = in(vreg) h0, h1 = in(vreg) h1, a = out(vreg) _, b = out(vreg) _, z = out(vreg) _,
+                s0 = out(reg) s0, s1 = out(reg) s1,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+            (s0, s1)
+        }
+    }
+
+    include!("dots.rs");
+}
+
+#[cfg(target_arch = "aarch64")]
+mod dotprod {
+    use super::neon_ops::*;
+    use super::*;
+
+    macro_rules! kernel {
+        ($($item:item)*) => { $( #[target_feature(enable = "neon,dotprod")] $item )* };
+    }
+
+    kernel! {
+        /// Four groups of four byte products added to each lane (SDOT).
+        #[inline]
+        unsafe fn sdot(acc: int32x4_t, a: uint8x16_t, b: uint8x16_t) -> int32x4_t {
+            let mut r = acc;
+            core::arch::asm!(
+                "sdot {r:v}.4s, {a:v}.16b, {b:v}.16b",
+                r = inout(vreg) r, a = in(vreg) a, b = in(vreg) b,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+            r
+        }
+
+        #[inline]
+        unsafe fn dot(w: V, x: V) -> i32 {
+            vaddvq_s32(sdot(sdot(vdupq_n_s32(0), w.0, x.0), w.1, x.1))
+        }
+
+        #[inline]
+        unsafe fn dot2(w: V, x: V) -> (i32, i32) {
+            (vaddvq_s32(sdot(vdupq_n_s32(0), w.0, x.0)), vaddvq_s32(sdot(vdupq_n_s32(0), w.1, x.1)))
+        }
+    }
+
+    include!("dots.rs");
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::*;
+    use core::arch::x86_64::*;
+
+    macro_rules! kernel {
+        ($($item:item)*) => { $( #[target_feature(enable = "avx2,fma")] $item )* };
+    }
+
+    type V = __m256i;
+
+    kernel! {
+        #[inline]
+        unsafe fn ld(p: *const u8) -> V {
+            _mm256_loadu_si256(p as *const __m256i)
+        }
+        #[inline]
+        unsafe fn nib16(p: *const u8) -> V {
+            let b = _mm_loadu_si128(p as *const __m128i);
+            let m = _mm_set1_epi8(15);
+            _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(b, 4), m), _mm_and_si128(b, m))
+        }
+        #[inline]
+        unsafe fn nib32(p: *const u8) -> (V, V) {
+            let (b, m) = (ld(p), _mm256_set1_epi8(15));
+            (_mm256_and_si256(b, m), _mm256_and_si256(_mm256_srli_epi16(b, 4), m))
+        }
+        #[inline]
+        unsafe fn sub(v: V, c: u8) -> V {
+            _mm256_sub_epi8(v, _mm256_set1_epi8(c as i8))
+        }
+        #[inline]
+        unsafe fn or(a: V, b: V) -> V {
+            _mm256_or_si256(a, b)
+        }
+        #[inline]
+        unsafe fn bit1(p: *const u8, bit: u32) -> V {
+            let q = _mm256_srl_epi16(ld(p), _mm_cvtsi32_si128(bit as i32));
+            _mm256_slli_epi16(_mm256_and_si256(q, _mm256_set1_epi8(1)), 4)
+        }
+        #[inline]
+        unsafe fn bits2(p: *const u8, shift: u32) -> V {
+            let q = _mm256_srl_epi16(ld(p), _mm_cvtsi32_si128(shift as i32));
+            _mm256_slli_epi16(_mm256_and_si256(q, _mm256_set1_epi8(3)), 4)
+        }
+        /// Eight lanes of four products each: |x| times w with x's sign, as
+        /// unsigned-by-signed pairs (weights here are never -128).
+        #[inline]
+        unsafe fn sums(w: V, x: V) -> __m256i {
+            let pairs = _mm256_maddubs_epi16(_mm256_sign_epi8(x, x), _mm256_sign_epi8(w, x));
+            _mm256_madd_epi16(pairs, _mm256_set1_epi16(1))
+        }
+        #[inline]
+        unsafe fn hsum(v: __m128i) -> i32 {
+            let v = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0x4e));
+            let v = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0xb1));
+            _mm_cvtsi128_si32(v)
+        }
+        #[inline]
+        unsafe fn dot(w: V, x: V) -> i32 {
+            let s = sums(w, x);
+            hsum(_mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1)))
+        }
+        #[inline]
+        unsafe fn dot2(w: V, x: V) -> (i32, i32) {
+            let s = sums(w, x);
+            (hsum(_mm256_castsi256_si128(s)), hsum(_mm256_extracti128_si256(s, 1)))
+        }
+    }
+
+    include!("dots.rs");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blocks::dequant_block;
+    use crate::quant::f32_to_f16_bits;
+
+    fn rng(seed: u64) -> impl FnMut() -> u64 {
+        let mut s = seed | 1;
+        move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        }
+    }
+
+    /// A row of random blocks, with sane f16 scales where the format has them.
+    fn random_row(dtype: DType, values: usize, next: &mut impl FnMut() -> u64) -> Vec<u8> {
+        let mut row = Vec::new();
+        for _ in 0..values / dtype.block_values() {
+            let start = row.len();
+            row.extend((0..dtype.block_bytes()).map(|_| next() as u8));
+            let mut f16 = |at: usize, v: f32| row[start + at..start + at + 2].copy_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+            let s = 0.002 + (next() % 1000) as f32 * 2e-5;
+            match dtype {
+                DType::Q4_0 | DType::Q5_0 | DType::Q8_0 => f16(0, s),
+                DType::Q4_1 | DType::Q5_1 => {
+                    f16(0, s);
+                    f16(2, -0.1 + (next() % 100) as f32 * 1e-3);
+                }
+                DType::Q4K | DType::Q5K => {
+                    f16(0, s * 0.1);
+                    f16(2, s * 0.05);
+                }
+                DType::Q6K => f16(208, s * 0.1),
+                _ => unreachable!(),
+            }
+        }
+        row
+    }
+
+    #[test]
+    fn k4_scales_match_the_reference_decoder() {
+        let mut next = rng(5);
+        for _ in 0..1000 {
+            let q: Vec<u8> = (0..12).map(|_| next() as u8).collect();
+            // SAFETY: q holds 12 bytes.
+            let (sc, mn) = unsafe { scales_mins_k4(q.as_ptr()) };
+            for j in 0..8 {
+                assert_eq!((sc[j], mn[j]), crate::blocks::scale_min_k4(j, &q), "{q:?} sub-block {j}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_kernel_matches_the_decoded_weights() {
+        let mut next = rng(99);
+        for dtype in [DType::Q4_0, DType::Q4_1, DType::Q5_0, DType::Q5_1, DType::Q4K, DType::Q5K, DType::Q6K] {
+            for values in [256, 512, 1536] {
+                let row = random_row(dtype, values, &mut next);
+                let x: Vec<f32> = (0..values).map(|i| if i % 11 == 0 { 3.0 } else { (next() % 2001) as f32 / 500.0 - 2.0 }).collect();
+                let mut q = Q8Vec::new();
+                q.quantize(&x);
+                // Reference: decoded weights times the quantized input, in f64.
+                let mut w = vec![0f32; values];
+                for (blk, out) in row.chunks_exact(dtype.block_bytes()).zip(w.chunks_exact_mut(dtype.block_values())) {
+                    dequant_block(dtype, blk, out);
+                }
+                let (mut want, mut norm) = (0f64, 0f64);
+                for (i, &wv) in w.iter().enumerate() {
+                    let xv = q.qs[i] as f64 * q.d[i / QK] as f64;
+                    want += wv as f64 * xv;
+                    norm += (wv as f64 * xv).abs();
+                }
+                for k in Kernel::ALL {
+                    if k == Kernel::Float || !k.available() {
+                        continue;
+                    }
+                    let got = dot_row(k, dtype, &row, &q) as f64;
+                    assert!((got - want).abs() <= 1e-5 * norm + 1e-6, "{dtype} {k} on {values} values: {got} vs {want} (scale {norm})");
+                }
+            }
+        }
+    }
+}

@@ -301,7 +301,7 @@ impl Engine {
     }
 }
 
-/// Quantize a matrix input once for every Q8_0 matrix that reads it (nothing
+/// Quantize a matrix input once for every quantized matrix that reads it (nothing
 /// to do on the float kernel, or when the length is not whole blocks).
 fn quantize(model: &Model, x: &[f32], qx: &mut Q8Vec) {
     if model.quantizes() && x.len() % crate::quant::QK == 0 {

@@ -13,14 +13,14 @@
 #   AIRT_PROFILE_TOKENS=48 ./os-image/profile-unkernel.sh
 #   AIRT_PROFILE_SKIP_NATIVE=1 ./os-image/profile-unkernel.sh
 #   AIRT_KERNEL=float ./os-image/profile-unkernel.sh   # the old float path, for comparison
+#   AIRT_PROFILE_MODEL=dist/cache/models/X.gguf ./os-image/profile-unkernel.sh
 #
 # Results go to dist/profile/<time>/: native.txt, console.log, host.log
 # (unkernel's tables), profile.json (unkernel's full histogram), summary.txt.
 #
 # The image itself is not changed: the profiling tool is added to a copy of its
-# initramfs as a second archive. The image must hold a model under /models
-# (build-image.sh packs the test model by default), and the native run needs
-# the same file on the host (AIRT_PROFILE_MODEL, default the test model).
+# initramfs as a second archive, with the model (AIRT_PROFILE_MODEL, default the
+# Q8_0 test model) when the image does not hold that file already.
 # Needs macOS (hdiutil), Node 24+, Rust with the aarch64-unknown-linux-musl
 # target; llvm-symbolizer (Homebrew llvm) for source lines, if present.
 set -euo pipefail
@@ -79,8 +79,13 @@ MOUNTED=1
 cp "$MNT/boot/initramfs.cpio.gz" "$WORK/base.cpio.gz"
 hdiutil detach "$MNT" >/dev/null
 MOUNTED=0
-gzip -dc "$WORK/base.cpio.gz" | cpio -it 2>/dev/null | grep -q '^\(\./\)\{0,1\}models/.*\.gguf$' \
-  || { echo "error: $IMG holds no model under /models (build it with a model packed in)" >&2; exit 2; }
+# The guest runs the same model file as the native run: added to its /models
+# when the image does not already hold it.
+if ! gzip -dc "$WORK/base.cpio.gz" | cpio -it 2>/dev/null | grep -qx "\(\./\)\{0,1\}models/$(basename "$MODEL")"; then
+  [ -f "$MODEL" ] || { echo "error: no model at $MODEL to add to the guest" >&2; exit 2; }
+  mkdir -p "$WORK/extra/models"
+  cp "$MODEL" "$WORK/extra/models/"
+fi
 
 cp "$BIN" "$WORK/extra/usr/bin/airt-infer"
 cp "$BIN" "$WORK/root/usr/bin/airt-infer"
@@ -120,7 +125,7 @@ set -e
 # 3. Hot blocks to source lines (symbol + offset -> address -> file:line, innermost inlined frame).
 lines_for_hot_blocks() {
   [ -n "$SYMBOLIZER" ] && [ -n "$NM" ] || { echo "  (llvm-symbolizer and llvm-nm not found: brew install llvm)"; return; }
-  grep -F '[profile]' "$OUT/host.log" | grep -F 'airt-infer!' | grep -E ' (compiled|decoded|reference|entry|budget)$' | head -8 |
+  grep -F '[profile]' "$OUT/host.log" | grep -F 'infer!' | grep -E ' (compiled|decoded|reference|entry|budget)$' | head -8 |
   while read -r _ pct _ where tier; do
     sym="${where#*!}"; off="${sym##*+}"; sym="${sym%+*}"
     base="$("$NM" "$BIN" 2>/dev/null | awk -v s="$sym" '$3 == s { print $1; exit }')"

@@ -19,7 +19,7 @@ Run from `ai-runtime/`:
 ## Real inference
 
 `airtd` runs GGUF models on the CPU with its own engine (`crates/airt-engine`: `model.rs`, `tokenizer.rs`,
-`infer.rs`): llama-family models (SmolLM2, Qwen3) with F32, F16 or Q8_0 weights and a GPT-2 style tokenizer.
+`infer.rs`): llama-family models (SmolLM2, Qwen3) with F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K or Q6_K weights (so Q4_K_M and Q5_K_M files too) and a GPT-2 style tokenizer.
 A session's attention cache lives in the shared cache blocks, so a second session with the same system prompt
 reuses the first one's blocks and a fork continues without recomputing anything.
 

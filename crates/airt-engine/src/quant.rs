@@ -117,11 +117,13 @@ pub fn f32_to_f16_bits(f: f32) -> u16 {
     sign | ((e + 0x0fff + ((e >> 13) & 1)) >> 13) as u16
 }
 
-/// A vector quantized to Q8_0: `qs[i] ~ x[i] / d[i / 32]`, every `qs` in -127..=127.
+/// A vector quantized to Q8_0: `qs[i] ~ x[i] / d[i / 32]`, every `qs` in
+/// -127..=127, and each block's sum of `qs` (for formats with a min or offset).
 #[derive(Debug, Default, Clone)]
 pub struct Q8Vec {
     pub qs: Vec<i8>,
     pub d: Vec<f32>,
+    pub qsum: Vec<i32>,
 }
 
 impl Q8Vec {
@@ -135,7 +137,8 @@ impl Q8Vec {
         assert!(x.len() % QK == 0, "Q8Vec::quantize: length {} is not a multiple of {QK}", x.len());
         self.qs.resize(x.len(), 0);
         self.d.resize(x.len() / QK, 0.0);
-        for ((xb, qb), d) in x.chunks_exact(QK).zip(self.qs.chunks_exact_mut(QK)).zip(self.d.iter_mut()) {
+        self.qsum.resize(x.len() / QK, 0);
+        for (((xb, qb), d), sum) in x.chunks_exact(QK).zip(self.qs.chunks_exact_mut(QK)).zip(self.d.iter_mut()).zip(self.qsum.iter_mut()) {
             let amax = xb.iter().fold(0f32, |m, v| m.max(v.abs()));
             let scale = amax / 127.0;
             let inv = if scale != 0.0 { 1.0 / scale } else { 0.0 };
@@ -143,6 +146,7 @@ impl Q8Vec {
                 *q = (v * inv).round_ties_even() as i8;
             }
             *d = f16_scale(f32_to_f16_bits(scale));
+            *sum = qb.iter().map(|&q| q as i32).sum();
         }
     }
 
@@ -173,6 +177,17 @@ pub fn dot_q8(kernel: Kernel, row: &[u8], x: &Q8Vec) -> f32 {
         // SAFETY: lengths checked above; the caller chose an available kernel.
         Kernel::Avx2 => unsafe { avx2::dot(row, &x.qs, &x.d) },
         _ => dot_scalar(row, &x.qs, &x.d),
+    }
+}
+
+/// Dot product of one row in any quantized format with `x` (Q8_0 here, the
+/// 4-, 5- and 6-bit formats in `simd`).
+#[inline]
+pub fn dot_row(kernel: Kernel, dtype: crate::blocks::DType, row: &[u8], x: &Q8Vec) -> f32 {
+    if dtype == crate::blocks::DType::Q8_0 {
+        dot_q8(kernel, row, x)
+    } else {
+        crate::simd::dot_row(kernel, dtype, row, x)
     }
 }
 

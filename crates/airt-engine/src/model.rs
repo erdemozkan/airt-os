@@ -3,11 +3,14 @@
 //!
 //! Supported: decoder-only "llama family" models (RMSNorm, rotary positions,
 //! grouped-query attention, SwiGLU) as llama.cpp writes them, with weights
-//! stored as F32, F16 or Q8_0 (Q8_0 products run on the integer kernels in
-//! `quant`). Qwen3's per-head query/key norms are applied
+//! stored as F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K or Q6_K
+//! (products of quantized weights run on the integer kernels in `quant` and
+//! `simd`). Qwen3's per-head query/key norms are applied
 //! when the file has them.
 
 use crate::gguf::{GgufError, GgufHeader, GgufValue};
+pub use crate::blocks::DType;
+use crate::blocks::dequant_block;
 use crate::quant::{self, f16_scale, Kernel, Q8Vec, Q8_BLOCK_BYTES, QK as Q8_BLOCK};
 use crate::weights::Weights;
 use std::fmt;
@@ -52,15 +55,6 @@ impl From<GgufError> for ModelError {
     fn from(e: GgufError) -> Self {
         ModelError::Gguf(e)
     }
-}
-
-/// How a tensor's numbers are stored (GGML type ids 0, 1 and 8).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DType {
-    F32,
-    F16,
-    /// Blocks of 32 values: one f16 scale, then 32 signed bytes.
-    Q8_0,
 }
 
 /// A matrix of `rows` x `cols` inside the mapped file (row-major).
@@ -243,12 +237,13 @@ impl Model {
             if info.dims.len() != 2 || info.dims[0] as usize != cols || info.dims[1] as usize != rows {
                 return Err(ModelError::Unsupported(format!("{name} has shape {:?}, expected [{cols}, {rows}]", info.dims)));
             }
-            let (dtype, row_bytes) = match info.ggml_type {
-                0 => (DType::F32, cols * 4),
-                1 => (DType::F16, cols * 2),
-                8 if cols % Q8_BLOCK == 0 => (DType::Q8_0, cols / Q8_BLOCK * Q8_BLOCK_BYTES),
-                t => return Err(ModelError::Unsupported(format!("{name} uses weight format {t}; only F32, F16 and Q8_0 are supported"))),
-            };
+            let dtype = DType::from_ggml(info.ggml_type).ok_or_else(|| {
+                let names: Vec<&str> = DType::ALL.iter().map(|d| d.name()).collect();
+                ModelError::Unsupported(format!("{name} uses GGML weight format {}; supported: {}", info.ggml_type, names.join(", ")))
+            })?;
+            let row_bytes = dtype
+                .row_bytes(cols)
+                .ok_or_else(|| ModelError::Unsupported(format!("{name}: {cols} columns are not whole {dtype} blocks")))?;
             let off = header.data_offset.checked_add(info.offset as usize).ok_or_else(|| ModelError::Unsupported(format!("{name} offset")))?;
             let end = rows.checked_mul(row_bytes).and_then(|n| off.checked_add(n));
             if end.is_none_or(|e| e > bytes.len()) {
@@ -317,20 +312,20 @@ impl Model {
     /// between several matrices, use `matvec_q`.
     pub fn matvec(&self, m: &Mat, x: &[f32], y: &mut [f32]) {
         let mut qx = Q8Vec::new();
-        if self.quantizes() && m.dtype == DType::Q8_0 {
+        if self.quantizes() && m.dtype.is_quantized() {
             qx.quantize(x);
         }
         self.matvec_q(m, x, &qx, y);
     }
 
     /// `y = m * x`, where `qx` is `x` quantized (`Q8Vec::quantize`) when
-    /// `quantizes()` is true; it is only read for Q8_0 matrices.
+    /// `quantizes()` is true; it is only read for quantized matrices.
     pub fn matvec_q(&self, m: &Mat, x: &[f32], qx: &Q8Vec, y: &mut [f32]) {
         assert!(x.len() == m.cols && y.len() == m.rows, "matvec shape");
-        if m.dtype == DType::Q8_0 && self.quantizes() {
+        if m.dtype.is_quantized() && self.quantizes() {
             assert!(qx.len() == m.cols, "matvec_q: the quantized input has {} values, the matrix {} columns", qx.len(), m.cols);
             for (r, out) in y.iter_mut().enumerate() {
-                *out = quant::dot_q8(self.kernel, self.row_bytes(m, r), qx);
+                *out = quant::dot_row(self.kernel, m.dtype, self.row_bytes(m, r), qx);
             }
         } else {
             for (r, out) in y.iter_mut().enumerate() {
@@ -360,6 +355,17 @@ impl Model {
                 }
                 s
             }
+            dt => {
+                // Decode a block at a time, then multiply in floats.
+                let mut w = [0f32; 256];
+                let (bv, bb) = (dt.block_values(), dt.block_bytes());
+                let mut s = 0f32;
+                for (blk, xb) in row.chunks_exact(bb).zip(x.chunks_exact(bv)) {
+                    dequant_block(dt, blk, &mut w[..bv]);
+                    s += w[..bv].iter().zip(xb).map(|(a, b)| a * b).sum::<f32>();
+                }
+                s
+            }
         }
     }
 
@@ -384,6 +390,11 @@ impl Model {
             DType::F16 => {
                 for (o, c) in out.iter_mut().zip(row.chunks_exact(2)) {
                     *o = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                }
+            }
+            dt => {
+                for (blk, ob) in row.chunks_exact(dt.block_bytes()).zip(out.chunks_exact_mut(dt.block_values())) {
+                    dequant_block(dt, blk, ob);
                 }
             }
         }

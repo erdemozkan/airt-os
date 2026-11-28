@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Record llama.cpp's scores of the gate text, as a reference for airt-engine.
 
-    python3 make_reference.py MODEL.gguf OUT.scores [--batched] [--k=32]
+    python3 make_reference.py MODEL.gguf OUT.scores [--batched] [--k=32] [--positions=N]
 
 Runs the built-in gate text (src/gate_text.txt) through llama.cpp
 (llama-cpp-python, CPU only) and writes, for every position, the k most likely
@@ -24,6 +24,7 @@ if len(args) != 2:
 model_path, out_path = args
 batched = "--batched" in sys.argv
 k = next((int(a[4:]) for a in sys.argv if a.startswith("--k=")), 32)
+positions = next((int(a[12:]) for a in sys.argv if a.startswith("--positions=")), None)
 
 text = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src", "gate_text.txt"), encoding="utf-8").read()
 llm = Llama(model_path=model_path, n_ctx=2048, verbose=False, n_threads=4, n_gpu_layers=0, logits_all=True,
@@ -48,7 +49,7 @@ lines = [
     f"# model: {os.path.basename(model_path)} sha256 {digest.hexdigest()}",
     "tokens " + " ".join(map(str, tokens)),
 ]
-for pos in range(len(tokens) - 1):
+for pos in range(min(len(tokens) - 1, positions or len(tokens))):
     lg = scores[pos]
     lse = lg.max() + math.log(np.exp(lg - lg.max()).sum())
     ids = sorted(np.argpartition(-lg, k)[:k].tolist(), key=lambda i: (-lg[i], i))

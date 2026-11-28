@@ -47,6 +47,9 @@ import { checkSupport, createKernel } from "/unkernel/web.mjs";
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const memoryMiB = Math.max(64, Number(params.get("mem")) || 1024);
+// Guest CPUs, each in a Web Worker; the engine uses one thread per CPU.
+// Default as unkernel's own page: half the device's threads, at most 4.
+const cpus = Math.max(1, Math.min(16, Number(params.get("cpus")) || Math.min(4, Math.floor((navigator.hardwareConcurrency || 2) / 2))));
 const cmdline = "console=hvc0 rdinit=/init" + (params.get("verbose") ? "" : " quiet");
 
 function setState(text, kind) {
@@ -182,13 +185,25 @@ async function main() {
 		initrd: "/initramfs.cpio.gz",
 		cmdline,
 		memoryMiB,
+		worker: true,
+		cpus,
 		consoleSize: { cols: term.cols, rows: term.rows },
 		onProgress: (p) => { if (p.stage !== "download") setState(`Booting (${p.stage})…`); },
 	});
 	window.vm = vm;   // for the browser console: vm.write("airt-cli stats\n")
-	vm.onOutput((bytes) => term.write(bytes));
+	// Console output as a stream: it holds everything from the first byte (a
+	// listener added now, or the onOutput boot option in worker mode, misses
+	// the boot messages).
+	(async () => {
+		const reader = vm.output.getReader();
+		for (;;) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			term.write(value);
+		}
+	})();
 	setState("Running", "ok");
-	$("facts").textContent = `${memoryMiB} MiB · booted in ${((performance.now() - started) / 1000).toFixed(2)} s`;
+	$("facts").textContent = `${memoryMiB} MiB · ${cpus} CPU${cpus === 1 ? "" : "s"} · booted in ${((performance.now() - started) / 1000).toFixed(2)} s`;
 
 	// Keys with no text (Enter, arrows, Ctrl-C) come as keydown; text (typed,
 	// pasted, composed by an input method) comes through the hidden textarea.

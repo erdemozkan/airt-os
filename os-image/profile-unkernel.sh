@@ -14,6 +14,7 @@
 #   AIRT_PROFILE_SKIP_NATIVE=1 ./os-image/profile-unkernel.sh
 #   AIRT_KERNEL=float ./os-image/profile-unkernel.sh   # the old float path, for comparison
 #   AIRT_PROFILE_MODEL=dist/cache/models/X.gguf ./os-image/profile-unkernel.sh
+#   AIRT_PROFILE_CPUS=4 ./os-image/profile-unkernel.sh    # guest CPUs (default 2)
 #
 # Results go to dist/profile/<time>/: native.txt, console.log, host.log
 # (unkernel's tables), profile.json (unkernel's full histogram), summary.txt.
@@ -29,6 +30,9 @@ UNKERNEL_VERSION="${UNKERNEL_VERSION:-0.2.0-261127-3b71fa5}"
 TOKENS="${AIRT_PROFILE_TOKENS:-24}"
 # The matrix kernel for both runs (float, scalar, neon, dotprod, avx2); empty: each CPU's best.
 KERNEL="${AIRT_KERNEL:-}"
+# Guest CPUs (at least 2: unkernel takes time samples from a second CPU); the
+# engine uses one thread per CPU.
+CPUS="${AIRT_PROFILE_CPUS:-2}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 IMG="${1:-$ROOT_DIR/dist/airt-os-arm64.img}"
 MODEL="${AIRT_PROFILE_MODEL:-$ROOT_DIR/dist/cache/models/SmolLM2-135M-Instruct-Q8_0.gguf}"
@@ -113,9 +117,9 @@ if [ "$HAVE" != "$UNKERNEL_VERSION" ]; then
   npm install --ignore-scripts --no-audit --no-fund --loglevel=error --prefix "$UNK_DIR" "unkernel@$UNKERNEL_VERSION" >/dev/null
 fi
 
-echo "[profile] guest: booting $(basename "$IMG") on unkernel, 2 CPUs, time sampling on ($TOKENS tokens; a minute or two) ..."
+echo "[profile] guest: booting $(basename "$IMG") on unkernel, $CPUS CPUs, time sampling on ($TOKENS tokens; a minute or two) ..."
 set +e
-node "$UNK_DIR/node_modules/unkernel/dist/cli.mjs" --initrd "$WORK/profile.cpio.gz" --no-net --mem 1024 --cpus 2 \
+node "$UNK_DIR/node_modules/unkernel/dist/cli.mjs" --initrd "$WORK/profile.cpio.gz" --no-net --mem 1024 --cpus "$CPUS" \
   --profile "$OUT/profile.json" --profile-root "$WORK/root" --timeout 900 \
   --input "{14}${KERNEL:+AIRT_KERNEL=$KERNEL }airt-profile $TOKENS $(basename "$MODEL")\n{1}poweroff -f\n" >"$OUT/console.log" 2>"$OUT/host.log"
 CODE=$?

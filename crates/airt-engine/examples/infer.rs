@@ -6,7 +6,8 @@
 //! The prompt is used as written (markers such as `<|im_start|>` are parsed),
 //! generation is greedy, and the token ids are printed so that they can be
 //! compared one by one. `--tokenize` prints only the prompt's ids.
-//! `--profile` times each phase of the forward pass and prints where the
+//! `--threads=N` sets the engine's threads (default `AIRT_THREADS`, or every
+//! CPU). `--profile` times each phase of the forward pass and prints where the
 //! time went, for the prompt and for generation apart.
 
 use airt_engine::infer::{Engine, PhaseTimes, Sampler, VecKv};
@@ -80,7 +81,14 @@ fn main() {
         return;
     }
 
-    let mut engine = Engine::new(&model);
+    let mut engine = match flag("--threads=") {
+        Some(n) => Engine::with_threads(&model, n.parse().unwrap_or_else(|_| {
+            eprintln!("--threads takes a number");
+            std::process::exit(2)
+        })),
+        None => Engine::new(&model),
+    };
+    eprintln!("threads: {}", engine.threads());
     let mut kv = VecKv::new(&model);
 
     // --score-ids="1 2 3" --dump-logits=FILE: run exactly these tokens and write the

@@ -21,8 +21,12 @@
 //! two 8-bit runs (KL 1.4e-3, 99% top-1).
 
 use airt_engine::quality::{self, Gate, ScoreRow, Summary};
-use airt_engine::{Kernel, Model, Tokenizer};
+use airt_engine::{Engine, Kernel, Model, Tokenizer, VecKv};
 use std::path::PathBuf;
+
+/// Threads per engine here: cargo runs these tests side by side, and engines
+/// that each spin a thread per CPU would crowd each other out.
+const TEST_THREADS: usize = 2;
 
 const BATCHED: &str = include_str!("reference/smollm2-135m-instruct-q8_0.batched.scores");
 const ONE_TOKEN: &str = include_str!("reference/smollm2-135m-instruct-q8_0.scores");
@@ -74,7 +78,7 @@ fn float_kernel_matches_llamacpp() {
     let Some(mut model) = model() else { return };
     let (tokens, rows) = reference(BATCHED);
     model.kernel = Kernel::Float;
-    check(FLOAT_GATE, "float vs llama.cpp (batched)", &rows, &quality::score_tokens(&model, &tokens, quality::DEFAULT_K));
+    check(FLOAT_GATE, "float vs llama.cpp (batched)", &rows, &quality::score_tokens_with(&model, &tokens, quality::DEFAULT_K, TEST_THREADS));
 }
 
 #[test]
@@ -85,7 +89,7 @@ fn integer_kernels_pass_the_gate() {
     let mut tested = 0;
     for kernel in Kernel::ALL.into_iter().filter(|&k| k != Kernel::Float && k.available()) {
         model.kernel = kernel;
-        let rows = quality::score_tokens(&model, &tokens, quality::DEFAULT_K);
+        let rows = quality::score_tokens_with(&model, &tokens, quality::DEFAULT_K, TEST_THREADS);
         check(INTEGER_GATE, &format!("{kernel} vs llama.cpp (batched, float)"), &batched, &rows);
         check(INTEGER_GATE, &format!("{kernel} vs llama.cpp (one token, 8-bit inputs)"), &one_token, &rows);
         tested += 1;
@@ -105,10 +109,10 @@ fn check_format(file: &str, reference_text: &str, float_gate: Gate) {
     let (tokens, rows) = reference(reference_text);
     let tokens = &tokens[..rows.len() + 1];
     model.kernel = Kernel::Float;
-    check(float_gate, &format!("{file}: float vs llama.cpp (batched)"), &rows, &quality::score_tokens(&model, tokens, 16));
+    check(float_gate, &format!("{file}: float vs llama.cpp (batched)"), &rows, &quality::score_tokens_with(&model, tokens, 16, TEST_THREADS));
     for kernel in Kernel::ALL.into_iter().filter(|&k| k != Kernel::Float && k.available()) {
         model.kernel = kernel;
-        check(FORMAT_GATE, &format!("{file}: {kernel} vs llama.cpp (batched)"), &rows, &quality::score_tokens(&model, tokens, 16));
+        check(FORMAT_GATE, &format!("{file}: {kernel} vs llama.cpp (batched)"), &rows, &quality::score_tokens_with(&model, tokens, 16, TEST_THREADS));
     }
 }
 
@@ -132,3 +136,26 @@ format_test!(format_q5_1, "Q5_1", FLOAT_GATE);
 format_test!(format_q4_k_m, "Q4_K_M", FLOAT_GATE);
 format_test!(format_q5_k_m, "Q5_K_M", FLOAT_GATE);
 format_test!(format_q6_k, "Q6_K", FLOAT_GATE);
+
+/// Each output row is computed whole by one thread, so any number of threads
+/// gives bit-identical logits.
+#[test]
+fn thread_count_does_not_change_the_logits() {
+    let Some(model) = model() else { return };
+    let (tokens, _) = reference(BATCHED);
+    let run = |threads: usize| {
+        let mut engine = Engine::with_threads(&model, threads);
+        assert_eq!(engine.threads(), threads);
+        let mut kv = VecKv::new(&model);
+        let mut all = Vec::new();
+        for (pos, &t) in tokens[..48].iter().enumerate() {
+            engine.forward(&model, &mut kv, t, pos, true);
+            all.extend(engine.logits.iter().map(|v| v.to_bits()));
+        }
+        all
+    };
+    let one = run(1);
+    for threads in [2, 3, 8] {
+        assert!(run(threads) == one, "{threads} threads give different logits than one");
+    }
+}

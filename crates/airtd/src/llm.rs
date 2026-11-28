@@ -31,6 +31,13 @@ pub struct Grow {
     pub reused: usize,
 }
 
+impl Llm {
+    /// Threads the engine shares its matrix work between.
+    pub fn threads(&self) -> usize {
+        self.engine.threads()
+    }
+}
+
 pub struct Llm {
     pub model: Model,
     pub tok: Tokenizer,

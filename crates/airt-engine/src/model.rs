@@ -12,8 +12,10 @@ use crate::gguf::{GgufError, GgufHeader, GgufValue};
 pub use crate::blocks::DType;
 use crate::blocks::dequant_block;
 use crate::quant::{self, f16_scale, Kernel, Q8Vec, Q8_BLOCK_BYTES, QK as Q8_BLOCK};
+use crate::pool::{Pool, SyncPtr};
 use crate::weights::Weights;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::path::Path;
 
 #[derive(Debug)]
@@ -321,15 +323,72 @@ impl Model {
     /// `y = m * x`, where `qx` is `x` quantized (`Q8Vec::quantize`) when
     /// `quantizes()` is true; it is only read for quantized matrices.
     pub fn matvec_q(&self, m: &Mat, x: &[f32], qx: &Q8Vec, y: &mut [f32]) {
-        assert!(x.len() == m.cols && y.len() == m.rows, "matvec shape");
+        self.check_matvec(m, x, qx, y.len());
+        self.rows_into(m, 0, x, qx, y);
+    }
+
+    /// Several products with the same input (`qx` as for `matvec_q`), their
+    /// rows shared out between `pool`'s threads in small chunks taken from a
+    /// common counter, so that faster cores take more of them. Each row is
+    /// computed whole by one thread, so the result does not depend on the
+    /// number of threads.
+    pub fn matvecs(&self, pool: &Pool, jobs: &mut [(&Mat, &mut [f32])], x: &[f32], qx: &Q8Vec) {
+        for (m, y) in jobs.iter() {
+            self.check_matvec(m, x, qx, y.len());
+        }
+        let threads = pool.threads();
+        if threads == 1 {
+            for (m, y) in jobs.iter_mut() {
+                self.rows_into(m, 0, x, qx, y);
+            }
+            return;
+        }
+        const MAX_JOBS: usize = 4;
+        assert!(jobs.len() <= MAX_JOBS, "matvecs: at most {MAX_JOBS} matrices at once");
+        // Per matrix: rows per chunk and the first chunk number.
+        let mut plan = [(0usize, 0usize); MAX_JOBS];
+        let mut total = 0;
+        for (j, (m, _)) in jobs.iter().enumerate() {
+            let rows = m.rows.div_ceil(threads * 4).next_multiple_of(8).max(16);
+            plan[j] = (rows, total);
+            total += m.rows.div_ceil(rows);
+        }
+        let outs: [SyncPtr<f32>; MAX_JOBS] = std::array::from_fn(|j| SyncPtr(jobs.get_mut(j).map_or(std::ptr::null_mut(), |(_, y)| y.as_mut_ptr())));
+        let mats: [Option<&Mat>; MAX_JOBS] = std::array::from_fn(|j| jobs.get(j).map(|(m, _)| *m));
+        let next = AtomicUsize::new(0);
+        let n_jobs = jobs.len();
+        pool.run(&|_| loop {
+            let c = next.fetch_add(1, Ordering::Relaxed);
+            if c >= total {
+                break;
+            }
+            let j = (0..n_jobs).rev().find(|&j| plan[j].1 <= c).unwrap_or(0);
+            let (m, (rows, first)) = (mats[j].unwrap(), plan[j]);
+            let start = (c - first) * rows;
+            let end = (start + rows).min(m.rows);
+            // SAFETY: chunk c is handed out once, so this range of output j
+            // is written by this thread only; the outputs outlive `run`.
+            let y = unsafe { std::slice::from_raw_parts_mut(outs[j].get().add(start), end - start) };
+            self.rows_into(m, start, x, qx, y);
+        });
+    }
+
+    fn check_matvec(&self, m: &Mat, x: &[f32], qx: &Q8Vec, rows: usize) {
+        assert!(x.len() == m.cols && rows == m.rows, "matvec shape");
         if m.dtype.is_quantized() && self.quantizes() {
             assert!(qx.len() == m.cols, "matvec_q: the quantized input has {} values, the matrix {} columns", qx.len(), m.cols);
+        }
+    }
+
+    /// Rows `first .. first + y.len()` of `m` times the input, into `y`.
+    fn rows_into(&self, m: &Mat, first: usize, x: &[f32], qx: &Q8Vec, y: &mut [f32]) {
+        if m.dtype.is_quantized() && self.quantizes() {
             for (r, out) in y.iter_mut().enumerate() {
-                *out = quant::dot_row(self.kernel, m.dtype, self.row_bytes(m, r), qx);
+                *out = quant::dot_row(self.kernel, m.dtype, self.row_bytes(m, first + r), qx);
             }
         } else {
             for (r, out) in y.iter_mut().enumerate() {
-                *out = self.dot_row(m, r, x);
+                *out = self.dot_row(m, first + r, x);
             }
         }
     }

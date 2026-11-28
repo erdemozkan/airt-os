@@ -533,7 +533,10 @@ fn main() {
     // AIRT_MODEL: a GGUF file to load at start (the same as `airt-cli load`).
     if let Ok(path) = std::env::var("AIRT_MODEL") {
         match runtime.handle(Request::LoadModel { path: path.clone() }, &mut |_| {}) {
-            Response::ModelLoaded { name, file_mib, load_ms, .. } => println!("airtd: model {name} loaded from {path} ({file_mib} MiB, {load_ms} ms)"),
+            Response::ModelLoaded { name, file_mib, load_ms, .. } => {
+                let (threads, kernel) = runtime.llm.as_ref().map_or((1, "?".to_string()), |l| (l.threads(), l.model.kernel.to_string()));
+                println!("airtd: model {name} loaded from {path} ({file_mib} MiB, {load_ms} ms; {kernel} kernel, {threads} threads)")
+            }
             Response::Error { message } => eprintln!("airtd: {message}"),
             _ => {}
         }

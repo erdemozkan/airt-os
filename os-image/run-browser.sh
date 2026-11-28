@@ -7,7 +7,8 @@
 #   PORT=9000 ./os-image/run-browser.sh
 #
 # The browser needs WebAssembly JSPI: Chrome or Edge 137+, Firefox 153+,
-# Safari 27+. Page parameters: ?mem=2048 (guest MiB, default 1024), ?verbose=1 (kernel log).
+# Safari 27+. Page parameters: ?mem=2048 (guest MiB, default 1024), ?cpus=4 (guest
+# CPUs, each in a Web Worker; default half the device's threads, at most 4), ?verbose=1.
 # Like test-unkernel.sh, this runs /init, busybox, airtd and airt-cli on
 # unkernel's kernel; GRUB, UEFI and Alpine's kernel are not involved.
 set -euo pipefail

@@ -97,7 +97,7 @@ fi
 
 run_unkernel() {
   # shellcheck disable=SC2086
-  node $NODE_FLAGS "$CLI" --initrd "$WORK/initramfs.cpio.gz" --no-net --mem "$MEM" "$@"
+  node $NODE_FLAGS "$CLI" --initrd "$WORK/initramfs.cpio.gz" --no-net --mem "$MEM" --cpus "${AIRT_TEST_CPUS:-2}" "$@"
 }
 
 if [ "$SHELL_MODE" = 1 ]; then
@@ -121,10 +121,14 @@ CODE=$?
 [ -z "${AIRT_TEST_KEEP_LOG:-}" ] || cp "$LOG" "$AIRT_TEST_KEEP_LOG"
 set -e
 
-# 4. Check what the guest printed.
+# 4. Check what the guest printed. Commands are typed ahead, so the terminal's
+#    echo of one can land in the middle of the reply before it: the checks
+#    read the log with every typed command line taken out.
 FAILS=0
+printf '%s' "$INPUT" | perl -pe 's/\{\d+\}//g; s/\\n/\n/g' >"$WORK/typed.txt"
+TYPED="$WORK/typed.txt" perl -0777 -pe 'BEGIN { open my $f, "<", $ENV{TYPED} or die; @c = grep { length } split /\r?\n/, do { local $/; <$f> } } for my $c (@c) { s/\Q$c\E\r?\n//g }' "$LOG" >"$LOG.clean"
 check() { # check "description" "fixed string expected in the console log" [-E: $2 is a regex]
-  if grep -q "${3:--F}" -- "$2" "$LOG"; then
+  if grep -q "${3:--F}" -- "$2" "$LOG.clean"; then
     echo "  ok    $1"
   else
     echo "  FAIL  $1  (expected: $2)"

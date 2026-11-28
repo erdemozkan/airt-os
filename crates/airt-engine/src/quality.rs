@@ -169,7 +169,12 @@ impl Gate {
 /// Run `tokens` through `model` (with its current kernel) one at a time and
 /// score each position's prediction of the token after it.
 pub fn score_tokens(model: &Model, tokens: &[u32], k: usize) -> Vec<ScoreRow> {
-    let mut engine = Engine::new(model);
+    score_tokens_with(model, tokens, k, crate::pool::Pool::default_threads())
+}
+
+/// `score_tokens` on `threads` threads (the result is the same for any number).
+pub fn score_tokens_with(model: &Model, tokens: &[u32], k: usize, threads: usize) -> Vec<ScoreRow> {
+    let mut engine = Engine::with_threads(model, threads);
     let mut kv = VecKv::new(model);
     let mut rows = Vec::with_capacity(tokens.len().saturating_sub(1));
     for (pos, pair) in tokens.windows(2).enumerate() {

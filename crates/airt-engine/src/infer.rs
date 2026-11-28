@@ -7,6 +7,8 @@
 //! copy-on-write cache blocks.
 
 use crate::model::Model;
+use crate::pool::{Pool, SyncPtr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::quant::Q8Vec;
 use std::time::{Duration, Instant};
 
@@ -66,7 +68,8 @@ fn lap(clock: &mut Option<Instant>, times: &mut Option<PhaseTimes>, phase: fn(&m
 ///
 /// A slot holds one token's keys then its values for one layer:
 /// `2 * cfg.kv_dim()` little-endian f32, so `8 * cfg.kv_dim()` bytes.
-pub trait KvStore {
+/// Shared by the pool's threads during attention (read only), hence `Sync`.
+pub trait KvStore: Sync {
     fn slot(&self, layer: usize, pos: usize) -> &[u8];
     fn slot_mut(&mut self, layer: usize, pos: usize) -> &mut [u8];
 }
@@ -108,6 +111,31 @@ fn f32_at(bytes: &[u8], i: usize) -> f32 {
 
 /// `x . y` where `y` is stored as little-endian f32 bytes.
 #[inline]
+/// One head's attention over positions `0..scores.len()` of layer `l`: scores
+/// of `q` against the cached keys of key/value head `kvh`, softmax, and the
+/// weighted sum of the cached values into `out`.
+#[allow(clippy::too_many_arguments)]
+fn attend(kv: &dyn KvStore, l: usize, kvh: usize, kvd: usize, hd: usize, q: &[f32], scale: f32, scores: &mut [f32], out: &mut [f32]) {
+    let mut max = f32::NEG_INFINITY;
+    for (p, s) in scores.iter_mut().enumerate() {
+        *s = dot_bytes(q, &kv.slot(l, p)[kvh * hd * 4..(kvh + 1) * hd * 4]) * scale;
+        max = max.max(*s);
+    }
+    let mut sum = 0.0;
+    for s in scores.iter_mut() {
+        *s = (*s - max).exp();
+        sum += *s;
+    }
+    out.fill(0.0);
+    for (p, &e) in scores.iter().enumerate() {
+        let w = e / sum;
+        let vals = &kv.slot(l, p)[(kvd + kvh * hd) * 4..(kvd + (kvh + 1) * hd) * 4];
+        for (o, vb) in out.iter_mut().zip(vals.chunks_exact(4)) {
+            *o += w * f32::from_le_bytes([vb[0], vb[1], vb[2], vb[3]]);
+        }
+    }
+}
+
 fn dot_bytes(x: &[f32], y: &[u8]) -> f32 {
     let mut acc = [0f32; 8];
     let mut xc = x.chunks_exact(8);
@@ -150,12 +178,19 @@ pub struct Engine {
     pub logits: Vec<f32>,
     /// The current matrix input, quantized (when the model's kernel is not `float`).
     qx: Q8Vec,
+    /// Threads for the matrix-vector products.
+    pool: Pool,
     /// Some: every forward pass adds its time per phase here.
     pub profile: Option<PhaseTimes>,
 }
 
 impl Engine {
+    /// An engine on `Pool::default_threads()` threads (`AIRT_THREADS`, or every CPU).
     pub fn new(model: &Model) -> Self {
+        Self::with_threads(model, Pool::default_threads())
+    }
+
+    pub fn with_threads(model: &Model, threads: usize) -> Self {
         let c = &model.cfg;
         let half = c.head_dim / 2;
         let inv_freq = (0..half).map(|i| c.rope_base.powf(-2.0 * i as f32 / c.head_dim as f32)).collect();
@@ -173,8 +208,14 @@ impl Engine {
             inv_freq,
             logits: vec![0.0; c.n_vocab],
             qx: Q8Vec::new(),
+            pool: Pool::new(threads),
             profile: None,
         }
+    }
+
+    /// Threads the matrix-vector products run on.
+    pub fn threads(&self) -> usize {
+        self.pool.threads()
     }
 
     /// Rotate each head of `v` (heads of `head_dim` floats) to position `pos`.
@@ -208,10 +249,8 @@ impl Engine {
             rmsnorm(&self.x, &layer.attn_norm, c.rms_eps, &mut self.h);
             lap(&mut clock, &mut self.profile, |t| &mut t.norms);
             quantize(model, &self.h, &mut self.qx);
-            model.matvec_q(&layer.wq, &self.h, &self.qx, &mut self.q);
             let (k, v) = self.kv.split_at_mut(kvd);
-            model.matvec_q(&layer.wk, &self.h, &self.qx, k);
-            model.matvec_q(&layer.wv, &self.h, &self.qx, v);
+            model.matvecs(&self.pool, &mut [(&layer.wq, &mut self.q), (&layer.wk, k), (&layer.wv, v)], &self.h, &self.qx);
             lap(&mut clock, &mut self.profile, |t| &mut t.qkv);
             if let Some(w) = &layer.q_norm {
                 for head in self.q.chunks_exact_mut(hd) {
@@ -235,35 +274,30 @@ impl Engine {
             self.kv = keys;
             lap(&mut clock, &mut self.profile, |t| &mut t.rope_cache);
 
-            self.scores.resize(pos + 1, 0.0);
-            for head in 0..c.n_head {
-                let kvh = head / group;
-                let qh = &q[head * hd..(head + 1) * hd];
-                let mut max = f32::NEG_INFINITY;
-                for p in 0..=pos {
-                    let s = dot_bytes(qh, &kv.slot(l, p)[kvh * hd * 4..(kvh + 1) * hd * 4]) * scale;
-                    self.scores[p] = s;
-                    max = max.max(s);
-                }
-                let mut sum = 0.0;
-                for s in self.scores.iter_mut() {
-                    *s = (*s - max).exp();
-                    sum += *s;
-                }
-                let out = &mut self.att_out[head * hd..(head + 1) * hd];
-                out.fill(0.0);
-                for p in 0..=pos {
-                    let w = self.scores[p] / sum;
-                    let vals = &kv.slot(l, p)[(kvd + kvh * hd) * 4..(kvd + (kvh + 1) * hd) * 4];
-                    for (o, vb) in out.iter_mut().zip(vals.chunks_exact(4)) {
-                        *o += w * f32::from_le_bytes([vb[0], vb[1], vb[2], vb[3]]);
+            // Attention, one head at a time on each of the pool's threads.
+            let n_ctx = pos + 1;
+            self.scores.resize(c.n_head * n_ctx, 0.0);
+            {
+                let (scores, att) = (SyncPtr(self.scores.as_mut_ptr()), SyncPtr(self.att_out.as_mut_ptr()));
+                let (kv_read, q_all): (&dyn KvStore, &[f32]) = (&*kv, &q);
+                let next = AtomicUsize::new(0);
+                self.pool.run(&|_| loop {
+                    let head = next.fetch_add(1, Ordering::Relaxed);
+                    if head >= c.n_head {
+                        break;
                     }
-                }
+                    // SAFETY: each head is taken once; its scores and output
+                    // ranges are disjoint from every other head's.
+                    let (sc, out) = unsafe {
+                        (std::slice::from_raw_parts_mut(scores.get().add(head * n_ctx), n_ctx), std::slice::from_raw_parts_mut(att.get().add(head * hd), hd))
+                    };
+                    attend(kv_read, l, head / group, kvd, hd, &q_all[head * hd..(head + 1) * hd], scale, sc, out);
+                });
             }
             self.q = q;
             lap(&mut clock, &mut self.profile, |t| &mut t.attention);
             quantize(model, &self.att_out, &mut self.qx);
-            model.matvec_q(&layer.wo, &self.att_out, &self.qx, &mut self.proj);
+            model.matvecs(&self.pool, &mut [(&layer.wo, &mut self.proj)], &self.att_out, &self.qx);
             lap(&mut clock, &mut self.profile, |t| &mut t.attn_out);
             for (x, p) in self.x.iter_mut().zip(&self.proj) {
                 *x += p;
@@ -273,15 +307,14 @@ impl Engine {
             rmsnorm(&self.x, &layer.ffn_norm, c.rms_eps, &mut self.h);
             lap(&mut clock, &mut self.profile, |t| &mut t.norms);
             quantize(model, &self.h, &mut self.qx);
-            model.matvec_q(&layer.w_gate, &self.h, &self.qx, &mut self.gate);
-            model.matvec_q(&layer.w_up, &self.h, &self.qx, &mut self.up);
+            model.matvecs(&self.pool, &mut [(&layer.w_gate, &mut self.gate), (&layer.w_up, &mut self.up)], &self.h, &self.qx);
             lap(&mut clock, &mut self.profile, |t| &mut t.ffn_gate_up);
             for (g, u) in self.gate.iter_mut().zip(&self.up) {
                 *g = *g / (1.0 + (-*g).exp()) * u;
             }
             lap(&mut clock, &mut self.profile, |t| &mut t.norms);
             quantize(model, &self.gate, &mut self.qx);
-            model.matvec_q(&layer.w_down, &self.gate, &self.qx, &mut self.proj);
+            model.matvecs(&self.pool, &mut [(&layer.w_down, &mut self.proj)], &self.gate, &self.qx);
             lap(&mut clock, &mut self.profile, |t| &mut t.ffn_down);
             for (x, p) in self.x.iter_mut().zip(&self.proj) {
                 *x += p;
@@ -292,7 +325,7 @@ impl Engine {
         if want_logits {
             rmsnorm(&self.x, &model.out_norm, c.rms_eps, &mut self.h);
             quantize(model, &self.h, &mut self.qx);
-            model.matvec_q(&model.out, &self.h, &self.qx, &mut self.logits);
+            model.matvecs(&self.pool, &mut [(&model.out, &mut self.logits)], &self.h, &self.qx);
             lap(&mut clock, &mut self.profile, |t| &mut t.logits);
         }
         if let Some(t) = self.profile.as_mut() {

@@ -3,10 +3,12 @@
 //!
 //! Supported: decoder-only "llama family" models (RMSNorm, rotary positions,
 //! grouped-query attention, SwiGLU) as llama.cpp writes them, with weights
-//! stored as F32, F16 or Q8_0. Qwen3's per-head query/key norms are applied
+//! stored as F32, F16 or Q8_0 (Q8_0 products run on the integer kernels in
+//! `quant`). Qwen3's per-head query/key norms are applied
 //! when the file has them.
 
 use crate::gguf::{GgufError, GgufHeader, GgufValue};
+use crate::quant::{self, f16_scale, Kernel, Q8Vec, Q8_BLOCK_BYTES, QK as Q8_BLOCK};
 use crate::MappedWeights;
 use std::path::Path;
 use thiserror::Error;
@@ -32,9 +34,6 @@ pub enum DType {
     Q8_0,
 }
 
-const Q8_BLOCK: usize = 32;
-const Q8_BLOCK_BYTES: usize = 2 + Q8_BLOCK;
-
 /// A matrix of `rows` x `cols` inside the mapped file (row-major).
 #[derive(Debug, Clone, Copy)]
 pub struct Mat {
@@ -43,6 +42,21 @@ pub struct Mat {
     pub cols: usize,
     pub dtype: DType,
     row_bytes: usize,
+}
+
+impl Mat {
+    /// Bytes of the matrix in the file (what one matvec reads).
+    pub fn bytes(&self) -> usize {
+        self.rows * self.row_bytes
+    }
+}
+
+impl Model {
+    /// Weight bytes one forward pass reads, with and without the output projection.
+    pub fn weight_bytes_per_token(&self, with_logits: bool) -> usize {
+        let layers: usize = self.layers.iter().map(|l| [l.wq, l.wk, l.wv, l.wo, l.w_gate, l.w_up, l.w_down].iter().map(Mat::bytes).sum::<usize>()).sum();
+        layers + if with_logits { self.out.bytes() } else { 0 }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -99,10 +113,13 @@ pub struct Model {
     pub out_norm: Vec<f32>,
     /// The output projection; the token embedding again when the model ties them.
     pub out: Mat,
+    /// How Q8_0 matrix-vector products are computed (see `quant`); from
+    /// `AIRT_KERNEL` or the CPU when the model is opened.
+    pub kernel: Kernel,
 }
 
 #[inline]
-fn f16_to_f32(h: u16) -> f32 {
+pub(crate) fn f16_to_f32(h: u16) -> f32 {
     let sign = ((h >> 15) as u32) << 31;
     let exp = ((h >> 10) & 0x1f) as u32;
     let frac = (h & 0x3ff) as u32;
@@ -242,7 +259,7 @@ impl Model {
 
         let rope_neox = matches!(arch.as_str(), "qwen2" | "qwen3");
         let cfg = ModelConfig { arch, name, n_layer, n_embd, n_ff, n_head, n_kv_head, head_dim, n_ctx, n_vocab, rms_eps, rope_base, rope_neox };
-        Ok(Self { weights, header, cfg, tok_embd, layers, out_norm, out })
+        Ok(Self { weights, header, cfg, tok_embd, layers, out_norm, out, kernel: Kernel::from_env() })
     }
 
     pub fn file_bytes(&self) -> usize {
@@ -255,15 +272,38 @@ impl Model {
         &self.weights.as_bytes()[start..start + m.row_bytes]
     }
 
-    /// `y = m * x`.
+    /// Whether matrix-vector products take a quantized input (`matvec_q`).
+    pub fn quantizes(&self) -> bool {
+        self.kernel != Kernel::Float
+    }
+
+    /// `y = m * x`. Quantizes `x` for this call; to share one quantized input
+    /// between several matrices, use `matvec_q`.
     pub fn matvec(&self, m: &Mat, x: &[f32], y: &mut [f32]) {
+        let mut qx = Q8Vec::new();
+        if self.quantizes() && m.dtype == DType::Q8_0 {
+            qx.quantize(x);
+        }
+        self.matvec_q(m, x, &qx, y);
+    }
+
+    /// `y = m * x`, where `qx` is `x` quantized (`Q8Vec::quantize`) when
+    /// `quantizes()` is true; it is only read for Q8_0 matrices.
+    pub fn matvec_q(&self, m: &Mat, x: &[f32], qx: &Q8Vec, y: &mut [f32]) {
         assert!(x.len() == m.cols && y.len() == m.rows, "matvec shape");
-        for (r, out) in y.iter_mut().enumerate() {
-            *out = self.dot_row(m, r, x);
+        if m.dtype == DType::Q8_0 && self.quantizes() {
+            assert!(qx.len() == m.cols, "matvec_q: the quantized input has {} values, the matrix {} columns", qx.len(), m.cols);
+            for (r, out) in y.iter_mut().enumerate() {
+                *out = quant::dot_q8(self.kernel, self.row_bytes(m, r), qx);
+            }
+        } else {
+            for (r, out) in y.iter_mut().enumerate() {
+                *out = self.dot_row(m, r, x);
+            }
         }
     }
 
-    /// Dot product of row `r` of `m` with `x`.
+    /// Dot product of row `r` of `m` with `x` in floats (the reference path).
     #[inline]
     pub fn dot_row(&self, m: &Mat, r: usize, x: &[f32]) -> f32 {
         let row = self.row_bytes(m, r);
@@ -271,7 +311,7 @@ impl Model {
             DType::Q8_0 => {
                 let mut s = 0f32;
                 for (blk, xb) in row.chunks_exact(Q8_BLOCK_BYTES).zip(x.chunks_exact(Q8_BLOCK)) {
-                    let scale = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    let scale = f16_scale(u16::from_le_bytes([blk[0], blk[1]]));
                     s += scale * dot_q8_block(&blk[2..], xb);
                 }
                 s
@@ -294,7 +334,7 @@ impl Model {
         match m.dtype {
             DType::Q8_0 => {
                 for (blk, ob) in row.chunks_exact(Q8_BLOCK_BYTES).zip(out.chunks_exact_mut(Q8_BLOCK)) {
-                    let scale = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    let scale = f16_scale(u16::from_le_bytes([blk[0], blk[1]]));
                     for (o, &q) in ob.iter_mut().zip(&blk[2..]) {
                         *o = (q as i8) as f32 * scale;
                     }

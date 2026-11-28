@@ -4,6 +4,7 @@
 pub mod gguf;
 pub mod infer;
 pub mod model;
+pub mod quant;
 pub mod tokenizer;
 
 use memmap2::Mmap;

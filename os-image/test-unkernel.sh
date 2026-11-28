@@ -118,12 +118,13 @@ echo "[test] booting $(basename "$IMG") on unkernel (${MEM} MiB, timeout ${TIMEO
 set +e
 run_unkernel --timeout "$TIMEOUT" --input "$INPUT" >"$LOG" 2>&1
 CODE=$?
+[ -z "${AIRT_TEST_KEEP_LOG:-}" ] || cp "$LOG" "$AIRT_TEST_KEEP_LOG"
 set -e
 
 # 4. Check what the guest printed.
 FAILS=0
-check() { # check "description" "fixed string expected in the console log"
-  if grep -qF -- "$2" "$LOG"; then
+check() { # check "description" "fixed string expected in the console log" [-E: $2 is a regex]
+  if grep -q "${3:--F}" -- "$2" "$LOG"; then
     echo "  ok    $1"
   else
     echo "  FAIL  $1  (expected: $2)"
@@ -141,7 +142,9 @@ if [ "$HAS_MODEL" = 1 ]; then
   check "fork shares blocks"              '"status": "session_forked"'
   check "the fork remembers the conversation" "The capital of Italy is Rome"
   check "evict moves the session to swap" '"blocks_moved_to_ssd": 3'
-  check "an evicted session continues"    "[session 1: 13 prompt tokens"
+  # 12 new prompt tokens when the first answer ended with its end marker,
+  # 13 when --max 8 cut it off first (the marker is then added to the prompt).
+  check "an evicted session continues"    '\[session 1: 1[23] prompt tokens' -E
   check "its blocks were read back"       '"ssd_reloads": 3'
 else
   check "create makes a session"          '"session_id": 1'

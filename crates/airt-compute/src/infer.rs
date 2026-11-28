@@ -7,6 +7,60 @@
 //! copy-on-write cache blocks.
 
 use crate::model::Model;
+use crate::quant::Q8Vec;
+use std::time::{Duration, Instant};
+
+/// Where the forward pass spends its time (opt-in: set `Engine::profile`).
+/// "norms" also counts the residual additions and the SwiGLU element-wise step.
+#[derive(Debug, Default, Clone)]
+pub struct PhaseTimes {
+    pub embed: Duration,
+    pub norms: Duration,
+    /// The query, key and value projections.
+    pub qkv: Duration,
+    /// Query/key norms, rotary positions and writing the new keys and values to the cache.
+    pub rope_cache: Duration,
+    /// Scores against every earlier token, softmax, and the weighted sum of values.
+    pub attention: Duration,
+    pub attn_out: Duration,
+    pub ffn_gate_up: Duration,
+    pub ffn_down: Duration,
+    /// The final norm and the output projection over the whole vocabulary.
+    pub logits: Duration,
+    /// Forward passes counted.
+    pub tokens: u64,
+}
+
+impl PhaseTimes {
+    /// (name, time) of every phase, in pass order.
+    pub fn phases(&self) -> [(&'static str, Duration); 9] {
+        [
+            ("embed", self.embed),
+            ("qkv projections", self.qkv),
+            ("qk-norm, rope, cache write", self.rope_cache),
+            ("attention", self.attention),
+            ("attention output", self.attn_out),
+            ("ffn gate + up", self.ffn_gate_up),
+            ("ffn down", self.ffn_down),
+            ("norms, residuals, swiglu", self.norms),
+            ("logits", self.logits),
+        ]
+    }
+
+    pub fn total(&self) -> Duration {
+        self.phases().iter().map(|p| p.1).sum()
+    }
+}
+
+/// Add the time since the last checkpoint to one phase (nothing when profiling is off).
+#[inline]
+fn lap(clock: &mut Option<Instant>, times: &mut Option<PhaseTimes>, phase: fn(&mut PhaseTimes) -> &mut Duration) {
+    if let (Some(since), Some(t)) = (clock.as_mut(), times.as_mut()) {
+        let now = Instant::now();
+        *phase(t) += now - *since;
+        *since = now;
+    }
+}
 
 /// Where the keys and values of earlier tokens are kept.
 ///
@@ -94,6 +148,10 @@ pub struct Engine {
     /// Rotary frequencies, one per pair of a head's dimensions.
     inv_freq: Vec<f32>,
     pub logits: Vec<f32>,
+    /// The current matrix input, quantized (when the model's kernel is not `float`).
+    qx: Q8Vec,
+    /// Some: every forward pass adds its time per phase here.
+    pub profile: Option<PhaseTimes>,
 }
 
 impl Engine {
@@ -114,6 +172,8 @@ impl Engine {
             norm_tmp: vec![0.0; c.head_dim],
             inv_freq,
             logits: vec![0.0; c.n_vocab],
+            qx: Q8Vec::new(),
+            profile: None,
         }
     }
 
@@ -139,15 +199,20 @@ impl Engine {
         let (hd, kvd) = (c.head_dim, c.kv_dim());
         let group = c.n_head / c.n_kv_head;
         let scale = 1.0 / (hd as f32).sqrt();
+        let mut clock = self.profile.is_some().then(Instant::now);
         model.row(&model.tok_embd, token as usize, &mut self.x);
+        lap(&mut clock, &mut self.profile, |t| &mut t.embed);
 
         for (l, layer) in model.layers.iter().enumerate() {
             // Attention.
             rmsnorm(&self.x, &layer.attn_norm, c.rms_eps, &mut self.h);
-            model.matvec(&layer.wq, &self.h, &mut self.q);
+            lap(&mut clock, &mut self.profile, |t| &mut t.norms);
+            quantize(model, &self.h, &mut self.qx);
+            model.matvec_q(&layer.wq, &self.h, &self.qx, &mut self.q);
             let (k, v) = self.kv.split_at_mut(kvd);
-            model.matvec(&layer.wk, &self.h, k);
-            model.matvec(&layer.wv, &self.h, v);
+            model.matvec_q(&layer.wk, &self.h, &self.qx, k);
+            model.matvec_q(&layer.wv, &self.h, &self.qx, v);
+            lap(&mut clock, &mut self.profile, |t| &mut t.qkv);
             if let Some(w) = &layer.q_norm {
                 for head in self.q.chunks_exact_mut(hd) {
                     self.norm_tmp.copy_from_slice(head);
@@ -168,6 +233,7 @@ impl Engine {
                 dst.copy_from_slice(&src.to_le_bytes());
             }
             self.kv = keys;
+            lap(&mut clock, &mut self.profile, |t| &mut t.rope_cache);
 
             self.scores.resize(pos + 1, 0.0);
             for head in 0..c.n_head {
@@ -195,28 +261,51 @@ impl Engine {
                 }
             }
             self.q = q;
-            model.matvec(&layer.wo, &self.att_out, &mut self.proj);
+            lap(&mut clock, &mut self.profile, |t| &mut t.attention);
+            quantize(model, &self.att_out, &mut self.qx);
+            model.matvec_q(&layer.wo, &self.att_out, &self.qx, &mut self.proj);
+            lap(&mut clock, &mut self.profile, |t| &mut t.attn_out);
             for (x, p) in self.x.iter_mut().zip(&self.proj) {
                 *x += p;
             }
 
             // Feed-forward: down(silu(gate(h)) * up(h)).
             rmsnorm(&self.x, &layer.ffn_norm, c.rms_eps, &mut self.h);
-            model.matvec(&layer.w_gate, &self.h, &mut self.gate);
-            model.matvec(&layer.w_up, &self.h, &mut self.up);
+            lap(&mut clock, &mut self.profile, |t| &mut t.norms);
+            quantize(model, &self.h, &mut self.qx);
+            model.matvec_q(&layer.w_gate, &self.h, &self.qx, &mut self.gate);
+            model.matvec_q(&layer.w_up, &self.h, &self.qx, &mut self.up);
+            lap(&mut clock, &mut self.profile, |t| &mut t.ffn_gate_up);
             for (g, u) in self.gate.iter_mut().zip(&self.up) {
                 *g = *g / (1.0 + (-*g).exp()) * u;
             }
-            model.matvec(&layer.w_down, &self.gate, &mut self.proj);
+            lap(&mut clock, &mut self.profile, |t| &mut t.norms);
+            quantize(model, &self.gate, &mut self.qx);
+            model.matvec_q(&layer.w_down, &self.gate, &self.qx, &mut self.proj);
+            lap(&mut clock, &mut self.profile, |t| &mut t.ffn_down);
             for (x, p) in self.x.iter_mut().zip(&self.proj) {
                 *x += p;
             }
+            lap(&mut clock, &mut self.profile, |t| &mut t.norms);
         }
 
         if want_logits {
             rmsnorm(&self.x, &model.out_norm, c.rms_eps, &mut self.h);
-            model.matvec(&model.out, &self.h, &mut self.logits);
+            quantize(model, &self.h, &mut self.qx);
+            model.matvec_q(&model.out, &self.h, &self.qx, &mut self.logits);
+            lap(&mut clock, &mut self.profile, |t| &mut t.logits);
         }
+        if let Some(t) = self.profile.as_mut() {
+            t.tokens += 1;
+        }
+    }
+}
+
+/// Quantize a matrix input once for every Q8_0 matrix that reads it (nothing
+/// to do on the float kernel, or when the length is not whole blocks).
+fn quantize(model: &Model, x: &[f32], qx: &mut Q8Vec) {
+    if model.quantizes() && x.len() % crate::quant::QK == 0 {
+        qx.quantize(x);
     }
 }
 

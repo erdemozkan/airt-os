@@ -1,15 +1,6 @@
-//! From-scratch `wgpu` GPU compute engine (Metal on M3, Vulkan on Linux/2017 MBP)
-//! + zero-copy `mmap` GGUF weight file mapping.
+//! From-scratch `wgpu` GPU compute engine (Metal on M3, Vulkan on Linux/2017 MBP).
+//! The CPU inference engine is the `airt-engine` crate.
 
-pub mod gguf;
-pub mod infer;
-pub mod model;
-pub mod quant;
-pub mod tokenizer;
-
-use memmap2::Mmap;
-use std::fs::File;
-use std::path::Path;
 use thiserror::Error;
 
 #[cfg(feature = "gpu")]
@@ -78,32 +69,6 @@ struct LenParams {
     _pad0: u32,
     _pad1: u32,
     _pad2: u32,
-}
-
-/// Zero-copy memory-mapped model weight file (GGUF / raw tensor archive).
-pub struct MappedWeights {
-    mmap: Mmap,
-}
-
-impl MappedWeights {
-    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, ComputeError> {
-        let file = File::open(path)?;
-        // SAFETY: read-only mapping of an immutable weight file.
-        let mmap = unsafe { Mmap::map(&file)? };
-        Ok(Self { mmap })
-    }
-
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.mmap
-    }
-
-    pub fn len(&self) -> usize {
-        self.mmap.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.mmap.is_empty()
-    }
 }
 
 /// From-scratch GPU compute engine backed by `wgpu` (Metal / Vulkan).

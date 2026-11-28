@@ -1,0 +1,19 @@
+The lighthouse on Kestrel Point was built in 1887, and for most of its life it was kept by one family. Every evening at dusk the keeper climbed 142 steps, trimmed the wick, wound the clockwork that turned the lens, and wrote three lines in the logbook: the time, the weather, and the ships that passed.
+
+In the winter of 1934 the logbook records a storm that lasted four days. The wind reached 96 kilometres per hour, the glass in the lantern room cracked twice, and the supply boat could not land. "We have bread for six days and oil for nine," the keeper wrote. "The light has not gone out."
+
+Today the light is automatic. A small computer reads a sensor, switches on a 35-watt lamp, and sends a message if anything fails:
+
+def check(lamp, battery):
+    if battery.voltage < 11.8:
+        return "battery low"
+    if not lamp.is_on():
+        return "lamp failed"
+    return "ok"
+
+Visitors can still climb the tower between April and October. Tickets cost 4.50 euros for adults and 2 euros for children; the walk from the car park takes about twenty minutes. On a clear day you can see the coast of three counties, and sometimes seals on the rocks below.
+
+Q: Why was the tower painted with red and white bands?
+A: So that sailors could recognise it in daylight. Each lighthouse on the coast has its own pattern, just as each one flashes in its own rhythm at night: Kestrel Point gives two white flashes every ten seconds.
+
+Ask the guide about the keeper's daughter, who ran the light alone for eleven years after her father died, and who once rowed out in a gale to bring two fishermen home.

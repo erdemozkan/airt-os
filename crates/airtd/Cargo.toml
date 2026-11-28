@@ -9,6 +9,7 @@ gpu = ["airt-compute/gpu"]
 
 [dependencies]
 airt-compute = { path = "../airt-compute", default-features = false }
+airt-engine = { path = "../airt-engine" }
 airt-kv = { path = "../airt-kv" }
 airt-protocol = { path = "../airt-protocol" }
 airt-sandbox = { path = "../airt-sandbox" }

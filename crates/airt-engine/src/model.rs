@@ -9,20 +9,49 @@
 
 use crate::gguf::{GgufError, GgufHeader, GgufValue};
 use crate::quant::{self, f16_scale, Kernel, Q8Vec, Q8_BLOCK_BYTES, QK as Q8_BLOCK};
-use crate::MappedWeights;
+use crate::weights::Weights;
+use std::fmt;
 use std::path::Path;
-use thiserror::Error;
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum ModelError {
-    #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("not a usable GGUF file: {0}")]
-    Gguf(#[from] GgufError),
-    #[error("the model file has no `{0}`")]
+    Io(std::io::Error),
+    Gguf(GgufError),
     Missing(String),
-    #[error("unsupported model: {0}")]
     Unsupported(String),
+}
+
+impl fmt::Display for ModelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ModelError::Io(e) => write!(f, "I/O error: {e}"),
+            ModelError::Gguf(e) => write!(f, "not a usable GGUF file: {e}"),
+            ModelError::Missing(name) => write!(f, "the model file has no `{name}`"),
+            ModelError::Unsupported(what) => write!(f, "unsupported model: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for ModelError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ModelError::Io(e) => Some(e),
+            ModelError::Gguf(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for ModelError {
+    fn from(e: std::io::Error) -> Self {
+        ModelError::Io(e)
+    }
+}
+
+impl From<GgufError> for ModelError {
+    fn from(e: GgufError) -> Self {
+        ModelError::Gguf(e)
+    }
 }
 
 /// How a tensor's numbers are stored (GGML type ids 0, 1 and 8).
@@ -105,7 +134,7 @@ pub struct Layer {
 }
 
 pub struct Model {
-    weights: MappedWeights,
+    weights: Weights,
     pub header: GgufHeader,
     pub cfg: ModelConfig,
     pub tok_embd: Mat,
@@ -170,11 +199,18 @@ fn dot_f32_bytes(w: &[u8], x: &[f32]) -> f32 {
 }
 
 impl Model {
+    /// Open a GGUF file (memory-mapped where the platform allows).
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, ModelError> {
-        let weights = MappedWeights::open(path).map_err(|e| match e {
-            crate::ComputeError::Io(io) => ModelError::Io(io),
-            other => ModelError::Unsupported(other.to_string()),
-        })?;
+        Self::from_weights(Weights::open(path)?)
+    }
+
+    /// A model from a GGUF file already in memory (for targets without files,
+    /// such as WebAssembly in a browser).
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, ModelError> {
+        Self::from_weights(Weights::Owned(bytes))
+    }
+
+    fn from_weights(weights: Weights) -> Result<Self, ModelError> {
         let header = GgufHeader::parse(weights.as_bytes())?;
         let arch = header.architecture().ok_or_else(|| ModelError::Missing("general.architecture".into()))?.to_string();
 

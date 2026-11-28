@@ -1,7 +1,7 @@
 //! Run a GGUF model on the CPU engine without the daemon; for checking it
 //! against a reference such as llama.cpp.
 //!
-//!   cargo run --release --no-default-features -p airt-compute --example infer -- MODEL.gguf "prompt" [max_tokens]
+//!   cargo run --release --no-default-features -p airt-engine --example infer -- MODEL.gguf "prompt" [max_tokens]
 //!
 //! The prompt is used as written (markers such as `<|im_start|>` are parsed),
 //! generation is greedy, and the token ids are printed so that they can be
@@ -9,9 +9,9 @@
 //! `--profile` times each phase of the forward pass and prints where the
 //! time went, for the prompt and for generation apart.
 
-use airt_compute::infer::{Engine, PhaseTimes, Sampler, VecKv};
-use airt_compute::model::Model;
-use airt_compute::tokenizer::Tokenizer;
+use airt_engine::infer::{Engine, PhaseTimes, Sampler, VecKv};
+use airt_engine::model::Model;
+use airt_engine::tokenizer::Tokenizer;
 use std::time::Instant;
 
 /// The arm64 counter (CNTVCT_EL0) and its stated frequency. On hardware it is a

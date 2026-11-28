@@ -1,0 +1,14 @@
+[package]
+name = "airt-engine"
+description = "A tiny CPU inference engine for GGUF language models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["mmap"]
+# Map model files instead of reading them into memory (off for WebAssembly).
+mmap = ["dep:memmap2"]
+
+[dependencies]
+memmap2 = { workspace = true, optional = true }

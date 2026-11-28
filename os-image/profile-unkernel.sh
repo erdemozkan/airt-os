@@ -63,14 +63,14 @@ PROMPT=$'<|im_start|>system\nYou are a helpful AI assistant named SmolLM, traine
 if [ -z "${AIRT_PROFILE_SKIP_NATIVE:-}" ]; then
   [ -f "$MODEL" ] || { echo "error: no model at $MODEL (run ./os-image/fetch-model.sh, or set AIRT_PROFILE_MODEL)" >&2; exit 2; }
   echo "[profile] native: building and running ($TOKENS tokens) ..."
-  (cd "$ROOT_DIR" && cargo build --quiet --release --no-default-features -p airt-compute --example infer)
+  (cd "$ROOT_DIR" && cargo build --quiet --release --no-default-features -p airt-engine --example infer)
   "$ROOT_DIR/target/release/examples/infer" "$MODEL" "$PROMPT" "$TOKENS" --profile >"$OUT/native.out" 2>"$OUT/native.txt"
 fi
 
 # 2. The tool for the guest, with line tables so that samples map to source lines.
 echo "[profile] guest: cross-building the profiling tool ..."
 (cd "$ROOT_DIR" && RUSTFLAGS="-C linker=rust-lld -C link-self-contained=yes" CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
-  cargo build --quiet --release --target "$RUST_TARGET" --no-default-features -p airt-compute --example infer --target-dir target/prof)
+  cargo build --quiet --release --target "$RUST_TARGET" --no-default-features -p airt-engine --example infer --target-dir target/prof)
 BIN="$ROOT_DIR/target/prof/$RUST_TARGET/release/examples/infer"
 
 mkdir -p "$MNT" "$WORK/extra/usr/bin" "$WORK/root/usr/bin"

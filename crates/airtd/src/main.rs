@@ -1,6 +1,6 @@
 #[cfg(feature = "gpu")]
 use airt_compute::{cpu_matvec, cpu_rmsnorm, WgpuEngine};
-use airt_compute::infer::Sampler;
+use airt_engine::infer::Sampler;
 use airt_kv::{KvConfig, PagedKvPool};
 use airt_protocol::{read_message, write_message, Request, Response, RuntimeStats, SessionId};
 use airt_sandbox::{AuditLog, Capability, HardenedBrowserSpec, SessionPolicy};

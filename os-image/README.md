@@ -18,7 +18,7 @@ Run from `ai-runtime/`:
 
 ## Real inference
 
-`airtd` runs GGUF models on the CPU with its own engine (`crates/airt-compute`: `model.rs`, `tokenizer.rs`,
+`airtd` runs GGUF models on the CPU with its own engine (`crates/airt-engine`: `model.rs`, `tokenizer.rs`,
 `infer.rs`): llama-family models (SmolLM2, Qwen3) with F32, F16 or Q8_0 weights and a GPT-2 style tokenizer.
 A session's attention cache lives in the shared cache blocks, so a second session with the same system prompt
 reuses the first one's blocks and a fork continues without recomputing anything.
@@ -40,7 +40,7 @@ airt-cli help
 
 `AIRT_MODELS="a.gguf"` packs other files instead. A packed model sits in RAM, so this suits small models;
 a large one needs a model disk, which the image does not have yet. To check the engine against llama.cpp on
-the Mac: `cargo run --release --no-default-features -p airt-compute --example infer -- MODEL.gguf "prompt"`.
+the Mac: `cargo run --release --no-default-features -p airt-engine --example infer -- MODEL.gguf "prompt"`.
 
 ## Boot test without a VM (arm64)
 

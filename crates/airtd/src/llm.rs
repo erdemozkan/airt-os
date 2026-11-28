@@ -8,9 +8,9 @@
 //! shares every block; the first token it adds to a shared, partly filled
 //! tail block copies that block.
 
-use airt_compute::infer::{Engine, KvStore, Sampler};
-use airt_compute::model::Model;
-use airt_compute::tokenizer::{Tokenizer, Utf8Stream};
+use airt_engine::infer::{Engine, KvStore, Sampler};
+use airt_engine::model::Model;
+use airt_engine::tokenizer::{Tokenizer, Utf8Stream};
 use airt_kv::{BlockId, PagedKvPool, TokenId};
 
 /// A session's tokens and the cache blocks that hold their keys and values.

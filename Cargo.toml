@@ -4,6 +4,7 @@ members = [
     "crates/airt-protocol",
     "crates/airt-kv",
     "crates/airt-compute",
+    "crates/airt-engine",
     "crates/airt-sandbox",
     "crates/airtd",
     "crates/airt-cli",
@@ -22,3 +23,7 @@ memmap2 = "0.9"
 wgpu = "24"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
+
+# The engine is slow unoptimised (minutes per test run); optimise it in dev and test builds too.
+[profile.dev.package.airt-engine]
+opt-level = 3

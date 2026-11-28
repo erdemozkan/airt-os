@@ -4,24 +4,33 @@
 //! without copying model weights into heap memory.
 
 use std::collections::HashMap;
-use thiserror::Error;
+use std::fmt;
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const DEFAULT_ALIGNMENT: usize = 32;
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum GgufError {
-    #[error("invalid GGUF magic header")]
     BadMagic,
-    #[error("unsupported GGUF version: {0}")]
     UnsupportedVersion(u32),
-    #[error("unexpected EOF while parsing GGUF")]
     UnexpectedEof,
-    #[error("invalid UTF-8 string in GGUF")]
     InvalidUtf8,
-    #[error("unknown GGUF metadata value type: {0}")]
     UnknownValueType(u32),
 }
+
+impl fmt::Display for GgufError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GgufError::BadMagic => write!(f, "invalid GGUF magic header"),
+            GgufError::UnsupportedVersion(v) => write!(f, "unsupported GGUF version: {v}"),
+            GgufError::UnexpectedEof => write!(f, "unexpected EOF while parsing GGUF"),
+            GgufError::InvalidUtf8 => write!(f, "invalid UTF-8 string in GGUF"),
+            GgufError::UnknownValueType(t) => write!(f, "unknown GGUF metadata value type: {t}"),
+        }
+    }
+}
+
+impl std::error::Error for GgufError {}
 
 #[derive(Debug, Clone)]
 pub enum GgufValue {

@@ -15,10 +15,16 @@ name = "airt-compute"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
- "memmap2",
  "pollster",
  "thiserror 2.0.21",
  "wgpu",
+]
+
+[[package]]
+name = "airt-engine"
+version = "0.1.0"
+dependencies = [
+ "memmap2",
 ]
 
 [[package]]
@@ -51,6 +57,7 @@ name = "airtd"
 version = "0.1.0"
 dependencies = [
  "airt-compute",
+ "airt-engine",
  "airt-kv",
  "airt-protocol",
  "airt-sandbox",

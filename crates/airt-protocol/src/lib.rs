@@ -84,12 +84,31 @@ pub enum Request {
         /// Use `prompt` exactly as written instead of wrapping it in the model's chat markers.
         #[serde(default)]
         raw: bool,
+        /// Keep the K most likely tokens (0: all).
+        #[serde(default)]
+        top_k: u32,
+        /// Keep tokens at least this likely relative to the best one (0: all).
+        #[serde(default)]
+        min_p: f32,
+        /// Above 1 makes tokens among the last 64 less likely (1: off).
+        #[serde(default = "default_repeat_penalty")]
+        repeat_penalty: f32,
+        /// The reply ends before the first of these strings.
+        #[serde(default)]
+        stop: Vec<String>,
+        /// A JSON Schema (as text): the reply is a JSON value it accepts.
+        #[serde(default)]
+        json_schema: Option<String>,
     },
 }
 
 fn default_max_tokens() -> u32 {
     128
 }
+fn default_repeat_penalty() -> f32 {
+    1.0
+}
+
 fn default_top_p() -> f32 {
     0.95
 }

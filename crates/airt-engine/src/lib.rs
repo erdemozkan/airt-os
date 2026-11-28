@@ -5,7 +5,11 @@
 //! - [`quant`]: the integer matrix kernels, chosen from the CPU at start-up.
 //! - [`infer`]: the forward pass, the key/value cache interface and sampling.
 //! - [`pool`]: the threads the matrix-vector products are shared out between.
+//! - [`sample`]: choosing tokens (penalties, top-k/p, min-p, temperature, seeds, stop strings).
 //! - [`tokenizer`]: byte-level BPE as llama.cpp does it.
+//! - [`grammar`]: structured output: a JSON Schema compiled to a byte grammar,
+//!   and for each step the mask of tokens that keep the output inside it.
+//! - [`json`]: a small JSON parser and writer, for those schemas.
 //! - [`quality`]: the quality gate, comparing two runs' next-token distributions
 //!   (KL divergence, top-1 agreement, perplexity), against each other or
 //!   against a llama.cpp reference.
@@ -14,16 +18,20 @@
 
 pub mod blocks;
 pub mod gguf;
+pub mod grammar;
 pub mod infer;
+pub mod json;
 pub mod model;
 pub mod pool;
 pub mod quality;
 pub mod quant;
+pub mod sample;
 mod simd;
 pub mod tokenizer;
 pub mod weights;
 
-pub use infer::{Engine, KvStore, Sampler, VecKv};
+pub use infer::{Engine, KvStore, VecKv};
+pub use sample::{Sampler, Sampling};
 pub use model::{Model, ModelError};
 pub use quant::Kernel;
 pub use tokenizer::Tokenizer;

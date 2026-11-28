@@ -27,6 +27,8 @@ enum Pre {
     Smollm,
     /// Qwen2 and Qwen3.
     Qwen2,
+    /// Llama 3 ("llama-bpe"): Qwen2's rule with numbers in runs of up to three digits.
+    Llama3,
 }
 
 pub struct Tokenizer {
@@ -114,8 +116,17 @@ fn gpt2_match(s: &[char]) -> Option<usize> {
     trailing_space(s)
 }
 
-/// One match of Qwen2's word rule at the start of `s`.
+/// One match of Qwen2's word rule at the start of `s` (numbers one digit at a time).
 fn qwen2_match(s: &[char]) -> Option<usize> {
+    qwen_like_match(s, 1)
+}
+
+/// One match of Llama 3's word rule: Qwen2's, with numbers in runs of up to three digits.
+fn llama3_match(s: &[char]) -> Option<usize> {
+    qwen_like_match(s, 3)
+}
+
+fn qwen_like_match(s: &[char], max_digits: usize) -> Option<usize> {
     if let Some(n) = contraction(s, true) {
         return Some(n);
     }
@@ -132,7 +143,7 @@ fn qwen2_match(s: &[char]) -> Option<usize> {
         return Some(n);
     }
     if is_number(c) {
-        return Some(1);
+        return Some(run(s, is_number).min(max_digits));
     }
     //  ?[^\s\p{L}\p{N}]+[\r\n]*
     let lead = usize::from(c == ' ');
@@ -193,6 +204,7 @@ impl Tokenizer {
         let pre = match get("tokenizer.ggml.pre").and_then(GgufValue::as_str).unwrap_or("default") {
             "smollm" => Pre::Smollm,
             "qwen2" => Pre::Qwen2,
+            "llama-bpe" | "llama3" => Pre::Llama3,
             _ => Pre::Gpt2,
         };
 
@@ -247,6 +259,7 @@ impl Tokenizer {
         let chars: Vec<char> = text.chars().collect();
         match self.pre {
             Pre::Qwen2 => split_by(&chars, qwen2_match, out),
+            Pre::Llama3 => split_by(&chars, llama3_match, out),
             Pre::Gpt2 => split_by(&chars, gpt2_match, out),
             Pre::Smollm => {
                 // Every digit stands alone; the GPT-2 rule cuts what lies between them.
@@ -410,6 +423,12 @@ mod tests {
         assert_eq!(pieces(gpt2_match, "it's 42!"), ["it", "'s", " 42", "!"]);
         assert_eq!(pieces(gpt2_match, "x\ny"), ["x", "\n", "y"]);
         assert_eq!(pieces(gpt2_match, "end  "), ["end", "  "]);
+    }
+
+    #[test]
+    fn llama3_rule_groups_digits_by_three() {
+        assert_eq!(pieces(llama3_match, "In 1234567 ways"), ["In", " ", "123", "456", "7", " ways"]);
+        assert_eq!(pieces(llama3_match, "I'm 42!"), ["I", "'m", " ", "42", "!"]);
     }
 
     #[test]

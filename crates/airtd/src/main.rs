@@ -1,6 +1,6 @@
 #[cfg(feature = "gpu")]
 use airt_compute::{cpu_matvec, cpu_rmsnorm, WgpuEngine};
-use airt_engine::infer::Sampler;
+use airt_engine::sample::{Sampler, Sampling};
 use airt_kv::{KvConfig, PagedKvPool};
 use airt_protocol::{read_message, write_message, Request, Response, RuntimeStats, SessionId};
 use airt_sandbox::{AuditLog, Capability, HardenedBrowserSpec, SessionPolicy};
@@ -204,7 +204,7 @@ impl RuntimeState {
                 let mut sampler = Sampler::new(0.0, 1.0, 0);
                 let result = Llm::pin(&mut self.kv, &sess.chain)
                     .and_then(|()| llm.refresh_logits(&mut self.kv, &mut sess.chain))
-                    .and_then(|()| llm.generate(&mut self.kv, &mut sess.chain, max_tokens as usize, &mut sampler, &mut |_| {}));
+                    .and_then(|()| llm.generate(&mut self.kv, &mut sess.chain, max_tokens as usize, &mut sampler, &[], None, &mut |_| {}));
                 Llm::unpin(&mut self.kv, &sess.chain);
                 match result {
                     Ok((tokens, text, _)) => Response::Generated { session_id, tokens, text },
@@ -251,7 +251,7 @@ impl RuntimeState {
                 Some(llm) => Response::Tokens { tokens: llm.tok.encode(&text, true) },
                 None => Response::Error { message: NO_MODEL.to_string() },
             },
-            Request::Chat { session_id, prompt, system, max_tokens, temperature, top_p, seed, raw } => {
+            Request::Chat { session_id, prompt, system, max_tokens, temperature, top_p, seed, raw, top_k, min_p, repeat_penalty, stop, json_schema } => {
                 let Some(llm) = self.llm.as_mut() else {
                     return Response::Error { message: NO_MODEL.to_string() };
                 };
@@ -269,7 +269,15 @@ impl RuntimeState {
                 let sess = self.sessions.get_mut(&id).unwrap();
                 let text = if raw { prompt } else { llm.chat_text(&sess.chain, system.as_deref(), &prompt) };
                 let tokens = llm.tok.encode(&text, true);
-                let mut sampler = Sampler::new(temperature, top_p, seed);
+                let sampling = Sampling { temperature, top_p, top_k: top_k as usize, min_p, repeat_penalty, seed: seed as u32, ..Sampling::default() };
+                if let Err(e) = sampling.check() {
+                    return Response::Error { message: e.to_string() };
+                }
+                let mut sampler = Sampler::with(sampling);
+                let mut matcher = match json_schema.as_deref().map(|s| llm.json_matcher(s)).transpose() {
+                    Ok(m) => m,
+                    Err(message) => return Response::Error { message },
+                };
 
                 let kv = &mut self.kv;
                 let chain = &mut sess.chain;
@@ -282,7 +290,8 @@ impl RuntimeState {
                     let grown = llm.extend(kv, chain, &tokens, true)?;
                     let prefill_ms = prefill.elapsed().as_millis() as u64;
                     let generating = Instant::now();
-                    let (out, reply, stop) = llm.generate(kv, chain, max_tokens as usize, &mut sampler, &mut |piece| {
+                    let stops: Vec<&str> = stop.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+                    let (out, reply, stop) = llm.generate(kv, chain, max_tokens as usize, &mut sampler, &stops, matcher.as_mut(), &mut |piece| {
                         emit(&Response::Token { text: piece.to_string() })
                     })?;
                     let secs = generating.elapsed().as_secs_f32();
@@ -534,8 +543,9 @@ fn main() {
     if let Ok(path) = std::env::var("AIRT_MODEL") {
         match runtime.handle(Request::LoadModel { path: path.clone() }, &mut |_| {}) {
             Response::ModelLoaded { name, file_mib, load_ms, .. } => {
-                let (threads, kernel) = runtime.llm.as_ref().map_or((1, "?".to_string()), |l| (l.threads(), l.model.kernel.to_string()));
-                println!("airtd: model {name} loaded from {path} ({file_mib} MiB, {load_ms} ms; {kernel} kernel, {threads} threads)")
+                let (threads, kernel, chat) =
+                    runtime.llm.as_ref().map_or((1, "?".to_string(), "?".to_string()), |l| (l.threads(), l.model.kernel.to_string(), format!("{:?}", l.format())));
+                println!("airtd: model {name} loaded from {path} ({file_mib} MiB, {load_ms} ms; {kernel} kernel, {threads} threads, chat format {chat})")
             }
             Response::Error { message } => eprintln!("airtd: {message}"),
             _ => {}

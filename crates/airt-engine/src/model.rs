@@ -100,6 +100,9 @@ pub struct ModelConfig {
     pub rope_base: f32,
     /// Rotary pairs are (i, i + head_dim/2) instead of (2i, 2i+1), as llama.cpp does for Qwen.
     pub rope_neox: bool,
+    /// Per-pair divisors of the rotary frequencies (`rope_freqs.weight`, Llama 3's
+    /// long-context scaling); empty when the file has none.
+    pub rope_factors: Vec<f32>,
 }
 
 impl ModelConfig {
@@ -291,7 +294,8 @@ impl Model {
         let out = if header.tensors.contains_key("output.weight") { mat("output.weight", n_vocab, n_embd)? } else { tok_embd };
 
         let rope_neox = matches!(arch.as_str(), "qwen2" | "qwen3");
-        let cfg = ModelConfig { arch, name, n_layer, n_embd, n_ff, n_head, n_kv_head, head_dim, n_ctx, n_vocab, rms_eps, rope_base, rope_neox };
+        let rope_factors = opt_vec("rope_freqs.weight", head_dim / 2)?.unwrap_or_default();
+        let cfg = ModelConfig { arch, name, n_layer, n_embd, n_ff, n_head, n_kv_head, head_dim, n_ctx, n_vocab, rms_eps, rope_base, rope_neox, rope_factors };
         Ok(Self { weights, header, cfg, tok_embd, layers, out_norm, out, kernel: Kernel::from_env() })
     }
 

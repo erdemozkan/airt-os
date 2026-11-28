@@ -33,6 +33,9 @@ KERNEL="${AIRT_KERNEL:-}"
 # Guest CPUs (at least 2: unkernel takes time samples from a second CPU); the
 # engine uses one thread per CPU.
 CPUS="${AIRT_PROFILE_CPUS:-2}"
+# Guest memory (MiB): the model is unpacked into the guest's RAM, so larger
+# models need more (2048 for a 1B model).
+MEM="${AIRT_PROFILE_MEM:-1024}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 IMG="${1:-$ROOT_DIR/dist/airt-os-arm64.img}"
 MODEL="${AIRT_PROFILE_MODEL:-$ROOT_DIR/dist/cache/models/SmolLM2-135M-Instruct-Q8_0.gguf}"
@@ -119,7 +122,7 @@ fi
 
 echo "[profile] guest: booting $(basename "$IMG") on unkernel, $CPUS CPUs, time sampling on ($TOKENS tokens; a minute or two) ..."
 set +e
-node "$UNK_DIR/node_modules/unkernel/dist/cli.mjs" --initrd "$WORK/profile.cpio.gz" --no-net --mem 1024 --cpus "$CPUS" \
+node "$UNK_DIR/node_modules/unkernel/dist/cli.mjs" --initrd "$WORK/profile.cpio.gz" --no-net --mem "$MEM" --cpus "$CPUS" \
   --profile "$OUT/profile.json" --profile-root "$WORK/root" --timeout 900 \
   --input "{14}${KERNEL:+AIRT_KERNEL=$KERNEL }airt-profile $TOKENS $(basename "$MODEL")\n{1}poweroff -f\n" >"$OUT/console.log" 2>"$OUT/host.log"
 CODE=$?

@@ -10,6 +10,12 @@ const USAGE: &str = "usage: airt-cli <command>
        --system TEXT  system prompt for a new session
        --max N        most tokens to generate (default 128)
        --temp T       sampling temperature (default 0: always the most likely token)
+       --top-p P      keep the likeliest tokens adding up to P (default 0.95; with --temp)
+       --top-k K      keep the K likeliest tokens (default 0: all; with --temp)
+       --min-p P      keep tokens at least P times as likely as the best (with --temp)
+       --repeat-penalty R  above 1: repeat the last 64 tokens less (default 1)
+       --stop TEXT    end the reply before TEXT (may be given more than once)
+       --json SCHEMA  reply with JSON that this JSON Schema accepts (text, or @FILE)
        --seed N       random seed when --temp is above 0
        --raw          send the text as written, without chat markers
   tokenize <text...>                    show the token ids of a text
@@ -49,24 +55,40 @@ fn id_arg(args: &[String], what: &str) -> u64 {
 
 fn chat_request(args: &[String]) -> Request {
     let (mut session_id, mut system, mut max_tokens, mut temperature, mut seed, mut raw) = (None, None, 128u32, 0f32, 0u64, false);
+    let (mut top_p, mut top_k, mut min_p, mut repeat_penalty, mut stop) = (0.95f32, 0u32, 0f32, 1f32, Vec::new());
+    let mut json_schema = None;
     let mut words = Vec::new();
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().cloned().unwrap_or_else(|| fail(&format!("{name} needs a value")));
+        let num = |name: &str, v: String| -> f32 { v.parse().unwrap_or_else(|_| fail(&format!("{name} takes a number"))) };
         match a.as_str() {
             "--session" => session_id = Some(value("--session").parse().unwrap_or_else(|_| fail("--session takes a number"))),
             "--system" => system = Some(value("--system")),
             "--max" => max_tokens = value("--max").parse().unwrap_or_else(|_| fail("--max takes a number")),
-            "--temp" => temperature = value("--temp").parse().unwrap_or_else(|_| fail("--temp takes a number")),
+            "--temp" => temperature = num("--temp", value("--temp")),
+            "--top-p" => top_p = num("--top-p", value("--top-p")),
+            "--top-k" => top_k = value("--top-k").parse().unwrap_or_else(|_| fail("--top-k takes a whole number")),
+            "--min-p" => min_p = num("--min-p", value("--min-p")),
+            "--repeat-penalty" => repeat_penalty = num("--repeat-penalty", value("--repeat-penalty")),
+            "--stop" => stop.push(value("--stop")),
+            "--json" => {
+                // A schema as text, or @FILE.
+                let v = value("--json");
+                json_schema = Some(match v.strip_prefix('@') {
+                    Some(path) => std::fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("cannot read {path}: {e}"))),
+                    None => v,
+                });
+            }
             "--seed" => seed = value("--seed").parse().unwrap_or_else(|_| fail("--seed takes a number")),
             "--raw" => raw = true,
             _ => words.push(a.clone()),
         }
     }
     if words.is_empty() {
-        fail("usage: airt-cli chat [--session N] [--system TEXT] [--max N] [--temp T] [--seed N] [--raw] <message...>");
+        fail("usage: airt-cli chat [--session N] [--system TEXT] [--max N] [--temp T] [--top-p P] [--top-k K] [--min-p P] [--repeat-penalty R] [--stop TEXT] [--json SCHEMA|@FILE] [--seed N] [--raw] <message...>");
     }
-    Request::Chat { session_id, prompt: words.join(" "), system, max_tokens, temperature, top_p: 0.95, seed, raw }
+    Request::Chat { session_id, prompt: words.join(" "), system, max_tokens, temperature, top_p, seed, raw, top_k, min_p, repeat_penalty, stop, json_schema }
 }
 
 fn main() {

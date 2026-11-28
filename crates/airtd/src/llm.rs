@@ -8,7 +8,11 @@
 //! shares every block; the first token it adds to a shared, partly filled
 //! tail block copies that block.
 
-use airt_engine::infer::{Engine, KvStore, Sampler};
+use airt_engine::infer::{Engine, KvStore};
+use airt_engine::grammar::{GrammarMatcher, TokenTable};
+use airt_engine::json::Json;
+use airt_engine::sample::{stop_scan, Sampler};
+use std::sync::Arc;
 use airt_engine::model::Model;
 use airt_engine::tokenizer::{Tokenizer, Utf8Stream};
 use airt_kv::{BlockId, PagedKvPool, TokenId};
@@ -44,10 +48,28 @@ pub struct Llm {
     engine: Engine,
     /// Tokens that end a reply (end of text, end of a chat turn).
     stop: Vec<TokenId>,
-    /// The model uses `<|im_start|>role ... <|im_end|>` chat markers.
-    chatml: bool,
+    format: ChatFormat,
     default_system: Option<String>,
+    /// Every token's bytes for grammars, built the first time one is used.
+    table: Option<Arc<TokenTable>>,
 }
+
+/// How a chat turn is written for the model, from the markers its tokenizer has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatFormat {
+    /// No chat markers: the user's text as it is.
+    Plain,
+    /// `<|im_start|>role\n...<|im_end|>` (SmolLM2, Qwen). With `no_think`
+    /// (Qwen3), each reply starts after an empty `<think>` block, which is
+    /// how Qwen3's template turns its reasoning off.
+    ChatMl { no_think: bool },
+    /// Llama 3: `<|start_header_id|>role<|end_header_id|>\n\n...<|eot_id|>`.
+    Llama3,
+}
+
+/// The fixed date Llama 3.2's template uses when it has no clock: replies
+/// then do not depend on the guest's time.
+const LLAMA3_DATE: &str = "26 Jul 2024";
 
 /// The cache blocks of one chain as the engine's key/value store.
 struct PoolKv<'a> {
@@ -93,17 +115,25 @@ impl Llm {
             return Err(format!("{path}: the tokenizer has {} tokens, the model {}", tok.vocab_size(), model.cfg.n_vocab));
         }
         let mut stop: Vec<TokenId> = tok.eos.into_iter().collect();
-        for marker in ["<|im_end|>", "<|endoftext|>"] {
+        for marker in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|eom_id|>", "<|end_of_text|>"] {
             if let Some(id) = tok.id_of(marker) {
                 if !stop.contains(&id) {
                     stop.push(id);
                 }
             }
         }
-        let chatml = tok.id_of("<|im_start|>").is_some() && tok.id_of("<|im_end|>").is_some();
+        let has = |m: &str| tok.id_of(m).is_some();
+        let template = tok.chat_template.as_deref().unwrap_or("");
+        let format = if has("<|start_header_id|>") && has("<|end_header_id|>") && has("<|eot_id|>") {
+            ChatFormat::Llama3
+        } else if has("<|im_start|>") && has("<|im_end|>") {
+            ChatFormat::ChatMl { no_think: has("<think>") && template.contains("enable_thinking") }
+        } else {
+            ChatFormat::Plain
+        };
         let default_system = tok.chat_template.as_deref().and_then(template_system);
         let engine = Engine::new(&model);
-        Ok(Self { model, tok, engine, stop, chatml, default_system })
+        Ok(Self { model, tok, engine, stop, format, default_system, table: None })
     }
 
     /// Bytes of one cache block holding `tokens_per_block` tokens.
@@ -115,27 +145,69 @@ impl Llm {
         self.stop.contains(&id)
     }
 
+    /// A matcher that keeps the reply a JSON value `schema` accepts.
+    pub fn json_matcher(&mut self, schema: &str) -> Result<GrammarMatcher, String> {
+        let schema = Json::parse(schema).map_err(|e| format!("the JSON schema does not parse: {e}"))?;
+        let grammar = airt_engine::grammar::json_schema_grammar(&schema).map_err(|e| e.to_string())?;
+        let tok = &self.tok;
+        let table = self
+            .table
+            .get_or_insert_with(|| {
+                let bytes: Vec<Vec<u8>> = (0..tok.vocab_size() as u32)
+                    .map(|id| {
+                        let mut b = Vec::new();
+                        if !tok.is_control(id) {
+                            tok.token_bytes(id, &mut b);
+                        }
+                        b
+                    })
+                    .collect();
+                Arc::new(TokenTable::new(&bytes))
+            })
+            .clone();
+        GrammarMatcher::new(&grammar, table, &self.stop).map_err(|e| e.to_string())
+    }
+
+    pub fn format(&self) -> ChatFormat {
+        self.format
+    }
+
     /// The text a user message becomes for the model: wrapped in chat markers,
     /// after closing the previous turn if the reply was cut short.
     pub fn chat_text(&self, chain: &Chain, system: Option<&str>, user: &str) -> String {
-        if !self.chatml {
-            return user.to_string();
-        }
+        let first = chain.tokens.is_empty();
+        let cut_short = chain.tokens.last().is_some_and(|&t| !self.is_stop(t));
+        let system = system.or(self.default_system.as_deref());
         let mut text = String::new();
-        match chain.tokens.last() {
-            None => {
-                if let Some(sys) = system.or(self.default_system.as_deref()) {
-                    text.push_str(&format!("<|im_start|>system\n{sys}<|im_end|>\n"));
+        match self.format {
+            ChatFormat::Plain => text.push_str(user),
+            ChatFormat::ChatMl { no_think } => {
+                if first {
+                    if let Some(sys) = system {
+                        text.push_str(&format!("<|im_start|>system\n{sys}<|im_end|>\n"));
+                    }
+                } else {
+                    if cut_short {
+                        text.push_str("<|im_end|>");
+                    }
+                    text.push('\n');
+                }
+                text.push_str(&format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"));
+                if no_think {
+                    text.push_str("<think>\n\n</think>\n\n");
                 }
             }
-            Some(&last) => {
-                if !self.is_stop(last) {
-                    text.push_str("<|im_end|>");
+            ChatFormat::Llama3 => {
+                if first {
+                    // Llama 3.2's template always writes a system turn with the dates.
+                    text.push_str("<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n");
+                    text.push_str(&format!("Cutting Knowledge Date: December 2023\nToday Date: {LLAMA3_DATE}\n\n{}<|eot_id|>", system.unwrap_or("")));
+                } else if cut_short {
+                    text.push_str("<|eot_id|>");
                 }
-                text.push('\n');
+                text.push_str(&format!("<|start_header_id|>user<|end_header_id|>\n\n{user}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"));
             }
         }
-        text.push_str(&format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"));
         text
     }
 
@@ -258,11 +330,14 @@ impl Llm {
         chain: &mut Chain,
         max_tokens: usize,
         sampler: &mut Sampler,
+        stops: &[&str],
+        mut grammar: Option<&mut GrammarMatcher>,
         on_text: &mut dyn FnMut(&str),
     ) -> Result<(Vec<TokenId>, String, &'static str), String> {
         let n_ctx = self.model.cfg.n_ctx;
         let mut out = Vec::new();
         let mut text = String::new();
+        let mut emitted = 0;
         let mut utf8 = Utf8Stream::default();
         let mut bytes = Vec::new();
         let stop = loop {
@@ -272,7 +347,17 @@ impl Llm {
             if chain.tokens.len() >= n_ctx {
                 break "context";
             }
-            let next = sampler.pick(&self.engine.logits);
+            let next = match grammar.as_deref_mut() {
+                None => sampler.pick(&self.engine.logits, &chain.tokens, None),
+                Some(m) => match m.next().map_err(|e| e.to_string())? {
+                    // The value is complete and nothing may follow it.
+                    None => break "grammar",
+                    Some(mask) => sampler.pick(&self.engine.logits, &chain.tokens, Some(mask)),
+                },
+            };
+            if let Some(m) = grammar.as_deref_mut() {
+                m.accept(next).map_err(|e| e.to_string())?;
+            }
             if self.is_stop(next) {
                 self.extend(kv, chain, &[next], false)?;
                 break "eos";
@@ -283,18 +368,26 @@ impl Llm {
             if !self.tok.is_control(next) {
                 self.tok.token_bytes(next, &mut bytes);
             }
-            let piece = utf8.push(&bytes);
-            if !piece.is_empty() {
-                on_text(&piece);
-                text.push_str(&piece);
+            text.push_str(&utf8.push(&bytes));
+            // Give out what cannot be the start of a stop string; end at one.
+            let (stop_at, safe) = stop_scan(&text, emitted, stops);
+            if safe > emitted {
+                on_text(&text[emitted..safe]);
+                emitted = safe;
+            }
+            if let Some(at) = stop_at {
+                text.truncate(at);
+                self.extend(kv, chain, &[next], false)?;
+                break "stop";
             }
             let more = out.len() < max_tokens && chain.tokens.len() + 1 < n_ctx;
             self.extend(kv, chain, &[next], more)?;
         };
-        let rest = utf8.finish();
-        if !rest.is_empty() {
-            on_text(&rest);
-            text.push_str(&rest);
+        if stop != "stop" {
+            text.push_str(&utf8.finish());
+            if text.len() > emitted {
+                on_text(&text[emitted..]);
+            }
         }
         Ok((out, text, stop))
     }

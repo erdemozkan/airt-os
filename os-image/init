@@ -67,5 +67,16 @@ else
 fi
 echo ""
 
-# Drop into interactive shell on the active console
-exec /bin/sh
+# The interactive shell, on the console's own device (hvc0 on unkernel, ttyAMA0
+# or ttyS0 in a VM) and in a session of its own with that device as its
+# controlling terminal: then Ctrl-C, Ctrl-Z, fg and bg work. (/dev/console
+# itself can never be a controlling terminal.) PID 1 stays this script and
+# starts a new shell when one exits, since PID 1 ending panics the kernel.
+TTY="$(cat /sys/class/tty/console/active 2>/dev/null)"
+TTY="/dev/${TTY##* }"
+[ -c "$TTY" ] || TTY=/dev/console
+while true; do
+    /bin/busybox setsid -c /bin/sh <"$TTY" >"$TTY" 2>&1
+    echo "[init] shell exited; starting a new one" >"$TTY"
+    sleep 1
+done

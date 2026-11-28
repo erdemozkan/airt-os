@@ -122,7 +122,7 @@ fn main() {
     let t2 = Instant::now();
     let mut pos = ids.len();
     while out.len() < max_tokens {
-        let next = sampler.pick(&engine.logits);
+        let next = sampler.pick(&engine.logits, &[], None);
         out.push(next);
         if Some(next) == tok.eos {
             break;

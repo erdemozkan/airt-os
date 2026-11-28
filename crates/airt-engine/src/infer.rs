@@ -193,7 +193,9 @@ impl Engine {
     pub fn with_threads(model: &Model, threads: usize) -> Self {
         let c = &model.cfg;
         let half = c.head_dim / 2;
-        let inv_freq = (0..half).map(|i| c.rope_base.powf(-2.0 * i as f32 / c.head_dim as f32)).collect();
+        let inv_freq = (0..half)
+            .map(|i| c.rope_base.powf(-2.0 * i as f32 / c.head_dim as f32) / c.rope_factors.get(i).copied().unwrap_or(1.0))
+            .collect();
         Self {
             x: vec![0.0; c.n_embd],
             h: vec![0.0; c.n_embd],
@@ -342,85 +344,11 @@ fn quantize(model: &Model, x: &[f32], qx: &mut Q8Vec) {
     }
 }
 
-/// Picks the next token from the engine's logits.
-pub struct Sampler {
-    /// 0 picks the most likely token every time.
-    pub temperature: f32,
-    /// Keep the most likely tokens whose probabilities add up to this much.
-    pub top_p: f32,
-    state: u64,
-    order: Vec<(f32, u32)>,
-}
-
-impl Sampler {
-    pub fn new(temperature: f32, top_p: f32, seed: u64) -> Self {
-        Self { temperature, top_p, state: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1, order: Vec::new() }
-    }
-
-    fn next_unit(&mut self) -> f32 {
-        // xorshift64*
-        self.state ^= self.state >> 12;
-        self.state ^= self.state << 25;
-        self.state ^= self.state >> 27;
-        (self.state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40) as f32 / (1u64 << 24) as f32
-    }
-
-    pub fn pick(&mut self, logits: &[f32]) -> u32 {
-        if self.temperature <= 0.0 {
-            let mut best = 0;
-            for (i, &l) in logits.iter().enumerate() {
-                if l > logits[best] {
-                    best = i;
-                }
-            }
-            return best as u32;
-        }
-        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        self.order.clear();
-        self.order.extend(logits.iter().enumerate().map(|(i, &l)| (((l - max) / self.temperature).exp(), i as u32)));
-        self.order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        let total: f32 = self.order.iter().map(|p| p.0).sum();
-        let mut kept = 0.0;
-        let mut n = 0;
-        while n < self.order.len() {
-            kept += self.order[n].0;
-            n += 1;
-            if kept >= self.top_p * total {
-                break;
-            }
-        }
-        let mut r = self.next_unit() * kept;
-        for &(p, id) in &self.order[..n] {
-            r -= p;
-            if r <= 0.0 {
-                return id;
-            }
-        }
-        self.order[n - 1].1
-    }
-}
+pub use crate::sample::{Sampler, Sampling};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn greedy_sampler_takes_the_largest() {
-        let mut s = Sampler::new(0.0, 1.0, 1);
-        assert_eq!(s.pick(&[0.1, 2.0, -1.0, 1.9]), 1);
-    }
-
-    #[test]
-    fn sampling_is_repeatable_and_respects_top_p() {
-        let logits = [5.0, 4.9, -20.0, -20.0];
-        let mut a = Sampler::new(0.8, 0.9, 42);
-        let mut b = Sampler::new(0.8, 0.9, 42);
-        for _ in 0..50 {
-            let t = a.pick(&logits);
-            assert_eq!(t, b.pick(&logits));
-            assert!(t < 2, "tokens outside the top-p set must never be picked");
-        }
-    }
 
     #[test]
     fn dot_bytes_matches_plain_dot() {

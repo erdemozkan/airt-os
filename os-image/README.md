@@ -19,14 +19,26 @@ Run from `ai-runtime/`:
 ## Real inference
 
 `airtd` runs GGUF models on the CPU with its own engine (`crates/airt-engine`: `model.rs`, `tokenizer.rs`,
-`infer.rs`): llama-family models (SmolLM2, Qwen3) with F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K or Q6_K weights (so Q4_K_M and Q5_K_M files too) and a GPT-2 style tokenizer.
+`infer.rs`): llama-family models (SmolLM2, Qwen3, Llama 3.x) with F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K or Q6_K weights (so Q4_K_M and Q5_K_M files too) and a GPT-2 style tokenizer.
+Each model gets its own chat format (ChatML, Qwen3 answering without a thinking block, Llama 3).
 A session's attention cache lives in the shared cache blocks, so a second session with the same system prompt
 reuses the first one's blocks and a fork continues without recomputing anything.
 
 ```bash
 ./os-image/fetch-model.sh              # once: the 138 MiB test model (SmolLM2-135M-Instruct, Q8_0), SHA-256 pinned
 ./os-image/build-image.sh arm64        # packs it into the image under /models; AIRT_MODELS=none builds without
+./os-image/fetch-model.sh qwen3        # Qwen3-0.6B Q8_0 (610 MiB); llama32: Llama 3.2 1B Q4_K_M (770 MiB)
+AIRT_MODELS=$PWD/dist/cache/models/Qwen3-0.6B-Q8_0.gguf ./os-image/build-image.sh arm64   # an image with it
 ```
+
+SmolLM2-135M is small enough to get simple facts and arithmetic wrong; Qwen3-0.6B and Llama 3.2 1B answer
+them. Speed when generating (4 threads or guest CPUs; on unkernel, after the first reply has warmed it up):
+
+| model | M3, native | unkernel (Node or a browser tab) |
+|---|---|---|
+| SmolLM2-135M Q8_0 | 360 tok/s | 22-23 tok/s |
+| Qwen3-0.6B Q8_0 | 94 tok/s | 6-6.6 tok/s (`?mem=2048`) |
+| Llama 3.2 1B Q4_K_M | 76 tok/s | 2.5 tok/s (`?mem=2048`) |
 
 In the OS (the packed model is loaded at boot; give the machine 1 GiB or more):
 
@@ -34,6 +46,9 @@ In the OS (the packed model is loaded at boot; give the machine 1 GiB or more):
 airt-cli chat What is the capital of France?     # new session, streams the reply
 airt-cli chat --session 1 And of Italy?          # continue it
 airt-cli fork 1                                  # branch it; chat --session <new id> diverges from there
+airt-cli chat --temp 0.7 --top-k 40 --seed 1 Tell me a story.   # sampled; the same seed gives the same text
+airt-cli chat --stop Five Count to ten.          # the reply ends before "Five"
+airt-cli chat --json '{"enum":["yes","no"]}' Is the sky blue?    # JSON that the JSON Schema accepts
 airt-cli load /path/to/other.gguf                # another model (close open sessions first)
 airt-cli help
 ```

@@ -102,7 +102,7 @@ fn integer_kernels_pass_the_gate() {
 fn check_format(file: &str, reference_text: &str, float_gate: Gate) {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dist/cache/models").join(file);
     if !path.exists() {
-        eprintln!("skipped: no {} (run tests/reference/make_models.py)", path.display());
+        eprintln!("skipped: no {} (run tests/reference/make_models.py or os-image/fetch-model.sh all)", path.display());
         return;
     }
     let mut model = Model::open(&path).expect("the test model loads");
@@ -158,4 +158,17 @@ fn thread_count_does_not_change_the_logits() {
     for threads in [2, 3, 8] {
         assert!(run(threads) == one, "{threads} threads give different logits than one");
     }
+}
+
+// Larger models, as published (os-image/fetch-model.sh qwen3 / llama32):
+// Qwen3's per-head query/key norms, head size 128 and neox rotation, and
+// Llama 3's rotary frequency factors and digit grouping, on real Q4_K/Q6_K.
+#[test]
+fn model_qwen3_0_6b_q8_0() {
+    check_format("Qwen3-0.6B-Q8_0.gguf", include_str!("reference/qwen3-0.6b-q8_0.batched.scores"), FLOAT_GATE);
+}
+
+#[test]
+fn model_llama_3_2_1b_instruct_q4_k_m() {
+    check_format("Llama-3.2-1B-Instruct-Q4_K_M.gguf", include_str!("reference/llama-3.2-1b-instruct-q4_k_m.batched.scores"), FLOAT_GATE);
 }

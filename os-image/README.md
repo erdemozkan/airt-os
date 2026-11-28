@@ -102,6 +102,23 @@ Rust's WebAssembly math library round differently from the host's.
 2. Under **Drives**, click **Import** and select `dist/airt-os-arm64.img` (VirtIO or NVMe).
 3. Click **Start** — GRUB boots straight into `airtd` and an interactive console.
 
+## Booting in UTM on an Intel Mac (x86-64, checks the AVX2 kernels)
+1. Build the image: `./os-image/build-image.sh amd64` gives `dist/airt-os-x86_64.img`.
+2. In UTM on the Intel Mac: **Create a New Virtual Machine** → **Virtualize** (not Emulate: virtualized, the
+   VM runs on the real CPU, so the AVX2 kernels are what runs) → **Other**, with no boot ISO.
+3. Give it 1024 MiB or more of memory and 4 CPUs, and keep **UEFI Boot** on (System settings).
+4. Under **Drives**, delete the empty drive, then **Import** `dist/airt-os-x86_64.img` (VirtIO or IDE).
+5. **Start**. The screen shows the banner and `airtd: model ... (avx2 kernel, 4 threads, ...)`. Then:
+
+```
+grep -m1 -o -w avx2 /proc/cpuinfo                     # the CPU the VM sees has AVX2
+airt-quality /models/SmolLM2-135M-Instruct-Q8_0.gguf  # every kernel against the float one: PASS / FAIL
+airt-cli chat What is the capital of France?           # an answer, and its tokens/s
+```
+
+`airt-quality` is in every image: on any machine it checks the kernels that CPU runs (about a minute for
+the test model on a PC; much longer on unkernel, which runs the float reference slowly).
+
 ## Booting via USB (2017 Intel MacBook Pro)
 1. Flash `dist/airt-os-x86_64.img` to a USB stick using **BalenaEtcher** or `sudo dd if=dist/airt-os-x86_64.img of=/dev/rdiskX bs=4m status=progress`.
 2. Plug into the 2017 MacBook Pro, power on while holding **`Option (⌥)`**, and pick **EFI Boot**.

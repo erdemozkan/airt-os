@@ -14,6 +14,7 @@ case "$ARCH" in
     EFI_NAME="bootaa64.efi"
     EFI_UPPER="BOOTAA64.EFI"
     OUT_IMG="dist/airt-os-arm64.img"
+    CONSOLES="console=tty0 console=ttyS0,115200 console=ttyAMA0,115200"
     ;;
   amd64|x86_64)
     RUST_TARGET="x86_64-unknown-linux-musl"
@@ -21,6 +22,9 @@ case "$ARCH" in
     EFI_NAME="bootx64.efi"
     EFI_UPPER="BOOTX64.EFI"
     OUT_IMG="dist/airt-os-x86_64.img"
+    # The last console is /dev/console, where init and the shell run: the
+    # screen (tty0) on a PC or in UTM's window, with the serial port as well.
+    CONSOLES="console=ttyS0,115200 console=tty0"
     ;;
   *)
     echo "Usage: $0 [arm64|amd64]"
@@ -67,6 +71,10 @@ if ! rustup target list --installed | grep -q "^${RUST_TARGET}$"; then
 fi
 RUSTFLAGS="-C linker=rust-lld -C link-self-contained=yes" \
   cargo build --release --target "$RUST_TARGET" --no-default-features -p airtd -p airt-cli
+# The quality gate, so a machine can check its own kernels: `airt-quality /models/X.gguf`
+# runs every kernel its CPU has against the float reference and prints PASS or FAIL.
+RUSTFLAGS="-C linker=rust-lld -C link-self-contained=yes" \
+  cargo build --release --target "$RUST_TARGET" -p airt-engine --no-default-features --example quality
 
 # 2. Download & cache minimal Alpine virt ISO (~50 MB) for kernel + signed UEFI GRUB + busybox and its musl loader
 ISO_NAME="alpine-virt-${ALPINE_VER}-${ALPINE_ARCH}.iso"
@@ -100,8 +108,9 @@ done
 
 cp "target/${RUST_TARGET}/release/airtd" "$WORK_DIR/initramfs/usr/bin/airtd"
 cp "target/${RUST_TARGET}/release/airt-cli" "$WORK_DIR/initramfs/usr/bin/airt-cli"
+cp "target/${RUST_TARGET}/release/examples/quality" "$WORK_DIR/initramfs/usr/bin/airt-quality"
 cp "os-image/init" "$WORK_DIR/initramfs/init"
-chmod +x "$WORK_DIR/initramfs/init" "$WORK_DIR/initramfs/usr/bin/airtd" "$WORK_DIR/initramfs/usr/bin/airt-cli"
+chmod +x "$WORK_DIR/initramfs/init" "$WORK_DIR/initramfs/usr/bin/airtd" "$WORK_DIR/initramfs/usr/bin/airt-cli" "$WORK_DIR/initramfs/usr/bin/airt-quality"
 
 for model in $AIRT_MODELS; do
   [ -f "$model" ] || { echo "error: model $model not found" >&2; exit 1; }
@@ -118,12 +127,12 @@ echo "[4/4] Building bootable UEFI image -> $OUT_IMG ..."
 cp "$WORK_DIR/alpine/boot/vmlinuz-virt" "$WORK_DIR/esp/boot/vmlinuz"
 cp "$WORK_DIR/alpine/efi/boot/${EFI_NAME}" "$WORK_DIR/esp/EFI/BOOT/${EFI_UPPER}"
 
-cat <<'EOF' > "$WORK_DIR/esp/boot/grub/grub.cfg"
+cat <<EOF > "$WORK_DIR/esp/boot/grub/grub.cfg"
 set default=0
 set timeout=2
 
 menuentry "AIRT-OS v0.1.0 (AI Runtime Appliance)" {
-    linux /boot/vmlinuz console=tty0 console=ttyS0,115200 console=ttyAMA0,115200 quiet
+    linux /boot/vmlinuz $CONSOLES quiet
     initrd /boot/initramfs.cpio.gz
 }
 EOF
@@ -153,6 +162,7 @@ echo ""
 if [ "$ARCH" = "arm64" ]; then
   echo "Run in UTM (M3 Air): Create New VM -> Virtualize -> Linux -> Import Drive -> select $OUT_IMG"
 else
-  echo "Run in UTM (x86_64): Create New VM -> Emulate -> Linux -> Import Drive -> select $OUT_IMG"
+  echo "Run in UTM on an Intel Mac: Create New VM -> Virtualize -> Linux -> Import Drive -> select $OUT_IMG"
+  echo "  (Virtualize runs it on the real CPU, so the AVX2 kernels are used; on Apple silicon only Emulate exists)"
   echo "Flash to USB (2017 Intel MBP): sudo dd if=$OUT_IMG of=/dev/rdiskX bs=4m status=progress"
 fi

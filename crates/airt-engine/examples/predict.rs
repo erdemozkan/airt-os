@@ -48,9 +48,9 @@ fn main() {
     println!("model: {} ({} layers, width {}, {} MiB); prompt {prompt} tokens in batches of {batch}, then {tokens} generated after position {pos}", c.name, c.n_layer, c.n_embd, model.file_bytes() >> 20);
     for mut dev in devices {
         if let Some(k) = kernel {
-            dev.kernel = k;
+            dev = dev.with_kernel(k);
         }
-        let threads = flag("--threads=").map_or(dev.cores, |v| v.parse().expect("--threads takes a number")).clamp(1, dev.cores);
+        let threads = flag("--threads=").map_or(dev.cores, |v| v.parse().expect("--threads takes a number")).clamp(1, dev.cores * dev.smt);
         let p = device::prompt_tok_s(&model, &dev, threads, prompt, batch);
         let g = device::generation_tok_s(&model, &dev, threads, pos, tokens);
         println!("\n{}: {}\n  {} kernel, {} threads: prompt {:.1} tok/s, generation {:.1} tok/s", dev.name, dev.about, dev.kernel, threads, p, g);

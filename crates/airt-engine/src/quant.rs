@@ -584,10 +584,12 @@ mod avx2 {
     use super::{f16_scale, Q8_BLOCK_BYTES, QK};
     use core::arch::x86_64::*;
 
-    /// x86-64 with AVX2 and FMA. Per block: |x| times sign-adjusted w as
-    /// unsigned-by-signed byte pairs into 16 bits (at most 2 * 127 * 128, no
+    /// x86-64 with AVX2 and FMA. Per block: |w| times sign-adjusted x as
+    /// unsigned-by-signed byte pairs into 16 bits (at most 2 * 128 * 127, no
     /// saturation), pairs of those into 32 bits, to float, scaled into one
-    /// float accumulator (llama.cpp's `mul_sum_i8_pairs_float`).
+    /// float accumulator (llama.cpp's `mul_sum_i8_pairs_float`, with the roles
+    /// swapped: a weight may be -128, whose negation does not fit in a byte,
+    /// while an input never is, and |-128| is 128 as an unsigned byte).
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn dot(row: &[u8], qs: &[i8], d: &[f32]) -> f32 {
         let (wp, xp) = (row.as_ptr(), qs.as_ptr());
@@ -600,9 +602,9 @@ mod avx2 {
                 let dw = f16_scale(u16::from_le((blk as *const u16).read_unaligned()));
                 let w = _mm256_loadu_si256(blk.add(2) as *const __m256i);
                 let x = _mm256_loadu_si256(xp.add(b * QK) as *const __m256i);
-                let ax = _mm256_sign_epi8(x, x);
-                let sw = _mm256_sign_epi8(w, x);
-                let pairs = _mm256_maddubs_epi16(ax, sw);
+                let aw = _mm256_abs_epi8(w);
+                let sx = _mm256_sign_epi8(x, w);
+                let pairs = _mm256_maddubs_epi16(aw, sx);
                 let sums = _mm256_madd_epi16(pairs, ones);
                 acc = _mm256_fmadd_ps(_mm256_set1_ps(dw * dx), _mm256_cvtepi32_ps(sums), acc);
             }
@@ -628,9 +630,9 @@ mod avx2 {
                 let w = _mm256_loadu_si256(blk.add(2) as *const __m256i);
                 for t in 0..4 {
                     let x = _mm256_loadu_si256(xp[t].add(b * QK) as *const __m256i);
-                    let ax = _mm256_sign_epi8(x, x);
-                    let sw = _mm256_sign_epi8(w, x);
-                    let pairs = _mm256_maddubs_epi16(ax, sw);
+                    let aw = _mm256_abs_epi8(w);
+                    let sx = _mm256_sign_epi8(x, w);
+                    let pairs = _mm256_maddubs_epi16(aw, sx);
                     let sums = _mm256_madd_epi16(pairs, ones);
                     acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dw * *xd.add(4 * b + t)), _mm256_cvtepi32_ps(sums), acc[t]);
                 }

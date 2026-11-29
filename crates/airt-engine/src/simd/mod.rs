@@ -93,7 +93,7 @@ pub fn dot_row(kernel: Kernel, dtype: DType, row: &[u8], x: &Q8Vec) -> f32 {
             #[cfg(target_arch = "aarch64")]
             Kernel::Dotprod => dotprod::dot_row(dtype, row, x),
             #[cfg(target_arch = "x86_64")]
-            Kernel::Avx2 => avx2::dot_row(dtype, row, x),
+            Kernel::Avx2 => avx2::dot_row_fast(dtype, row, x),
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             Kernel::Simd128 => simd128::dot_row(dtype, row, x),
             _ => scalar::dot_row(dtype, row, x),
@@ -685,6 +685,122 @@ mod avx2 {
     }
 
     include!("dots.rs");
+
+    // Faster one-input Q4_K, Q5_K and Q6_K. dots.rs sums each block of 32
+    // products across the vector to one integer (shuffles and a move out of
+    // the vector unit) and only then multiplies it by its sub-block scale;
+    // here the scale is applied inside the vector (`sums_scaled`) and four
+    // blocks are summed across together (`reduce4`). Integer sums are exact in
+    // any order, so every block's scaled sum is the same integer as in
+    // dots.rs, and the float operations after it are the same ones in the same
+    // order: the result is the same to the bit (and so is the four-input
+    // kernel's, which follows dots.rs).
+    kernel! {
+        /// `dot_row`, with the k-quant formats on the faster paths below.
+        #[inline]
+        pub(super) unsafe fn dot_row_fast(dtype: DType, row: &[u8], x: &Q8Vec) -> f32 {
+            match dtype {
+                DType::Q4K => k4_fast::<false>(row, x),
+                DType::Q5K => k4_fast::<true>(row, x),
+                DType::Q6K => q6_k_fast(row, x),
+                _ => dot_row(dtype, row, x),
+            }
+        }
+
+        /// `sums` with the first 16 bytes' products times `s0` and the last
+        /// 16's times `s1`: the eight lanes add up to s0 * (first half's sum)
+        /// + s1 * (second half's). Each 16-bit pair is at most 2 * 127 * 32,
+        /// so with |s| <= 128 every lane fits easily.
+        #[inline]
+        unsafe fn sums_scaled(w: V, x: V, s0: i16, s1: i16) -> __m256i {
+            let pairs = _mm256_maddubs_epi16(_mm256_sign_epi8(x, x), _mm256_sign_epi8(w, x));
+            _mm256_madd_epi16(pairs, _mm256_set_m128i(_mm_set1_epi16(s1), _mm_set1_epi16(s0)))
+        }
+
+        /// The sum of each vector's eight lanes, for four vectors at once.
+        #[inline]
+        unsafe fn reduce4(a: __m256i, b: __m256i, c: __m256i, d: __m256i) -> [i32; 4] {
+            let h = _mm256_hadd_epi32(_mm256_hadd_epi32(a, b), _mm256_hadd_epi32(c, d));
+            core::mem::transmute(_mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1)))
+        }
+
+        /// dots.rs `k4`, with the integer sums of a super-block's 8 sub-blocks
+        /// scaled and summed in vectors.
+        #[inline(never)]
+        unsafe fn k4_fast<const FIVE: bool>(row: &[u8], x: &Q8Vec) -> f32 {
+            let (r, xq, xd, xs) = (row.as_ptr(), x.qs.as_ptr() as *const u8, x.d.as_ptr(), x.qsum.as_ptr());
+            let bytes = if FIVE { 176 } else { 144 };
+            let mut s = 0f32;
+            for sb in 0..x.d.len() / 8 {
+                let blk = r.add(bytes * sb);
+                let (scales, min_q) = scales_mins_k4(blk.add(4));
+                let (qh, qs) = if FIVE { (blk.add(16), blk.add(48)) } else { (blk, blk.add(16)) };
+                let xb = xq.add(32 * 8 * sb);
+                let mut v = [_mm256_setzero_si256(); 8];
+                for c in 0..4 {
+                    let (mut lo, mut hi) = nib32(qs.add(32 * c));
+                    if FIVE {
+                        lo = or(lo, bit1(qh, 2 * c as u32));
+                        hi = or(hi, bit1(qh, 2 * c as u32 + 1));
+                    }
+                    let (sl, sh) = (scales[2 * c] as i16, scales[2 * c + 1] as i16);
+                    v[2 * c] = sums_scaled(lo, ld(xb.add(64 * c)), sl, sl);
+                    v[2 * c + 1] = sums_scaled(hi, ld(xb.add(64 * c + 32)), sh, sh);
+                }
+                let t01 = reduce4(v[0], v[1], v[2], v[3]);
+                let t23 = reduce4(v[4], v[5], v[6], v[7]);
+                let t = [t01[0], t01[1], t01[2], t01[3], t23[0], t23[1], t23[2], t23[3]];
+                let (mut sum, mut mins) = (0f32, 0f32);
+                for c in 0..4 {
+                    let i = 8 * sb + 2 * c;
+                    let (d0, d1) = (*xd.add(i), *xd.add(i + 1));
+                    sum += d0 * t[2 * c] as f32 + d1 * t[2 * c + 1] as f32;
+                    mins += d0 * (min_q[2 * c] as i32 * *xs.add(i)) as f32 + d1 * (min_q[2 * c + 1] as i32 * *xs.add(i + 1)) as f32;
+                }
+                s += f16p(blk) * sum - f16p(blk.add(2)) * mins;
+            }
+            s
+        }
+
+        /// dots.rs `q6_k`, with each half super-block's four blocks scaled and
+        /// summed in vectors.
+        #[inline(never)]
+        unsafe fn q6_k_fast(row: &[u8], x: &Q8Vec) -> f32 {
+            let (r, xq, xd) = (row.as_ptr(), x.qs.as_ptr() as *const u8, x.d.as_ptr());
+            let mut s = 0f32;
+            for sb in 0..x.d.len() / 8 {
+                let blk = r.add(210 * sb);
+                let mut sum = 0f32;
+                for h in 0..2 {
+                    let (ql, qh, sc) = (blk.add(64 * h), blk.add(128 + 32 * h), blk.add(192 + 8 * h) as *const i8);
+                    let (lo_a, hi_a) = nib32(ql);
+                    let (lo_b, hi_b) = nib32(ql.add(32));
+                    let i0 = 8 * sb + 4 * h;
+                    let xb = xq.add(32 * i0);
+                    let (s0, s1, s2, s3) = (*sc as i16, *sc.add(1) as i16, *sc.add(2) as i16, *sc.add(3) as i16);
+                    let (s4, s5, s6, s7) = (*sc.add(4) as i16, *sc.add(5) as i16, *sc.add(6) as i16, *sc.add(7) as i16);
+                    let t = reduce4(
+                        sums_scaled(sub(or(lo_a, bits2(qh, 0)), 32), ld(xb), s0, s1),
+                        sums_scaled(sub(or(lo_b, bits2(qh, 2)), 32), ld(xb.add(32)), s2, s3),
+                        sums_scaled(sub(or(hi_a, bits2(qh, 4)), 32), ld(xb.add(64)), s4, s5),
+                        sums_scaled(sub(or(hi_b, bits2(qh, 6)), 32), ld(xb.add(96)), s6, s7),
+                    );
+                    for (g, &tg) in t.iter().enumerate() {
+                        sum += *xd.add(i0 + g) * tg as f32;
+                    }
+                }
+                s += f16p(blk.add(208)) * sum;
+            }
+            s
+        }
+    }
+
+    /// The faster paths and dots.rs on the same row, for the test.
+    #[cfg(test)]
+    pub(super) fn fast_matches_dots(dtype: DType, row: &[u8], x: &Q8Vec) -> (f32, f32) {
+        // SAFETY: the test checks the lengths through simd::dot_row first, and AVX2 + FMA are available.
+        unsafe { (dot_row_fast(dtype, row, x), dot_row(dtype, row, x)) }
+    }
 }
 
 /// WebAssembly SIMD. Only compiled when the whole module is built with
@@ -937,6 +1053,26 @@ mod tests {
                 q
             })
             .collect()
+    }
+
+    /// The AVX2 one-input k-quant paths give dots.rs's results to the bit.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_fast_k_quants_match_the_shared_code_to_the_bit() {
+        if !Kernel::Avx2.available() {
+            return;
+        }
+        let mut next = rng(23);
+        for dtype in [DType::Q4K, DType::Q5K, DType::Q6K] {
+            for values in [256, 512, 2048] {
+                for x in random_inputs(5, values, &mut next) {
+                    let row = random_row(dtype, values, &mut next);
+                    let _ = dot_row(Kernel::Avx2, dtype, &row, &x); // checks the lengths
+                    let (fast, shared) = avx2::fast_matches_dots(dtype, &row, &x);
+                    assert_eq!(fast.to_bits(), shared.to_bits(), "{dtype}, {values} values: {fast} vs {shared}");
+                }
+            }
+        }
     }
 
     #[test]

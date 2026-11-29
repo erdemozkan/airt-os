@@ -112,3 +112,59 @@ model on this Mac's twelve measured runs. Still estimates: the dotprod and AVX2 
 multiply-add (kwemu cannot run `sdot`; AVX2 needs an x86 measurement), and every number of the other
 presets. The 2017 MacBook Pro measured 27 tok/s for SmolLM2 inside UTM with 4 virtual CPUs on its 2 cores,
 far below the 144 predicted for the bare machine; step 4 measures it properly.
+
+## Steps 3 and 4: fitting and checking on the M3 and the 2017 MacBook Pro
+
+`examples/calibrate` predicts every measured run of a device (`calibration/measurements.txt`: whole runs,
+and phase times that separate costs whole runs cannot, such as Q4_K's from Q6_K's in a Q4_K_M model),
+fits the numbers a specification does not give, and checks the fit on a model it has not seen:
+
+```bash
+cargo run --release -p airt-engine --example calibrate -- --device=m3 --fit --holdout
+```
+
+The device model got two refinements on the way: hardware threads per core with the extra computing a
+second one adds (`smt`, `smt_gain`), and per-format costs of the device's own kernel (`mac_cost` for Q8_0,
+the 4/5-bit formats and Q6_K, plus a factor for the four-input kernels), since one "instructions per cycle"
+number does not carry across formats: with kwemu's neon instruction counts and the M3's speed, the Q8_0
+runs come out within 11% but Llama's formats 24-29% too fast.
+
+| device | generation, fitted | a model left out of the fit, checked on it |
+|---|---|---|
+| m3 (dotprod; 6 runs, 10 phase times) | within 4.7% | 3.0% on average, worst 6.6% |
+| i7-7567u (avx2; 9 runs, 45 phase times) | within 6.6%, 3.1% on average | 9.5% on average, worst 27% (hyper-threads) |
+
+Leaving Llama out is not a full test on either machine: only Llama has Q4_K and Q6_K weights, so their
+costs cannot come from the other models. Short prompts (about 20 tokens) are predicted less well (up to
+30% off) and also vary most between repeated runs.
+
+The MacBook Pro (i7-7567U, 2 cores, 4 threads, AVX2, LPDDR3-2133; macOS 13.7.8 native, on AC power, no VM
+running, no thermal limit) was measured in three sittings. Its owner's apps stayed open (load average
+3-5), which moved the Q8_0 models by up to a third between sittings (Qwen3 on 2 threads: 21.7, 30.5 and
+21.1 tok/s) while Llama stayed within 1%; the calibration uses the fastest sitting, since background load
+only ever slows a run. Generation tokens/s there, with this change's AVX2 code:
+
+| model | 1 thread | 2 threads | 4 threads (hyper-threads) |
+|---|---|---|---|
+| SmolLM2-135M Q8_0 | 68.7 | 128.0 | 131.9 |
+| Qwen3-0.6B Q8_0 | 16.9 | 30.5 | 34.8 |
+| Llama 3.2 1B Q4_K_M | 5.6 (was 4.8) | 10.6 (was 9.4) | 14.7 (was 13.0) |
+
+What it showed about the machine and the engine:
+
+- **Memory per thread, not instructions, limits the Q8_0 models:** one thread reads about 11 GB/s, the
+  whole chip about 24 GB/s (of the 34 its memory could give), and a core's second hardware thread adds
+  25% of a core. In generation the plain scalar code is about as fast as AVX2 on Q8_0, as it is when both
+  wait on memory.
+- **The k-quant AVX2 kernels summed each block of 32 products across the vector before scaling it.** They
+  now apply the sub-block scale inside the vector and sum four blocks across together (`simd/mod.rs`,
+  `avx2::k4_fast`, `avx2::q6_k_fast`): the same integers and the same float operations in the same order,
+  so the same results to the bit (`avx2_fast_k_quants_match_the_shared_code_to_the_bit`), and Llama
+  generates 13-17% faster, with the same tokens.
+- **Q6_K is still slow on this chip:** 2.8 times Q8_0's cost per multiply-add (on the M3, 1.6 times), at
+  about 0.8 instructions per cycle, which the code alone does not explain; the next thing to find out
+  is whether it stalls on memory or on the vector unit.
+- **A bug the AVX2 unit tests found (they had never run on an AVX2 machine before):** the Q8_0 kernel
+  negated weights for its unsigned-by-signed products, and a weight of -128 has no negation in a byte.
+  llama.cpp never writes -128 in Q8_0, so models were not affected; the kernel now negates the input
+  instead (never -128), with the same results for every other value.

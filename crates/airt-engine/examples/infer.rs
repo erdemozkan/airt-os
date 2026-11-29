@@ -13,39 +13,50 @@
 //! CPU). `--profile` times each phase of the forward pass and prints where the
 //! time went, for the prompt and for generation apart.
 
-use airt_engine::infer::{Engine, Logits, PhaseTimes, Sampler, VecKv};
+use airt_engine::infer::{Engine, Logits, PhaseTimes, Sampler, VecKv, PHASE_NAMES};
+use airt_engine::work::{counter_freq, Work};
 use airt_engine::model::Model;
 use airt_engine::tokenizer::Tokenizer;
 use std::time::Instant;
 
-/// The arm64 counter (CNTVCT_EL0) and its stated frequency. On hardware it is a
-/// clock; under unkernel it counts the guest's retired instructions and says 1 GHz.
-#[cfg(target_arch = "aarch64")]
-fn counter() -> Option<(u64, u64)> {
-    let (ticks, freq): (u64, u64);
-    // SAFETY: both registers are readable at EL0 on Linux and macOS.
-    unsafe { core::arch::asm!("isb", "mrs {0}, cntvct_el0", "mrs {1}, cntfrq_el0", out(reg) ticks, out(reg) freq) };
-    Some((ticks, freq))
-}
-#[cfg(not(target_arch = "aarch64"))]
-fn counter() -> Option<(u64, u64)> {
-    None
-}
-
-fn print_profile(label: &str, t: &PhaseTimes, wall: f64, weight_bytes: usize, ticks: Option<(u64, u64)>) {
+/// One line per phase: time, the work counted from the model's shape, and the
+/// arm64 counter's ticks where the counter does not keep time at its stated
+/// frequency (kwemu and unkernel make it count retired instructions), as
+/// instructions, with instructions per multiply-add.
+fn print_profile(label: &str, t: &PhaseTimes, wall: f64) {
     let n = t.tokens.max(1) as f64;
     let timed = t.total().as_secs_f64();
     eprintln!("\n{label}: {} tokens, {:.1} ms/token ({:.2} tok/s), phases cover {:.1}% of the wall time", t.tokens, wall * 1e3 / n, n / wall.max(1e-12), 100.0 * timed / wall.max(1e-12));
-    for (name, d) in t.phases() {
-        let s = d.as_secs_f64();
-        if s > 0.0 {
-            eprintln!("  {name:<28} {:>9.2} ms/token  {:>5.1}%", s * 1e3 / n, 100.0 * s / timed.max(1e-12));
+    let ticks = t.total_ticks();
+    let freq = counter_freq().unwrap_or(0) as f64;
+    let rate = ticks as f64 / timed.max(1e-12);
+    let insns = ticks > 0 && freq > 0.0 && (rate / freq - 1.0).abs() > 0.2;
+    let tick_head = if insns { "M insns" } else { "" };
+    eprintln!("  {:<28} {:>9} {:>6} {:>9} {:>11} {:>11} {:>9} {:>9} {:>9}", "phase", "ms/token", "%", "MMAC", "weights MiB", "cache KiB", "M other", tick_head, if insns { "insn/MAC" } else { "" });
+    let row = |name: &str, d: f64, w: &Work, k: u64| {
+        let per = |x: u64| x as f64 / n;
+        let k_col = if insns { format!("{:>9.2}", per(k) / 1e6) } else { String::new() };
+        let ipm = if insns && w.macs > 0 { format!("{:>9.2}", k as f64 / w.macs as f64) } else { String::new() };
+        eprintln!(
+            "  {name:<28} {:>9.3} {:>5.1}% {:>9.2} {:>11.2} {:>11.1} {:>9.3} {k_col} {ipm}",
+            d * 1e3 / n, 100.0 * d / timed.max(1e-12), per(w.macs) / 1e6, per(w.weight_bytes) / 1048576.0, per(w.kv_read + w.kv_write) / 1024.0, per(w.other) / 1e6
+        );
+    };
+    for (i, name) in PHASE_NAMES.iter().enumerate() {
+        let d = t.time[i].as_secs_f64();
+        if d > 0.0 || t.work[i] != Work::default() {
+            row(name, d, &t.work[i], t.ticks[i]);
         }
     }
-    let matvec = (t.qkv + t.attn_out + t.ffn_gate_up + t.ffn_down + t.logits).as_secs_f64();
-    eprintln!("  weights read per token: {:.1} MiB; matrix-vector work at {:.2} GB/s", weight_bytes as f64 / 1048576.0, weight_bytes as f64 * n / matvec.max(1e-12) / 1e9);
-    if let Some((ticks, freq)) = ticks {
-        eprintln!("  arm64 counter: {:.0} M ticks/token at {:.0} MHz (under unkernel: guest instructions; {:.0} M instructions/s)", ticks as f64 / n / 1e6, freq as f64 / 1e6, ticks as f64 / wall.max(1e-12) / 1e6);
+    let w = t.total_work();
+    row("total", timed, &w, ticks);
+    let bytes = (w.weight_bytes + w.kv_read + w.kv_write) as f64;
+    eprintln!(
+        "  per token: {:.1} M multiply-adds, {:.2} MiB read or written, {:.2} multiply-adds per byte; {:.2} GB/s and {:.2} GMAC/s achieved",
+        w.macs as f64 / n / 1e6, bytes / n / 1048576.0, w.macs as f64 / bytes.max(1.0), bytes / timed.max(1e-12) / 1e9, w.macs as f64 / timed.max(1e-12) / 1e9
+    );
+    if insns {
+        eprintln!("  counter: retired instructions (stated {:.0} MHz, ran {:.0} M/s): {:.1} M instructions/token", freq / 1e6, rate / 1e6, ticks as f64 / n / 1e6);
     }
 }
 
@@ -111,7 +122,6 @@ fn main() {
     if profile {
         engine.profile = Some(PhaseTimes::default());
     }
-    let c0 = counter();
     let t1 = Instant::now();
     // The prompt in batches of `--batch=N` tokens (default 16; 1: one at a time).
     let batch: usize = flag("--batch=").and_then(|v| v.parse().ok()).filter(|&b| b >= 1).unwrap_or(16);
@@ -120,7 +130,6 @@ fn main() {
         engine.forward_batch(&model, &mut kv, chunk, i * batch, if last { Logits::Last } else { Logits::None });
     }
     let prefill = t1.elapsed().as_secs_f64();
-    let c1 = counter();
     let prefill_times = engine.profile.replace(PhaseTimes::default());
 
     let mut sampler = Sampler::new(0.0, 1.0, 0);
@@ -169,7 +178,6 @@ fn main() {
         pos += 1 + i;
     }
     let gen = t2.elapsed().as_secs_f64();
-    let c2 = counter();
 
     if draft_max > 0 {
         eprintln!("drafting: {passes} passes for {} tokens; {kept} of {drafted} drafted tokens kept", out.len());
@@ -180,11 +188,10 @@ fn main() {
         "prompt: {} tokens in {:.2} s ({:.1} tok/s); generated: {} tokens in {:.2} s ({:.1} tok/s)",
         ids.len(), prefill, ids.len() as f64 / prefill.max(1e-9), out.len(), gen, out.len() as f64 / gen.max(1e-9)
     );
-    let span = |a: Option<(u64, u64)>, b: Option<(u64, u64)>| a.zip(b).map(|((x, f), (y, _))| (y.wrapping_sub(x), f));
     if let Some(t) = &prefill_times {
-        print_profile("prompt", t, prefill, model.weight_bytes_per_token(false), span(c0, c1));
+        print_profile("prompt", t, prefill);
     }
     if let Some(t) = &engine.profile {
-        print_profile("generation", t, gen, model.weight_bytes_per_token(true), span(c1, c2));
+        print_profile("generation", t, gen);
     }
 }

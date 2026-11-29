@@ -12,6 +12,7 @@
 //! - [`grammar`]: structured output: a JSON Schema compiled to a byte grammar,
 //!   and for each step the mask of tokens that keep the output inside it.
 //! - [`json`]: a small JSON parser and writer, for those schemas.
+//! - [`work`]: what a pass asks of the machine (multiply-adds, bytes), for device models.
 //! - [`quality`]: the quality gate, comparing two runs' next-token distributions
 //!   (KL divergence, top-1 agreement, perplexity), against each other or
 //!   against a llama.cpp reference.
@@ -33,6 +34,7 @@ pub mod sample;
 mod simd;
 pub mod tokenizer;
 pub mod weights;
+pub mod work;
 
 pub use infer::{Engine, KvStore, VecKv};
 pub use sample::{Sampler, Sampling};

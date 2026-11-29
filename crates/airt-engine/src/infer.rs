@@ -11,56 +11,76 @@ use crate::model::Model;
 use crate::pool::{Pool, SyncPtr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::quant::Q8Vec;
+use crate::work::{self, Work};
 use std::time::{Duration, Instant};
 
-/// Where the forward pass spends its time (opt-in: set `Engine::profile`).
-/// "norms" also counts the residual additions and the SwiGLU element-wise step.
+/// The phases of a forward pass, in order: indices of `PhaseTimes`' arrays.
+pub const PHASES: usize = 9;
+pub const PHASE_NAMES: [&str; PHASES] = [
+    "embed",
+    "qkv projections",
+    // Query/key norms, rotary positions and writing the new keys and values to the cache.
+    "qk-norm, rope, cache write",
+    // Scores against every earlier token, softmax, and the weighted sum of values.
+    "attention",
+    "attention output",
+    "ffn gate + up",
+    "ffn down",
+    // Also the residual additions and the SwiGLU element-wise step.
+    "norms, residuals, swiglu",
+    // The final norm and the output projection over the whole vocabulary.
+    "logits",
+];
+
+/// Where the forward pass spends its time, and what it asked of the machine
+/// (opt-in: set `Engine::profile`). Indexed by phase (`PHASE_NAMES`).
 #[derive(Debug, Default, Clone)]
 pub struct PhaseTimes {
-    pub embed: Duration,
-    pub norms: Duration,
-    /// The query, key and value projections.
-    pub qkv: Duration,
-    /// Query/key norms, rotary positions and writing the new keys and values to the cache.
-    pub rope_cache: Duration,
-    /// Scores against every earlier token, softmax, and the weighted sum of values.
-    pub attention: Duration,
-    pub attn_out: Duration,
-    pub ffn_gate_up: Duration,
-    pub ffn_down: Duration,
-    /// The final norm and the output projection over the whole vocabulary.
-    pub logits: Duration,
-    /// Forward passes counted.
+    pub time: [Duration; PHASES],
+    /// Ticks of the arm64 counter (`work::counter`): time on hardware, retired
+    /// instructions under kwemu or unkernel. Zero elsewhere.
+    pub ticks: [u64; PHASES],
+    /// Multiply-adds and bytes, counted from the model's shape (`work::pass_work`).
+    pub work: [Work; PHASES],
+    /// Tokens run (a batch counts each of its tokens).
     pub tokens: u64,
 }
 
 impl PhaseTimes {
-    /// (name, time) of every phase, in pass order.
-    pub fn phases(&self) -> [(&'static str, Duration); 9] {
-        [
-            ("embed", self.embed),
-            ("qkv projections", self.qkv),
-            ("qk-norm, rope, cache write", self.rope_cache),
-            ("attention", self.attention),
-            ("attention output", self.attn_out),
-            ("ffn gate + up", self.ffn_gate_up),
-            ("ffn down", self.ffn_down),
-            ("norms, residuals, swiglu", self.norms),
-            ("logits", self.logits),
-        ]
+    pub fn total(&self) -> Duration {
+        self.time.iter().sum()
     }
 
-    pub fn total(&self) -> Duration {
-        self.phases().iter().map(|p| p.1).sum()
+    pub fn total_ticks(&self) -> u64 {
+        self.ticks.iter().sum()
+    }
+
+    pub fn total_work(&self) -> Work {
+        let mut w = Work::default();
+        for p in &self.work {
+            w += *p;
+        }
+        w
     }
 }
 
-/// Add the time since the last checkpoint to one phase (nothing when profiling is off).
+/// The last checkpoint of a profiled pass: its time and counter value.
+type Clock = Option<(Instant, Option<u64>)>;
+
+fn clock_now() -> (Instant, Option<u64>) {
+    (Instant::now(), crate::work::counter())
+}
+
+/// Add the time and counter ticks since the last checkpoint to one phase
+/// (nothing when profiling is off).
 #[inline]
-fn lap(clock: &mut Option<Instant>, times: &mut Option<PhaseTimes>, phase: fn(&mut PhaseTimes) -> &mut Duration) {
+fn lap(clock: &mut Clock, times: &mut Option<PhaseTimes>, phase: usize) {
     if let (Some(since), Some(t)) = (clock.as_mut(), times.as_mut()) {
-        let now = Instant::now();
-        *phase(t) += now - *since;
+        let now = clock_now();
+        t.time[phase] += now.0 - since.0;
+        if let (Some(a), Some(b)) = (since.1, now.1) {
+            t.ticks[phase] += b.wrapping_sub(a);
+        }
         *since = now;
     }
 }
@@ -243,25 +263,25 @@ impl Engine {
             buf.resize(n * len, 0.0);
         }
         self.qx.resize_with(n, Q8Vec::new);
-        let mut clock = self.profile.is_some().then(Instant::now);
+        let mut clock: Clock = self.profile.is_some().then(clock_now);
         for (t, &token) in tokens.iter().enumerate() {
             model.row(&model.tok_embd, token as usize, &mut self.x[t * e..(t + 1) * e]);
         }
-        lap(&mut clock, &mut self.profile, |t| &mut t.embed);
+        lap(&mut clock, &mut self.profile, work::EMBED);
 
         for (l, layer) in model.layers.iter().enumerate() {
             // Attention.
             for t in 0..n {
                 rmsnorm(&self.x[t * e..(t + 1) * e], &layer.attn_norm, c.rms_eps, &mut self.h[t * e..(t + 1) * e]);
             }
-            lap(&mut clock, &mut self.profile, |t| &mut t.norms);
+            lap(&mut clock, &mut self.profile, work::NORMS);
             quantize_all(model, &self.h, e, &mut self.qx);
             // Keys and values of token t are kv[t * 2kvd ..][..kvd] and [kvd..2kvd]:
             // projected into separate buffers, then interleaved.
             let mut k = vec![0f32; n * kvd];
             let mut v = vec![0f32; n * kvd];
             model.matmuls(&self.pool, &mut [(&layer.wq, &mut self.q), (&layer.wk, &mut k), (&layer.wv, &mut v)], &self.h, &self.qx, n);
-            lap(&mut clock, &mut self.profile, |t| &mut t.qkv);
+            lap(&mut clock, &mut self.profile, work::QKV);
             if let Some(w) = &layer.q_norm {
                 for head in self.q.chunks_exact_mut(hd) {
                     self.norm_tmp.copy_from_slice(head);
@@ -284,7 +304,7 @@ impl Engine {
                 }
                 model.kv.write(kv.slot_mut(l, pos + t), kt, &v[t * kvd..(t + 1) * kvd]);
             }
-            lap(&mut clock, &mut self.profile, |t| &mut t.rope_cache);
+            lap(&mut clock, &mut self.profile, work::ROPE_CACHE);
 
             // Attention, one (token, head) at a time on each of the pool's threads.
             let n_ctx = pos + n;
@@ -311,10 +331,10 @@ impl Engine {
                     attend(kv_read, &model.kv, l, head / group, qh, scale, sc, out);
                 });
             }
-            lap(&mut clock, &mut self.profile, |t| &mut t.attention);
+            lap(&mut clock, &mut self.profile, work::ATTENTION);
             quantize_all(model, &self.att_out, qd, &mut self.qx);
             model.matmuls(&self.pool, &mut [(&layer.wo, &mut self.proj)], &self.att_out, &self.qx, n);
-            lap(&mut clock, &mut self.profile, |t| &mut t.attn_out);
+            lap(&mut clock, &mut self.profile, work::ATTN_OUT);
             for (x, p) in self.x.iter_mut().zip(&self.proj) {
                 *x += p;
             }
@@ -323,21 +343,21 @@ impl Engine {
             for t in 0..n {
                 rmsnorm(&self.x[t * e..(t + 1) * e], &layer.ffn_norm, c.rms_eps, &mut self.h[t * e..(t + 1) * e]);
             }
-            lap(&mut clock, &mut self.profile, |t| &mut t.norms);
+            lap(&mut clock, &mut self.profile, work::NORMS);
             quantize_all(model, &self.h, e, &mut self.qx);
             model.matmuls(&self.pool, &mut [(&layer.w_gate, &mut self.gate), (&layer.w_up, &mut self.up)], &self.h, &self.qx, n);
-            lap(&mut clock, &mut self.profile, |t| &mut t.ffn_gate_up);
+            lap(&mut clock, &mut self.profile, work::FFN_GATE_UP);
             for (g, u) in self.gate.iter_mut().zip(&self.up) {
                 *g = *g / (1.0 + (-*g).exp()) * u;
             }
-            lap(&mut clock, &mut self.profile, |t| &mut t.norms);
+            lap(&mut clock, &mut self.profile, work::NORMS);
             quantize_all(model, &self.gate, c.n_ff, &mut self.qx);
             model.matmuls(&self.pool, &mut [(&layer.w_down, &mut self.proj)], &self.gate, &self.qx, n);
-            lap(&mut clock, &mut self.profile, |t| &mut t.ffn_down);
+            lap(&mut clock, &mut self.profile, work::FFN_DOWN);
             for (x, p) in self.x.iter_mut().zip(&self.proj) {
                 *x += p;
             }
-            lap(&mut clock, &mut self.profile, |t| &mut t.norms);
+            lap(&mut clock, &mut self.profile, work::NORMS);
         }
 
         match want {
@@ -358,10 +378,13 @@ impl Engine {
             }
         }
         if want != Logits::None {
-            lap(&mut clock, &mut self.profile, |t| &mut t.logits);
+            lap(&mut clock, &mut self.profile, work::LOGITS);
         }
         if let Some(t) = self.profile.as_mut() {
             t.tokens += n as u64;
+            for (sum, w) in t.work.iter_mut().zip(work::pass_work(model, pos, n, want)) {
+                *sum += w;
+            }
         }
     }
 }

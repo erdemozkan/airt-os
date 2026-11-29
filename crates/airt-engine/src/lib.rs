@@ -13,6 +13,7 @@
 //!   and for each step the mask of tokens that keep the output inside it.
 //! - [`json`]: a small JSON parser and writer, for those schemas.
 //! - [`work`]: what a pass asks of the machine (multiply-adds, bytes), for device models.
+//! - [`device`]: a device described by a few numbers, and its predicted speed.
 //! - [`quality`]: the quality gate, comparing two runs' next-token distributions
 //!   (KL divergence, top-1 agreement, perplexity), against each other or
 //!   against a llama.cpp reference.
@@ -20,6 +21,7 @@
 //! One optional dependency (`memmap2`, the `mmap` feature, on by default).
 
 pub mod blocks;
+pub mod device;
 pub mod draft;
 pub mod gguf;
 pub mod grammar;

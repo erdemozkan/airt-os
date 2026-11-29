@@ -79,3 +79,36 @@ What it shows, for step 2:
 - So a device needs at least two numbers per kernel: instructions per second per core (for our
   instruction mix), and memory bandwidth for the threads together. Time per phase is about the larger
   of the two times; step 3 checks that on this Mac.
+
+## Step 2: a device in a few numbers, and its predicted speed
+
+`src/device.rs` describes a device with: cores the threads can use, clock, instructions per cycle in our
+matrix kernels and in float code, memory bandwidth (all cores, and one core alone), and the cost of handing
+work to the threads. For each phase of a pass:
+
+- **compute time** = instructions / (instructions per cycle x clock x cores in use), with instructions =
+  multiply-adds x the kernel's instructions per multiply-add for that weight format (step 1's table), plus
+  attention (3 per multiply-add) and the element-wise steps;
+- **memory time** = bytes / bandwidth of the cores in use;
+- the phase takes the longer of the two, plus one hand-off per parallel region on more than one thread.
+  Norms and rotary positions run on one thread, as the engine does.
+
+```bash
+cargo run --release --no-default-features -p airt-engine --example predict -- MODEL.gguf            # every preset
+cargo run --release --no-default-features -p airt-engine --example predict -- MODEL.gguf --device=pi5 --detail
+```
+
+Presets: `m3` (two of its numbers come from step 1's measurements), and `i7-7567u`, `pi5`, `orin-nano`
+(from their specifications, to be calibrated). First predictions, generation tokens/s (all cores):
+
+| model | m3 predicted | m3 measured | i7-7567u | pi5 | orin-nano |
+|---|---|---|---|---|---|
+| SmolLM2-135M Q8_0 | 335 | 377 | 144 | 62 | 185 |
+| Qwen3-0.6B Q8_0 | 84 | 93 | 36 | 15 | 50 |
+| Llama 3.2 1B Q4_K_M | 71 | 75 | 29 | 12 | 33 |
+
+The M3 is 5-11% low before any fitting, and prompts are off by up to 29%: step 3 fits and checks the
+model on this Mac's twelve measured runs. Still estimates: the dotprod and AVX2 kernels' instructions per
+multiply-add (kwemu cannot run `sdot`; AVX2 needs an x86 measurement), and every number of the other
+presets. The 2017 MacBook Pro measured 27 tok/s for SmolLM2 inside UTM with 4 virtual CPUs on its 2 cores,
+far below the 144 predicted for the bare machine; step 4 measures it properly.

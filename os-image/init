@@ -46,6 +46,13 @@ export AIRT_SOCKET=/run/airtd.sock
 export AIRT_SWAP=/tmp/airtd_kv.swap
 export AIRT_RAM_BLOCKS=128
 
+# The device airtd reports each chat's speed for (airt-cli device): AIRT_DEVICE
+# from this script's environment (the browser terminal sets it), or
+# airt.device=NAME on the kernel command line, which wins. Unset: none.
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in airt.device=*) export AIRT_DEVICE="${arg#airt.device=}" ;; esac
+done
+
 # A model packed into the image (/models/*.gguf) is loaded when airtd starts.
 for m in /models/*.gguf; do
     if [ -f "$m" ]; then
@@ -84,6 +91,7 @@ if [ -n "${AIRT_MODEL:-}" ]; then
     echo "  airt-cli chat What is the capital of France?"
     echo "  airt-cli chat --session 1 And of Italy?"
     echo "  airt-cli fork 1"
+    echo "  airt-cli device pi5      (also report each chat's speed on a Raspberry Pi 5)"
     echo "  airt-cli stats"
     echo "  airt-cli help"
 else

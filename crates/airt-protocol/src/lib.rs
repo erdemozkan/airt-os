@@ -100,6 +100,13 @@ pub enum Request {
         #[serde(default)]
         json_schema: Option<String>,
     },
+    /// Read or set the simulated device (`airt_engine::device`): without `name`, report
+    /// the current one and the presets; with a preset's name, simulate it; with "none"
+    /// (or "off"), stop. Answered with `Device` (or `Error` for an unknown name).
+    Device {
+        #[serde(default)]
+        name: Option<String>,
+    },
 }
 
 fn default_max_tokens() -> u32 {
@@ -129,6 +136,34 @@ pub struct RuntimeStats {
     /// The loaded model's name, or "none".
     #[serde(default)]
     pub model: String,
+    /// The simulated device's name, or "none".
+    #[serde(default)]
+    pub device: String,
+}
+
+/// A device airtd can simulate (a preset of `airt_engine::device`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    /// Short name (`pi5`).
+    pub name: String,
+    /// The processor and memory, for people.
+    pub about: String,
+    /// Fitted to measured runs on the real device; false: an estimate from its specification.
+    pub calibrated: bool,
+    /// Threads the simulated device runs the engine on (for a preset: all its cores).
+    pub threads: usize,
+}
+
+/// What one chat turn would have taken on the simulated device: the predicted time of the
+/// forward passes that really ran, split as `ChatDone`'s `prefill_ms` and `generate_ms`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimTimes {
+    pub device: String,
+    pub about: String,
+    pub calibrated: bool,
+    pub threads: usize,
+    pub prefill_ms: f64,
+    pub generate_ms: f64,
 }
 
 /// Daemon -> Client IPC responses.
@@ -203,6 +238,15 @@ pub enum Response {
         generate_ms: u64,
         tokens_per_second: f32,
         text: String,
+        /// The same turn on the simulated device, when one is set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sim: Option<SimTimes>,
+    },
+    /// The simulated device (none when `current` is absent) and the devices there are.
+    Device {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current: Option<DeviceInfo>,
+        presets: Vec<DeviceInfo>,
     },
     CapabilityGranted {
         session_id: SessionId,
@@ -244,4 +288,61 @@ pub fn read_message<R: Read, T: for<'de> Deserialize<'de>>(
         return Err(ProtocolError::Closed);
     }
     Ok(serde_json::from_str(&line)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_done_without_sim_still_parses() {
+        // A daemon from before `sim` existed.
+        let old = r#"{"status":"chat_done","session_id":1,"prompt_tokens":20,"reused_tokens":0,"generated_tokens":7,"total_tokens":27,"stop":"eos","prefill_ms":310,"generate_ms":900,"tokens_per_second":7.8,"text":"Paris."}"#;
+        match serde_json::from_str::<Response>(old).unwrap() {
+            Response::ChatDone { sim, generated_tokens, .. } => assert!(sim.is_none() && generated_tokens == 7),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn chat_done_sim_round_trips_and_is_absent_without_a_device() {
+        let sim = SimTimes { device: "pi5".into(), about: "Raspberry Pi 5".into(), calibrated: false, threads: 4, prefill_ms: 310.5, generate_ms: 113.25 };
+        let done = |sim| Response::ChatDone {
+            session_id: 1,
+            prompt_tokens: 20,
+            reused_tokens: 0,
+            generated_tokens: 7,
+            total_tokens: 27,
+            stop: "eos".into(),
+            prefill_ms: 310,
+            generate_ms: 900,
+            tokens_per_second: 7.8,
+            text: "Paris.".into(),
+            sim,
+        };
+        let json = serde_json::to_string(&done(Some(sim.clone()))).unwrap();
+        assert!(json.contains(r#""sim":{"device":"pi5","about":"Raspberry Pi 5","calibrated":false,"threads":4,"prefill_ms":310.5,"generate_ms":113.25}"#), "{json}");
+        match serde_json::from_str::<Response>(&json).unwrap() {
+            Response::ChatDone { sim: Some(s), .. } => assert_eq!(s, sim),
+            other => panic!("{other:?}"),
+        }
+        assert!(!serde_json::to_string(&done(None)).unwrap().contains("sim"));
+    }
+
+    #[test]
+    fn device_request_with_and_without_a_name() {
+        assert!(matches!(serde_json::from_str::<Request>(r#"{"op":"device"}"#).unwrap(), Request::Device { name: None }));
+        assert!(matches!(serde_json::from_str::<Request>(r#"{"op":"device","name":"pi5"}"#).unwrap(), Request::Device { name: Some(n) } if n == "pi5"));
+        let none = Response::Device { current: None, presets: vec![] };
+        assert_eq!(serde_json::to_string(&none).unwrap(), r#"{"status":"device","presets":[]}"#);
+    }
+
+    #[test]
+    fn stats_without_device_still_parse() {
+        let old = r#"{"status":"stats","active_sessions":0,"total_blocks":0,"ram_blocks_used":0,"ram_blocks_capacity":64,"ssd_blocks_swapped":0,"prefix_cache_hits":0,"cow_forks":0,"ssd_evictions":0,"ssd_reloads":0,"gpu_adapter":"cpu"}"#;
+        match serde_json::from_str::<Response>(old).unwrap() {
+            Response::Stats(s) => assert_eq!(s.device, ""),
+            other => panic!("{other:?}"),
+        }
+    }
 }

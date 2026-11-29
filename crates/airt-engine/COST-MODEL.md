@@ -189,3 +189,44 @@ What it showed about the machine and the engine:
   negated weights for its unsigned-by-signed products, and a weight of -128 has no negation in a byte.
   llama.cpp never writes -128 in Q8_0, so models were not affected; the kernel now negates the input
   instead (never -128), with the same results for every other value.
+
+## Step 6: the simulated device's speed in the browser
+
+airtd runs under kwemu at about 8 tokens/s, slower than any of the devices, so nothing is slowed down:
+airtd **reports** what a chosen device would have needed for the forward passes that really ran. With a
+device set, every pass of the daemon (`crates/airtd/src/llm.rs`, `forward_batch`: prompt batches up to each
+cache block's end, reused blocks skipped, each generated token, the pass that stores the end-of-reply
+token) adds `device::pass_seconds` for the same position, tokens and logits; `ChatDone` then carries `sim`,
+the prompt and generation parts split as its measured `prefill_ms` and `generate_ms`. The prediction
+depends only on the passes, so a chat with the same tokens gives the same numbers on any host.
+
+Picking a device: `airt-cli device [NAME|none]` (the `device` request, at run time), `AIRT_DEVICE=NAME` for
+airtd (or `airt.device=NAME` on the AIRT-OS kernel command line), `AIRT_DEVICE_THREADS=N` (default: all of
+the device's cores, unrelated to airtd's own threads). The browser pages (unkernel `runner/`) have a
+device select: the terminal passes it to the image as `AIRT_DEVICE` (`?device=pi5`; a change reboots),
+the chat page sets it live and shows both speeds under each reply. airt-cli prints, after a chat:
+
+```
+[on pi5 (Raspberry Pi 5, 4 threads; estimate, not calibrated): prompt in 89 ms, 7 generated in 125 ms (56.0 tok/s)]
+```
+
+What it does not cover: only forward passes, not tokenizing, sampling, grammar masks or the cache
+bookkeeping between passes; `m3` and `i7-7567u` are calibrated, `pi5` and `orin-nano` are estimates from
+their specifications until step 5. The tokens/s divides the generated tokens by all generation passes,
+including the one that stores the end-of-reply token, as the measured `tokens_per_second` does
+(`examples/predict` counts one pass per token, all with logits).
+
+Validation (SmolLM2-135M Q8_0, the "capital of France" chat, 37 prompt tokens, 7 generated, `pi5`): native
+on the M3 (neon or dotprod, 4 threads) and under kwemu (1 thread) give the same `sim`, prompt 88.696 ms and
+generation 124.896 ms; `examples/predict --prompt=37 --pos=37` gives the same prompt speed (417.2 tok/s).
+On the M3 itself (`AIRT_DEVICE=m3`, 4 threads, dotprod, 96 generated tokens, three runs after a warm-up,
+load average about 3):
+
+| model | generation measured | simulated | difference | prompt measured | simulated | difference |
+|---|---|---|---|---|---|---|
+| SmolLM2-135M Q8_0 | 343-345 tok/s | 375.1 | +9% | 1379-1429 tok/s | 1640 | +15-19% |
+| Qwen3-0.6B Q8_0 | 84.4-86.8 | 86.8 | 0 to +3% | 387-402 | 408 | +2-5% |
+| Llama 3.2 1B Q4_K_M | 68.6-70.1 | 73.0 | +4-6% | 168-183 | 205 | +12-21% |
+
+SmolLM2's 9% is this sitting, not airtd: `examples/infer` ran it at 332-335 tok/s at the same time,
+against 383 in the calibration's sitting (`calibration/measurements.txt`).

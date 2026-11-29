@@ -53,6 +53,21 @@ airt-cli load /path/to/other.gguf                # another model (close open ses
 airt-cli help
 ```
 
+A simulated device: airtd can also report, after each chat, how long the same forward passes would take on
+another device (`crates/airt-engine/COST-MODEL.md`, step 6), predicted from the model's shape, not run:
+
+```
+airt-cli device                  # the current device and the presets (m3, i7-7567u, pi5, orin-nano)
+airt-cli device pi5              # then each chat prints one more line:
+# [on pi5 (Raspberry Pi 5, 4 threads; estimate, not calibrated): prompt in 89 ms, 7 generated in 125 ms (56.0 tok/s)]
+airt-cli device none             # stop
+```
+
+At boot it comes from `AIRT_DEVICE=NAME` in /init's environment (the browser terminal sets it that way), or
+from `airt.device=NAME` on the kernel command line, which wins; `AIRT_DEVICE_THREADS=N` sets the device's
+threads (default: all its cores). Only `m3` and `i7-7567u` are calibrated on the real machines; `pi5` and
+`orin-nano` are estimates from their specifications.
+
 `AIRT_MODELS="a.gguf"` packs other files instead. A packed model sits in RAM, so this suits small models;
 a large one needs a model disk, which the image does not have yet. To check the engine against llama.cpp on
 the Mac: `cargo run --release --no-default-features -p airt-engine --example infer -- MODEL.gguf "prompt"`.

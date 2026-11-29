@@ -72,6 +72,8 @@ pub struct Device {
     pub sync_us: f64,
     /// Where the numbers come from.
     pub source: &'static str,
+    /// Fitted to measured runs on the real device (else an estimate from its specification).
+    pub calibrated: bool,
 }
 
 /// The devices known so far.
@@ -97,6 +99,7 @@ pub fn presets() -> Vec<Device> {
                      by kwemu); mac_cost, batched, memory and sync fitted to the 6 dotprod runs in \
                      calibration/measurements.txt and Llama's 10 phase times (generation within 4.7%; with \
                      a model left out of the fit, 3.0% on average)",
+            calibrated: true,
         },
         Device {
             name: "i7-7567u",
@@ -117,6 +120,7 @@ pub fn presets() -> Vec<Device> {
             source: "fitted to the 9 avx2 runs and 45 phase times in calibration/measurements.txt, measured after the \
                      subnormal-scale fix (generation within 5.7%, 2.6% on average; a Q8_0 model left out of the \
                      fit within 6%); mac_cost is in instructions at the assumed ipc_matrix 3",
+            calibrated: true,
         },
         Device {
             name: "pi5",
@@ -136,6 +140,7 @@ pub fn presets() -> Vec<Device> {
             sync_us: 5.0,
             source: "the dotprod kernel's costs fitted on the M3; the rest estimated from the specification (A76: 4-wide, \
                      two 128-bit SIMD pipes); to calibrate on a Pi 5",
+            calibrated: false,
         },
         Device {
             name: "orin-nano",
@@ -155,6 +160,7 @@ pub fn presets() -> Vec<Device> {
             sync_us: 6.0,
             source: "the dotprod kernel's costs fitted on the M3; the rest estimated from the specification (A78: 4-wide, \
                      two 128-bit SIMD pipes); to calibrate on a Jetson",
+            calibrated: false,
         },
     ]
 }
@@ -347,6 +353,12 @@ mod tests {
             assert!(d.mem_gbs <= d.peak_gbs, "{}", d.name);
             assert_eq!(preset(d.name).unwrap().name, d.name);
         }
+    }
+
+    #[test]
+    fn calibrated_presets() {
+        let calibrated: Vec<_> = presets().into_iter().filter(|d| d.calibrated).map(|d| d.name).collect();
+        assert_eq!(calibrated, ["m3", "i7-7567u"]);
     }
 
     #[test]

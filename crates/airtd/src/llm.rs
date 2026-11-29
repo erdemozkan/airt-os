@@ -8,6 +8,7 @@
 //! shares every block; the first token it adds to a shared, partly filled
 //! tail block copies that block.
 
+use airt_engine::device::{pass_seconds, Device};
 use airt_engine::infer::{Engine, KvStore, Logits};
 use airt_engine::grammar::{GrammarMatcher, TokenTable};
 use airt_engine::json::Json;
@@ -42,6 +43,16 @@ impl Llm {
     }
 }
 
+/// A simulated device: every forward pass adds the time it would take there
+/// (`airt_engine::device::pass_seconds`, from the model's shape and the
+/// pass's position, tokens and logits; not tokenizing or sampling).
+#[derive(Clone)]
+pub struct Sim {
+    pub dev: Device,
+    /// Threads the device runs the engine on (not this machine's).
+    pub threads: usize,
+}
+
 pub struct Llm {
     pub model: Model,
     pub tok: Tokenizer,
@@ -52,6 +63,9 @@ pub struct Llm {
     default_system: Option<String>,
     /// Every token's bytes for grammars, built the first time one is used.
     table: Option<Arc<TokenTable>>,
+    /// The simulated device, if any, and the seconds of every pass run on it so far.
+    pub sim: Option<Sim>,
+    pub sim_seconds: f64,
 }
 
 /// How a chat turn is written for the model, from the markers its tokenizer has.
@@ -133,7 +147,7 @@ impl Llm {
         };
         let default_system = tok.chat_template.as_deref().and_then(template_system);
         let engine = Engine::new(&model);
-        Ok(Self { model, tok, engine, stop, format, default_system, table: None })
+        Ok(Self { model, tok, engine, stop, format, default_system, table: None, sim: None, sim_seconds: 0.0 })
     }
 
     /// Bytes of one cache block holding `tokens_per_block` tokens.
@@ -227,17 +241,11 @@ impl Llm {
     }
 
     fn forward(&mut self, kv: &mut PagedKvPool, chain: &Chain, token: TokenId, pos: usize, want_logits: bool) {
-        let mut store = PoolKv {
-            tokens_per_block: kv.config().tokens_per_block,
-            pool: kv,
-            blocks: &chain.blocks,
-            n_layer: self.model.cfg.n_layer,
-            slot_bytes: self.model.kv.slot_bytes(),
-        };
-        self.engine.forward(&self.model, &mut store, token, pos, want_logits);
+        self.forward_batch(kv, chain, &[token], pos, want_logits);
     }
 
     /// `tokens` at `pos ..` together; their positions must be in `chain`'s blocks.
+    /// Every forward pass of the daemon runs here (and is counted on the simulated device).
     fn forward_batch(&mut self, kv: &mut PagedKvPool, chain: &Chain, tokens: &[TokenId], pos: usize, want_logits: bool) {
         let mut store = PoolKv {
             tokens_per_block: kv.config().tokens_per_block,
@@ -248,6 +256,17 @@ impl Llm {
         };
         let want = if want_logits { Logits::Last } else { Logits::None };
         self.engine.forward_batch(&self.model, &mut store, tokens, pos, want);
+        if self.sim.is_some() {
+            self.count_sim(pos, tokens.len(), want);
+        }
+    }
+
+    /// Add one pass's time on the simulated device (out of line: kept off the pass's own code).
+    #[inline(never)]
+    fn count_sim(&mut self, pos: usize, n: usize, want: Logits) {
+        if let Some(sim) = &self.sim {
+            self.sim_seconds += pass_seconds(&self.model, &sim.dev, sim.threads, pos, n, want);
+        }
     }
 
     /// Append `new` to a pinned chain. Whole blocks that another session already

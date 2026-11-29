@@ -63,6 +63,8 @@ pub struct Device {
     pub smt_gain: f64,
     /// Memory bandwidth all threads reach together (GB/s, 1e9 bytes).
     pub mem_gbs: f64,
+    /// The memory's specified peak bandwidth (GB/s): an upper bound for `mem_gbs`.
+    pub peak_gbs: f64,
     /// Memory bandwidth one hardware thread reaches alone (GB/s).
     pub core_gbs: f64,
     /// Handing work to the threads and waiting for the last one, per parallel
@@ -88,6 +90,7 @@ pub fn presets() -> Vec<Device> {
             batched: 0.530,
             smt_gain: 0.0,
             mem_gbs: 61.8,
+            peak_gbs: 100.0,
             core_gbs: 61.2,
             sync_us: 0.0,
             source: "ipc_matrix from SmolLM2 Q8_0 neon on one thread (27 G instructions/s, 1 per multiply-add counted \
@@ -104,15 +107,16 @@ pub fn presets() -> Vec<Device> {
             kernel: Kernel::Avx2,
             ipc_matrix: 3.0,
             ipc_float: 2.5,
-            mac_cost: [0.990, 1.187, 2.777],
-            batched: 0.508,
-            smt_gain: 0.246,
-            mem_gbs: 23.9,
-            core_gbs: 10.8,
-            sync_us: 4.6,
-            source: "fitted to the 9 avx2 runs and 45 phase times in calibration/measurements.txt (generation within \
-                     6.6%, 3.1% on average; with a model left out of the fit 9.5% on average, worst 27% with \
-                     hyper-threads); mac_cost is in instructions at the assumed ipc_matrix 3",
+            mac_cost: [1.305, 1.111, 1.027],
+            batched: 0.464,
+            smt_gain: 0.123,
+            mem_gbs: 21.0,
+            peak_gbs: 34.1,
+            core_gbs: 20.5,
+            sync_us: 5.8,
+            source: "fitted to the 9 avx2 runs and 45 phase times in calibration/measurements.txt, measured after the \
+                     subnormal-scale fix (generation within 5.7%, 2.6% on average; a Q8_0 model left out of the \
+                     fit within 6%); mac_cost is in instructions at the assumed ipc_matrix 3",
         },
         Device {
             name: "pi5",
@@ -127,6 +131,7 @@ pub fn presets() -> Vec<Device> {
             batched: 0.530,
             smt_gain: 0.0,
             mem_gbs: 10.0,
+            peak_gbs: 17.1,
             core_gbs: 6.0,
             sync_us: 5.0,
             source: "the dotprod kernel's costs fitted on the M3; the rest estimated from the specification (A76: 4-wide, \
@@ -145,6 +150,7 @@ pub fn presets() -> Vec<Device> {
             batched: 0.530,
             smt_gain: 0.0,
             mem_gbs: 45.0,
+            peak_gbs: 68.0,
             core_gbs: 12.0,
             sync_us: 6.0,
             source: "the dotprod kernel's costs fitted on the M3; the rest estimated from the specification (A78: 4-wide, \
@@ -338,6 +344,7 @@ mod tests {
         for d in presets() {
             assert!(d.cores > 0 && d.smt > 0 && d.ghz > 0.0 && d.ipc_matrix > 0.0 && d.ipc_float > 0.0 && d.mem_gbs > 0.0 && d.core_gbs > 0.0, "{}", d.name);
             assert!(d.mac_cost.iter().all(|&c| c > 0.0) && d.batched > 0.0, "{}", d.name);
+            assert!(d.mem_gbs <= d.peak_gbs, "{}", d.name);
             assert_eq!(preset(d.name).unwrap().name, d.name);
         }
     }

@@ -121,7 +121,9 @@ fn fit(models: &HashMap<String, Model>, start: &Device, runs: &[&Run], phases: &
                 let p = params(&mut t, &formats)[i].1;
                 // SAFETY: p points into t, alive here.
                 unsafe { *p *= f };
-                if t.smt_gain > 1.0 {
+                // A core's second thread adds at most a core; the threads
+                // together read at most the memory's peak.
+                if t.smt_gain > 1.0 || t.mem_gbs > t.peak_gbs {
                     continue;
                 }
                 let l = loss(models, &t, &own, &own_phases);

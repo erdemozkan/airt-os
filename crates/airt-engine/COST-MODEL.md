@@ -132,10 +132,12 @@ runs come out within 11% but Llama's formats 24-29% too fast.
 | device | generation, fitted | a model left out of the fit, checked on it |
 |---|---|---|
 | m3 (dotprod; 6 runs, 10 phase times) | within 4.7% | 3.0% on average, worst 6.6% |
-| i7-7567u (avx2; 9 runs, 45 phase times) | within 6.6%, 3.1% on average | 9.5% on average, worst 27% (hyper-threads) |
+| i7-7567u (avx2; 9 runs, 45 phase times) | within 5.7%, 2.6% on average | SmolLM2 and Qwen3 within 6% |
 
-(The i7's runs and fit predate the subnormal-scale fix below, which makes its Q6_K cost far lower: its
-Llama runs and `mac_cost` for Q6_K need measuring and fitting again.)
+(The i7 was measured again after the subnormal-scale fix below, in one sitting: the fit gives about
+21 GB/s for the threads together and for one thread, 12% of a core from a second hardware thread, and
+Q6_K now about as costly as Q4_K, as the kernel benchmark showed. Its total memory bandwidth is held
+under the specified peak, `peak_gbs`, which the data alone did not bound.)
 
 Leaving Llama out is not a full test on either machine: only Llama has Q4_K and Q6_K weights, so their
 costs cannot come from the other models. Short prompts (about 20 tokens) are predicted less well (up to
@@ -151,7 +153,7 @@ only ever slows a run. Generation tokens/s there, with this change's AVX2 code:
 |---|---|---|---|
 | SmolLM2-135M Q8_0 | 68.7 | 128.0 | 131.9 |
 | Qwen3-0.6B Q8_0 | 16.9 | 30.5 | 34.8 |
-| Llama 3.2 1B Q4_K_M | 5.6 (was 4.8); 8.4 with the subnormal fix below | 10.6 (was 9.4); 14.9 with the fix | 14.7 (was 13.0) |
+| Llama 3.2 1B Q4_K_M | 5.6 (was 4.8); 9.0 with the subnormal fix below | 10.6 (was 9.4); 17.5 with the fix | 14.7 (was 13.0); 19.7 with the fix |
 
 What it showed about the machine and the engine:
 

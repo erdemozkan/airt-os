@@ -18,21 +18,6 @@ m3 Llama-3.2-1B-Instruct-Q4_K_M neon 4 21 96.1 64 58.0
 m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 21 62.5 64 23.2
 m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 21 191.4 64 76.0
 #
-# i7-7567u: 2017 MacBook Pro, macOS 13.7.8, native (x86_64-apple-darwin), AC power, no VM running,
-# no thermal limit, 2026-11-29, with the faster AVX2 Q4_K/Q6_K code. 4 threads = both cores'
-# hyper-threads. The user's apps stayed open (load average 3-5), which slows the Q8_0 models by up to
-# a third from one sitting to the next; these are the fastest sitting's runs (background load only
-# ever slows a run down). Llama stayed within 1% between sittings.
-i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 21 207.9 64 68.7
-i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 21 350.7 64 128.0
-i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 21 327.9 64 131.9
-i7-7567u Qwen3-0.6B-Q8_0 avx2 1 20 53.5 64 16.9
-i7-7567u Qwen3-0.6B-Q8_0 avx2 2 20 96.3 64 30.5
-i7-7567u Qwen3-0.6B-Q8_0 avx2 4 20 97.6 64 34.8
-i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 21 16.5 64 5.6
-i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 21 31.6 64 10.6
-i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 21 38.0 64 14.7
-#
 # Phase lines: one phase's milliseconds per generated token (from `infer --profile`), which separate
 # costs whole runs cannot (Q4_K in "ffn gate + up", Q6_K in "logits" of a Q4_K_M model).
 # phase device model kernel threads prompt_tokens generated phase ms_per_token
@@ -46,48 +31,63 @@ phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 21 64 attention_output 0.664
 phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 21 64 ffn_gate_+_up 4.817
 phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 21 64 ffn_down 2.945
 phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 21 64 logits 3.258
-phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 21 64 qkv_projections 1.724
-phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 21 64 attention_output 1.034
-phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 21 64 ffn_gate_+_up 5.366
-phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 21 64 ffn_down 2.618
-phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 21 64 logits 2.808
-phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 21 64 qkv_projections 0.931
-phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 21 64 attention_output 0.559
-phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 21 64 ffn_gate_+_up 2.708
-phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 21 64 ffn_down 1.398
-phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 21 64 logits 1.413
-phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 21 64 qkv_projections 0.925
-phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 21 64 attention_output 0.586
-phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 21 64 ffn_gate_+_up 2.463
-phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 21 64 ffn_down 1.348
-phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 21 64 logits 1.246
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 20 64 qkv_projections 11.354
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 20 64 attention_output 5.481
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 20 64 ffn_gate_+_up 16.902
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 20 64 ffn_down 8.252
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 20 64 logits 14.921
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 20 64 qkv_projections 6.181
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 20 64 attention_output 3.043
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 20 64 ffn_gate_+_up 9.087
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 20 64 ffn_down 4.564
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 20 64 logits 7.968
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 20 64 qkv_projections 5.236
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 20 64 attention_output 2.681
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 20 64 ffn_gate_+_up 7.741
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 20 64 ffn_down 3.967
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 20 64 logits 6.687
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 21 64 qkv_projections 11.212
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 21 64 attention_output 6.994
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 21 64 ffn_gate_+_up 47.777
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 21 64 ffn_down 46.204
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 21 64 logits 67.93
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 21 64 qkv_projections 6.324
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 21 64 attention_output 3.739
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 21 64 ffn_gate_+_up 25.196
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 21 64 ffn_down 24.006
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 21 64 logits 34.89
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 21 64 qkv_projections 4.819
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 21 64 attention_output 3.128
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 21 64 ffn_gate_+_up 21.031
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 21 64 ffn_down 16.315
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 21 64 logits 21.475
+#
+# i7-7567u: 2017 MacBook Pro, macOS 13.7.8, native (x86_64-apple-darwin), AC power, no VM running,
+# no thermal limit, 2026-11-29, with the subnormal-scale fix (9da1b96). One sitting, the fastest of
+# 3 runs per setting (runs within 3% of each other). 4 threads = both cores' hyper-threads. The
+# owner's apps stayed open (load average about 3): the Q8_0 models ran 10-17% slower than in the
+# fastest earlier sitting with the same code, so this machine's speed itself moves that much.
+i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 21 192.6 64 60.5
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 21 64 qkv_projections 1.958
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 21 64 attention_output 1.177
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 21 64 ffn_gate_+_up 6.132
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 21 64 ffn_down 3.105
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 21 64 logits 3.241
+i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 21 331.5 64 106.6
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 21 64 qkv_projections 1.141
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 21 64 attention_output 0.705
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 21 64 ffn_gate_+_up 3.317
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 21 64 ffn_down 1.714
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 21 64 logits 1.712
+i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 21 260.6 64 118.0
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 21 64 qkv_projections 1.023
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 21 64 attention_output 0.615
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 21 64 ffn_gate_+_up 2.834
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 21 64 ffn_down 1.563
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 21 64 logits 1.488
+i7-7567u Qwen3-0.6B-Q8_0 avx2 1 20 51.2 64 14.7
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 20 64 qkv_projections 12.987
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 20 64 attention_output 6.498
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 20 64 ffn_gate_+_up 19.474
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 20 64 ffn_down 9.815
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 20 64 logits 17.130
+i7-7567u Qwen3-0.6B-Q8_0 avx2 2 20 93.3 64 27.8
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 20 64 qkv_projections 6.757
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 20 64 attention_output 3.422
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 20 64 ffn_gate_+_up 10.049
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 20 64 ffn_down 5.116
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 20 64 logits 8.750
+i7-7567u Qwen3-0.6B-Q8_0 avx2 4 20 96.7 64 30.5
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 20 64 qkv_projections 6.086
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 20 64 attention_output 3.039
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 20 64 ffn_gate_+_up 8.906
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 20 64 ffn_down 4.563
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 20 64 logits 7.834
+i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 21 18.8 64 9.0
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 21 64 qkv_projections 9.330
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 21 64 attention_output 6.202
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 21 64 ffn_gate_+_up 48.851
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 21 64 ffn_down 23.771
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 21 64 logits 22.881
+i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 21 35.7 64 17.5
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 21 64 qkv_projections 4.728
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 21 64 attention_output 3.176
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 21 64 ffn_gate_+_up 24.746
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 21 64 ffn_down 12.030
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 21 64 logits 11.624
+i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 21 41.0 64 19.7
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 21 64 qkv_projections 4.119
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 21 64 attention_output 2.724
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 21 64 ffn_gate_+_up 21.392
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 21 64 ffn_down 10.646
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 21 64 logits 10.389

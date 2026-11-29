@@ -770,6 +770,18 @@ mod avx2 {
             let mut s = 0f32;
             for sb in 0..x.d.len() / 8 {
                 let blk = r.add(210 * sb);
+                // Ask for the super-block 8 ahead (1680 bytes: the next row's
+                // first, at the end of a 2048-value row). Each block is read
+                // back and forth (ql, qh, scales, then ql again), which the
+                // Intel hardware prefetcher follows poorly: from memory, Q6_K
+                // ran at half the speed it reaches in cache, Q8_0 and Q4_K at
+                // three quarters. Prefetching past the end is harmless.
+                let ahead = blk.wrapping_add(210 * 8) as *const i8;
+                _mm_prefetch::<_MM_HINT_T0>(ahead);
+                _mm_prefetch::<_MM_HINT_T0>(ahead.wrapping_add(64));
+                _mm_prefetch::<_MM_HINT_T0>(ahead.wrapping_add(128));
+                _mm_prefetch::<_MM_HINT_T0>(ahead.wrapping_add(192));
+                _mm_prefetch::<_MM_HINT_T0>(ahead.wrapping_add(209));
                 let mut sum = 0f32;
                 for h in 0..2 {
                     let (ql, qh, sc) = (blk.add(64 * h), blk.add(128 + 32 * h), blk.add(192 + 8 * h) as *const i8);

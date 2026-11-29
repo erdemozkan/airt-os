@@ -134,6 +134,9 @@ runs come out within 11% but Llama's formats 24-29% too fast.
 | m3 (dotprod; 6 runs, 10 phase times) | within 4.7% | 3.0% on average, worst 6.6% |
 | i7-7567u (avx2; 9 runs, 45 phase times) | within 6.6%, 3.1% on average | 9.5% on average, worst 27% (hyper-threads) |
 
+(The i7's runs and fit predate the subnormal-scale fix below, which makes its Q6_K cost far lower: its
+Llama runs and `mac_cost` for Q6_K need measuring and fitting again.)
+
 Leaving Llama out is not a full test on either machine: only Llama has Q4_K and Q6_K weights, so their
 costs cannot come from the other models. Short prompts (about 20 tokens) are predicted less well (up to
 30% off) and also vary most between repeated runs.
@@ -148,7 +151,7 @@ only ever slows a run. Generation tokens/s there, with this change's AVX2 code:
 |---|---|---|---|
 | SmolLM2-135M Q8_0 | 68.7 | 128.0 | 131.9 |
 | Qwen3-0.6B Q8_0 | 16.9 | 30.5 | 34.8 |
-| Llama 3.2 1B Q4_K_M | 5.6 (was 4.8) | 10.6 (was 9.4) | 14.7 (was 13.0) |
+| Llama 3.2 1B Q4_K_M | 5.6 (was 4.8); 8.4 with the subnormal fix below | 10.6 (was 9.4); 14.9 with the fix | 14.7 (was 13.0) |
 
 What it showed about the machine and the engine:
 
@@ -161,9 +164,16 @@ What it showed about the machine and the engine:
   `avx2::k4_fast`, `avx2::q6_k_fast`): the same integers and the same float operations in the same order,
   so the same results to the bit (`avx2_fast_k_quants_match_the_shared_code_to_the_bit`), and Llama
   generates 13-17% faster, with the same tokens.
-- **Q6_K is still slow on this chip:** 2.8 times Q8_0's cost per multiply-add (on the M3, 1.6 times), at
-  about 0.8 instructions per cycle, which the code alone does not explain; the next thing to find out
-  is whether it stalls on memory or on the vector unit.
+- **Q6_K was slow because of subnormal block scales, not the kernel:** in cache, Q6_K reached 11.5 G
+  multiply-adds/s per thread (1.4 times Q8_0's cost, the M3's ratio), but in the model 3.9. Nearly
+  every Q6_K block scale of Llama 3.2 1B (its output projection, `ffn_down`, `attn_v`) is a subnormal
+  f16, and `quant::f16_scale` converted it by multiplying a subnormal f32 by 2^112, which on Intel
+  takes a microcode assist of over a hundred cycles, once per 256 values (`examples/kbench
+  --tiny-scales` shows it: 0.75 G multiply-adds/s for Q8_0 with such scales, 3.9 for Q6_K). It now
+  computes a subnormal scale as its integer fraction times 2^-24, with the same results to the bit.
+  Llama on the i7: 5.3 to 8.4 tok/s on one thread (+58%), 10.0 to 14.9 on two (+49%); the M3 is
+  unchanged (its cores do not slow down on subnormals). A software prefetch eight super-blocks ahead
+  in the AVX2 Q6_K kernel adds about 19% for Q6_K weights streamed from memory.
 - **A bug the AVX2 unit tests found (they had never run on an AVX2 machine before):** the Q8_0 kernel
   negated weights for its unsigned-by-signed products, and a weight of -128 has no negation in a byte.
   llama.cpp never writes -128 in Q8_0, so models were not affected; the kernel now negates the input

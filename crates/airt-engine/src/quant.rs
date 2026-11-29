@@ -102,14 +102,27 @@ impl fmt::Display for Kernel {
     }
 }
 
-/// An f16 bit pattern as f32, without branches: exact for every finite value
-/// (normal and subnormal). Infinities and NaNs come out as large finite
-/// numbers, which a block scale never is.
+/// An f16 bit pattern as f32: exact for every finite value (normal and
+/// subnormal), without arithmetic on subnormal floats. Infinities and NaNs
+/// come out as large finite numbers, which a block scale never is.
+///
+/// Subnormal f16 scales are common (every Q6_K block scale of Llama 3.2 1B's
+/// output projection is one), and Intel cores take a microcode assist, over a
+/// hundred cycles, for a multiplication with a subnormal operand: computed
+/// as f16 bits moved to f32's places times 2^112, such a scale made Q6_K
+/// three times slower there. So a subnormal one is its integer fraction
+/// times 2^-24 instead, both normal floats.
 #[inline(always)]
 pub fn f16_scale(h: u16) -> f32 {
-    // The f16 exponent and fraction, moved to f32's places, are the value
-    // divided by 2^112; one exact multiplication puts it back.
-    let mag = f32::from_bits(((h & 0x7fff) as u32) << 13) * f32::from_bits(0x7780_0000);
+    let a = (h & 0x7fff) as u32;
+    // Normal: the exponent and fraction, moved to f32's places, are the value
+    // divided by 2^112, one exact multiplication puts it back. The `max` keeps
+    // this operand normal when the branch below is compiled to a select that
+    // computes both sides.
+    let normal = f32::from_bits(a.max(0x0400) << 13) * f32::from_bits(0x7780_0000);
+    // Subnormal (or zero): fraction * 2^-24, exact (the fraction is below 2^10).
+    let subnormal = a as f32 * f32::from_bits(0x3380_0000);
+    let mag = if a < 0x0400 { subnormal } else { normal };
     f32::from_bits(mag.to_bits() | (((h & 0x8000) as u32) << 16))
 }
 

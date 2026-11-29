@@ -110,20 +110,36 @@ impl fmt::Display for Kernel {
 /// output projection is one), and Intel cores take a microcode assist, over a
 /// hundred cycles, for a multiplication with a subnormal operand: computed
 /// as f16 bits moved to f32's places times 2^112, such a scale made Q6_K
-/// three times slower there. So a subnormal one is its integer fraction
-/// times 2^-24 instead, both normal floats.
+/// three times slower there.
+///
+/// So there is no float arithmetic at all: the f32 bits are built with
+/// integer operations and one exact integer-to-float conversion, chosen with
+/// integer selects. An earlier version computed a subnormal scale as
+/// `fraction as f32 * 2^-24`; the compiler folds that into a fixed-point
+/// conversion (`ucvtf s0, w0, #24`), which kwemu's JIT does not translate
+/// (only the integer form), so every block of every matrix kernel called
+/// its interpreter and generation under kwemu ran at half speed. A
+/// leading-zero count instead of the conversion is compiled there as a
+/// scalar but not as a vector (`clz v.2s`), and the compiler vectorizes the
+/// two scales of a Q4_K block.
 #[inline(always)]
 pub fn f16_scale(h: u16) -> f32 {
     let a = (h & 0x7fff) as u32;
-    // Normal: the exponent and fraction, moved to f32's places, are the value
-    // divided by 2^112, one exact multiplication puts it back. The `max` keeps
-    // this operand normal when the branch below is compiled to a select that
-    // computes both sides.
-    let normal = f32::from_bits(a.max(0x0400) << 13) * f32::from_bits(0x7780_0000);
-    // Subnormal (or zero): fraction * 2^-24, exact (the fraction is below 2^10).
-    let subnormal = a as f32 * f32::from_bits(0x3380_0000);
-    let mag = if a < 0x0400 { subnormal } else { normal };
-    f32::from_bits(mag.to_bits() | (((h & 0x8000) as u32) << 16))
+    // Normal: the same fraction, the exponent rebiased from 15 to 127.
+    let normal = (a << 13) + (112 << 23);
+    // Subnormal: a * 2^-24 with a in 1..1024. `a as f32` is exact and normal,
+    // and dividing by 2^24 is subtracting 24 from its exponent field, which
+    // stays at least 127 - 24. Zero's bits are 0 and would wrap, hence its
+    // own case below.
+    let subnormal = (a as f32).to_bits().wrapping_sub(24 << 23);
+    let mag = if a >= 0x0400 {
+        normal
+    } else if a != 0 {
+        subnormal
+    } else {
+        0
+    };
+    f32::from_bits(mag | (((h & 0x8000) as u32) << 16))
 }
 
 /// f32 to the nearest f16 (ties to even), as bits.

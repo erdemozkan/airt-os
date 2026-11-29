@@ -174,7 +174,16 @@ What it showed about the machine and the engine:
   --tiny-scales` shows it: 0.75 G multiply-adds/s for Q8_0 with such scales, 3.9 for Q6_K). It now
   computes a subnormal scale as its integer fraction times 2^-24, with the same results to the bit.
   Llama on the i7: 5.3 to 8.4 tok/s on one thread (+58%), 10.0 to 14.9 on two (+49%); the M3 is
-  unchanged (its cores do not slow down on subnormals). A software prefetch eight super-blocks ahead
+  unchanged (its cores do not slow down on subnormals).
+  That first fix (`fraction as f32 * 2^-24`) halved generation under kwemu (SmolLM2 Q8_0, airtd: 7.3-7.4
+  to 3.4-3.5 tok/s): the compiler folds the multiplication into a fixed-point conversion, `ucvtf s, w,
+  #24`, which kwemu's JIT does not translate (it compiles only the integer form), so the hot loop
+  called the interpreter once per block. The conversion now has no float arithmetic at all: a normal
+  f16's bits are moved and rebiased, a subnormal one is `(fraction as f32).to_bits() - (24 << 23)` (an
+  exact integer-to-float conversion, then 24 off the exponent field), chosen with integer selects;
+  kwemu is back to 7.5-7.7 tok/s, the M3's kbench and tokens are unchanged. A leading-zero count would
+  also work as a scalar, but the compiler vectorizes the two scales of a Q4_K block and kwemu's JIT
+  does not compile the vector `clz`. A software prefetch eight super-blocks ahead
   in the AVX2 Q6_K kernel adds about 19% for Q6_K weights streamed from memory.
 - **A bug the AVX2 unit tests found (they had never run on an AVX2 machine before):** the Q8_0 kernel
   negated weights for its unsigned-by-signed products, and a weight of -128 has no negation in a byte.

@@ -26,6 +26,26 @@ case "$ARCH" in
     # screen (tty0) on a PC or in UTM's window, with the serial port as well.
     CONSOLES="console=ttyS0,115200 console=tty0"
     ;;
+esac
+
+# AIRT_SELFTEST=1: an image that checks itself at boot (CPU features, every
+# kernel with airt-quality, one chat) and powers off, with the serial port as
+# the main console so a headless VM's log holds the whole report.
+QUIET="quiet"
+if [ -n "${AIRT_SELFTEST:-}" ]; then
+  OUT_IMG="${OUT_IMG%.img}-selftest.img"
+  # The serial port the machine has goes last (an absent one there would leave
+  # /dev/console on the screen), and the kernel log is kept, from its first
+  # lines on (earlycon), so a hang shows where it stopped.
+  case "$ARCH" in
+    arm64|aarch64) CONSOLES="console=tty0 console=ttyS0,115200 console=ttyAMA0,115200 earlycon" ;;
+    *) CONSOLES="console=tty0 console=ttyS0,115200 earlycon=uart8250,io,0x3f8,115200" ;;
+  esac
+  CONSOLES="$CONSOLES airt.selftest"
+  QUIET=""
+fi
+case "$ARCH" in
+  *) ;;
   *)
     echo "Usage: $0 [arm64|amd64]"
     echo "  arm64 -> Native UTM VM image for 2024 M3 MacBook Air"
@@ -87,6 +107,25 @@ else
   echo "[2/4] Using cached $ISO_NAME"
 fi
 
+# Keyboard layouts for the console (busybox loadkmap's binary keymaps, from
+# Alpine's kbd-bkeymaps package; the same files serve every architecture).
+# AIRT_KEYMAP=tr (Turkish Q), tr-f, de, fr, gb, ... picks the one loaded at boot;
+# unset or "us" keeps the kernel's US layout. airt.keymap=NAME on the kernel
+# command line overrides it, and in the shell:
+#   zcat /usr/share/bkeymaps/de/de.bmap.gz | loadkmap
+KEYMAPS_APK="kbd-bkeymaps-2.6.4-r2.apk"
+KEYMAPS_SHA256="0a32fcbae3cecff61c4aeb265046dc3b485f0cfbb79b2fac7908dfdd12960a7e"
+KEYMAPS_PATH="$CACHE_DIR/bkeymaps/$KEYMAPS_APK"
+if [ ! -f "$KEYMAPS_PATH" ]; then
+  echo "[2/4] Downloading keyboard layouts ($KEYMAPS_APK)..."
+  mkdir -p "$CACHE_DIR/bkeymaps"
+  curl -fL --http1.1 --retry 3 "https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/main/x86_64/${KEYMAPS_APK}" \
+    -o "$KEYMAPS_PATH"
+fi
+echo "$KEYMAPS_SHA256  $KEYMAPS_PATH" | shasum -a 256 -c - >/dev/null \
+  || { echo "error: $KEYMAPS_PATH does not match its SHA-256" >&2; exit 1; }
+AIRT_KEYMAP="${AIRT_KEYMAP:-us}"
+
 # Extract kernel, GRUB EFI binary, and stock initramfs (for busybox) using macOS bsdtar
 tar -xf "$ISO_PATH" -C "$WORK_DIR/alpine" boot/vmlinuz-virt boot/initramfs-virt "efi/boot/${EFI_NAME}"
 
@@ -102,9 +141,38 @@ chmod +x "$WORK_DIR/initramfs/bin/busybox"
 cp "$WORK_DIR/stock_initrd/lib/${MUSL_LD}" "$WORK_DIR/initramfs/lib/${MUSL_LD}"
 chmod +x "$WORK_DIR/initramfs/lib/${MUSL_LD}"
 ln -sf "${MUSL_LD}" "$WORK_DIR/initramfs/lib/${MUSL_LIBC}"
-for cmd in sh mount mkdir ls cat echo clear sleep awk uname ps kill poweroff reboot; do
+for cmd in sh mount mkdir ls cat echo clear sleep awk uname ps kill poweroff reboot \
+           grep cut head tail cp mv rm setsid dmesg free loadkmap zcat gunzip; do
   ln -sf busybox "$WORK_DIR/initramfs/bin/$cmd"
 done
+
+# Keyboard layouts (see AIRT_KEYMAP above): every layout, about 0.7 MiB, and
+# the name of the one /init loads.
+tar -xf "$KEYMAPS_PATH" -C "$WORK_DIR/initramfs" usr/share/bkeymaps 2>/dev/null \
+  || tar -xf "$KEYMAPS_PATH" -C "$WORK_DIR/initramfs" usr/share/bkeymaps
+if [ "$AIRT_KEYMAP" != "us" ] && [ ! -f "$WORK_DIR/initramfs/usr/share/bkeymaps/${AIRT_KEYMAP%%-*}/${AIRT_KEYMAP}.bmap.gz" ]; then
+  echo "error: no keyboard layout '$AIRT_KEYMAP' (see the names in usr/share/bkeymaps of $KEYMAPS_APK)" >&2
+  exit 1
+fi
+mkdir -p "$WORK_DIR/initramfs/etc"
+echo "$AIRT_KEYMAP" > "$WORK_DIR/initramfs/etc/keymap"
+
+# Kernel modules for a screen and a keyboard (Alpine's kernel builds them as
+# modules): the firmware's framebuffer (simpledrm) shows the console on a
+# VM's or PC's screen, and the USB and virtio drivers bring in a keyboard. /init
+# loads them with busybox modprobe. Taken from Alpine's initramfs, which has
+# the ones a VM needs, with modules.dep so modprobe finds what each depends on.
+tar -xf "$WORK_DIR/alpine/boot/initramfs-virt" -C "$WORK_DIR/stock_initrd" lib/modules
+for mdir in "$WORK_DIR"/stock_initrd/lib/modules/*; do
+  kver="$(basename "$mdir")"
+  mkdir -p "$WORK_DIR/initramfs/lib/modules/$kver/kernel/drivers"
+  cp "$mdir"/modules.* "$WORK_DIR/initramfs/lib/modules/$kver/"
+  for sub in gpu video i2c usb hid virtio input; do
+    [ -d "$mdir/kernel/drivers/$sub" ] && cp -R "$mdir/kernel/drivers/$sub" "$WORK_DIR/initramfs/lib/modules/$kver/kernel/drivers/"
+  done
+done
+mkdir -p "$WORK_DIR/initramfs/sbin"
+ln -sf ../bin/busybox "$WORK_DIR/initramfs/sbin/modprobe"
 
 cp "target/${RUST_TARGET}/release/airtd" "$WORK_DIR/initramfs/usr/bin/airtd"
 cp "target/${RUST_TARGET}/release/airt-cli" "$WORK_DIR/initramfs/usr/bin/airt-cli"
@@ -132,7 +200,7 @@ set default=0
 set timeout=2
 
 menuentry "AIRT-OS v0.1.0 (AI Runtime Appliance)" {
-    linux /boot/vmlinuz $CONSOLES quiet
+    linux /boot/vmlinuz $CONSOLES $QUIET
     initrd /boot/initramfs.cpio.gz
 }
 EOF

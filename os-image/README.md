@@ -119,6 +119,16 @@ airt-cli chat What is the capital of France?           # an answer, and its toke
 `airt-quality` is in every image: on any machine it checks the kernels that CPU runs (about a minute for
 the test model on a PC; much longer on unkernel, which runs the float reference slowly).
 
+The console shows on the VM's window through the firmware's framebuffer (Alpine's `simpledrm` module), and
+USB, virtio and PS/2 keyboards work. The keyboard layout is US unless the image is built with another one:
+`AIRT_KEYMAP=tr ./os-image/build-image.sh amd64` (Turkish Q; `tr-f`, `de`, `fr`, `gb`, ... are the names in
+Alpine's `kbd-bkeymaps`, which the build downloads once, SHA-256 pinned). `airt.keymap=NAME` on the kernel
+command line picks one at boot, and `zcat /usr/share/bkeymaps/de/de.bmap.gz | loadkmap` changes it in the shell.
+
+Headless check: `AIRT_SELFTEST=1 ./os-image/build-image.sh amd64` gives `dist/airt-os-x86_64-selftest.img`,
+which prints the CPU's features, runs `airt-quality` and one chat on the serial port, and powers off. On the
+2017 MacBook Pro (i7-7567U, UTM with HVF, 4 vCPUs): scalar and avx2 both PASS, and the chat writes 27 tokens/s.
+
 ## Booting via USB (2017 Intel MacBook Pro)
 1. Flash `dist/airt-os-x86_64.img` to a USB stick using **BalenaEtcher** or `sudo dd if=dist/airt-os-x86_64.img of=/dev/rdiskX bs=4m status=progress`.
 2. Plug into the 2017 MacBook Pro, power on while holding **`Option (⌥)`**, and pick **EFI Boot**.

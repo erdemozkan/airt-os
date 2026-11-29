@@ -9,6 +9,15 @@ mkdir -p /tmp /run /var/lib/airt
 mount -t tmpfs tmpfs /tmp
 mount -t tmpfs tmpfs /run
 
+# The screen and the keyboard: the firmware's framebuffer as the console's
+# screen, and USB/virtio keyboards. Each is skipped where the machine (or
+# unkernel, which has no modules) lacks it.
+if [ -d "/lib/modules/$(uname -r)" ]; then
+    for mod in simpledrm xhci_pci usbhid hid_generic virtio_input; do
+        /sbin/modprobe "$mod" 2>/dev/null || echo "[init] driver $mod: could not load"
+    done
+fi
+
 clear 2>/dev/null || true
 echo "============================================================"
 echo "   AIRT-OS v0.1.0  |  Minimal AI Runtime Appliance (PID 1)  "
@@ -16,6 +25,21 @@ echo "============================================================"
 echo "  Kernel : $(uname -srm)"
 echo "  Memory : $(awk '/MemTotal/ {printf "%.0f MiB", $2/1024}' /proc/meminfo)"
 echo "------------------------------------------------------------"
+
+# The keyboard layout: /etc/keymap (AIRT_KEYMAP when the image was built), or
+# airt.keymap=NAME on the kernel command line. "us" is the kernel's own.
+KEYMAP="$(cat /etc/keymap 2>/dev/null)"
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in airt.keymap=*) KEYMAP="${arg#airt.keymap=}" ;; esac
+done
+if [ -n "$KEYMAP" ] && [ "$KEYMAP" != "us" ]; then
+    KMAP="/usr/share/bkeymaps/${KEYMAP%%-*}/${KEYMAP}.bmap.gz"
+    if [ -f "$KMAP" ] && zcat "$KMAP" | loadkmap 2>/dev/null; then
+        echo "  Keymap : $KEYMAP"
+    else
+        echo "  Keymap : $KEYMAP not loaded, keeping us"
+    fi
+fi
 
 # Start the AI Runtime Daemon (airtd)
 export AIRT_SOCKET=/run/airtd.sock
@@ -49,6 +73,11 @@ else
     echo "[init] Warning: airtd socket did not appear yet."
 fi
 
+# The keyboards (and other input devices) the kernel found, by name.
+if [ -r /proc/bus/input/devices ]; then
+    echo "[init] Input  : $(grep '^N: Name=' /proc/bus/input/devices | cut -d'"' -f2 | awk 'NR>1{printf ", "}{printf "%s", $0}')"
+fi
+
 echo ""
 echo "Try commands:"
 if [ -n "${AIRT_MODEL:-}" ]; then
@@ -67,6 +96,22 @@ else
 fi
 echo ""
 
+# airt.selftest on the kernel command line (AIRT_SELFTEST=1 build-image.sh):
+# check this machine and power off, for headless test runs.
+if grep -q 'airt.selftest' /proc/cmdline; then
+    echo "=== AIRT SELFTEST ==="
+    echo "arch: $(uname -m), cpus: $(grep -c '^processor' /proc/cpuinfo)"
+    echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
+    for f in avx2 fma asimddp; do
+        if grep -q -w "$f" /proc/cpuinfo; then echo "feature $f: yes"; else echo "feature $f: no"; fi
+    done
+    for m in /models/*.gguf; do /usr/bin/airt-quality "$m"; done
+    echo "--- chat"
+    /usr/bin/airt-cli chat --max 12 What is the capital of France?
+    echo "=== AIRT SELFTEST DONE ==="
+    /bin/busybox poweroff -f
+fi
+
 # The interactive shell, on the console's own device (hvc0 on unkernel, ttyAMA0
 # or ttyS0 in a VM) and in a session of its own with that device as its
 # controlling terminal: then Ctrl-C, Ctrl-Z, fg and bg work. (/dev/console
@@ -75,6 +120,7 @@ echo ""
 TTY="$(cat /sys/class/tty/console/active 2>/dev/null)"
 TTY="/dev/${TTY##* }"
 [ -c "$TTY" ] || TTY=/dev/console
+echo "[init] Shell  : $TTY (consoles: $(cat /sys/class/tty/console/active 2>/dev/null))"
 while true; do
     /bin/busybox setsid -c /bin/sh <"$TTY" >"$TTY" 2>&1
     echo "[init] shell exited; starting a new one" >"$TTY"

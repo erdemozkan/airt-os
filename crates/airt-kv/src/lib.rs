@@ -360,6 +360,26 @@ impl PagedKvPool {
         }
     }
 
+    /// The RAM slot that holds a block (`None` if it is swapped out or unknown), for
+    /// `ram_slot_bytes`. A block keeps its slot until the pool is changed, so a caller that
+    /// holds the pool across many reads of pinned blocks can look each block up once.
+    pub fn ram_slot_of(&self, id: BlockId) -> Option<usize> {
+        match self.blocks.get(&id)?.tier {
+            BlockTier::Ram(slot) => Some(slot),
+            BlockTier::Ssd(_) => None,
+        }
+    }
+
+    /// The bytes in a RAM slot from `ram_slot_of` (panics if the slot is empty).
+    pub fn ram_slot_bytes(&self, slot: usize) -> &[u8] {
+        self.ram_slots[slot].as_deref().expect("an empty RAM slot")
+    }
+
+    /// Mutable bytes in a RAM slot from `ram_slot_of`. Call `ensure_writable` on the block first if it may be shared.
+    pub fn ram_slot_bytes_mut(&mut self, slot: usize) -> &mut [u8] {
+        self.ram_slots[slot].as_deref_mut().expect("an empty RAM slot")
+    }
+
     /// Whether some block is already registered under this prefix hash.
     pub fn has_prefix(&self, prefix_hash: u64) -> bool {
         self.prefix_index.contains_key(&prefix_hash)
@@ -476,5 +496,20 @@ mod tests {
         assert_ne!(private, b1);
         assert_eq!(pool.block_meta(b1).unwrap().ref_count, 2);
         assert_eq!(pool.block_meta(private).unwrap().ref_count, 1);
+    }
+
+    #[test]
+    fn ram_slots_hold_a_blocks_bytes_until_it_is_evicted() {
+        let mut pool = test_pool("ram_slots", 2);
+        let b1 = pool.alloc_block(Some(&[0x11; 64])).unwrap();
+        let slot = pool.ram_slot_of(b1).unwrap();
+        assert_eq!(pool.ram_slot_bytes(slot), &[0x11; 64]);
+        pool.ram_slot_bytes_mut(slot)[0] = 0x22;
+        assert_eq!(pool.block_bytes(b1).unwrap()[0], 0x22);
+        // Two more blocks evict b1: it has no RAM slot any more.
+        pool.alloc_block(None).unwrap();
+        pool.alloc_block(None).unwrap();
+        assert_eq!(pool.ram_slot_of(b1), None);
+        assert_eq!(pool.ram_slot_of(9999), None);
     }
 }

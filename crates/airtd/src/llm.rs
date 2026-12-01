@@ -85,30 +85,38 @@ pub enum ChatFormat {
 /// then do not depend on the guest's time.
 const LLAMA3_DATE: &str = "26 Jul 2024";
 
-/// The cache blocks of one chain as the engine's key/value store.
+/// The cache blocks of one chain as the engine's key/value store, for one pass.
 struct PoolKv<'a> {
     pool: &'a mut PagedKvPool,
-    blocks: &'a [BlockId],
+    /// The RAM slot of each of the chain's blocks, looked up once: the store holds the
+    /// pool for the whole pass and the blocks are pinned, so none of them moves. (A map
+    /// lookup on every read made attention 30-70% slower.)
+    ram_slots: Vec<usize>,
     tokens_per_block: usize,
     n_layer: usize,
     slot_bytes: usize,
 }
 
-impl PoolKv<'_> {
-    fn place(&self, layer: usize, pos: usize) -> (BlockId, std::ops::Range<usize>) {
+impl<'a> PoolKv<'a> {
+    fn new(pool: &'a mut PagedKvPool, blocks: &[BlockId], n_layer: usize, slot_bytes: usize) -> Self {
+        let ram_slots = blocks.iter().map(|&id| pool.ram_slot_of(id).expect("a pinned cache block left RAM")).collect();
+        Self { tokens_per_block: pool.config().tokens_per_block, pool, ram_slots, n_layer, slot_bytes }
+    }
+
+    fn place(&self, layer: usize, pos: usize) -> (usize, std::ops::Range<usize>) {
         let start = ((pos % self.tokens_per_block) * self.n_layer + layer) * self.slot_bytes;
-        (self.blocks[pos / self.tokens_per_block], start..start + self.slot_bytes)
+        (self.ram_slots[pos / self.tokens_per_block], start..start + self.slot_bytes)
     }
 }
 
 impl KvStore for PoolKv<'_> {
     fn slot(&self, layer: usize, pos: usize) -> &[u8] {
-        let (id, range) = self.place(layer, pos);
-        &self.pool.block_bytes(id).expect("a pinned cache block left RAM")[range]
+        let (slot, range) = self.place(layer, pos);
+        &self.pool.ram_slot_bytes(slot)[range]
     }
     fn slot_mut(&mut self, layer: usize, pos: usize) -> &mut [u8] {
-        let (id, range) = self.place(layer, pos);
-        &mut self.pool.block_bytes_mut(id).expect("a pinned cache block left RAM")[range]
+        let (slot, range) = self.place(layer, pos);
+        &mut self.pool.ram_slot_bytes_mut(slot)[range]
     }
 }
 
@@ -247,13 +255,7 @@ impl Llm {
     /// `tokens` at `pos ..` together; their positions must be in `chain`'s blocks.
     /// Every forward pass of the daemon runs here (and is counted on the simulated device).
     fn forward_batch(&mut self, kv: &mut PagedKvPool, chain: &Chain, tokens: &[TokenId], pos: usize, want_logits: bool) {
-        let mut store = PoolKv {
-            tokens_per_block: kv.config().tokens_per_block,
-            pool: kv,
-            blocks: &chain.blocks,
-            n_layer: self.model.cfg.n_layer,
-            slot_bytes: self.model.kv.slot_bytes(),
-        };
+        let mut store = PoolKv::new(kv, &chain.blocks, self.model.cfg.n_layer, self.model.kv.slot_bytes());
         let want = if want_logits { Logits::Last } else { Logits::None };
         self.engine.forward_batch(&self.model, &mut store, tokens, pos, want);
         if self.sim.is_some() {

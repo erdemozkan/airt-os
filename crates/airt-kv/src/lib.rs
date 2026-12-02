@@ -371,11 +371,13 @@ impl PagedKvPool {
     }
 
     /// The bytes in a RAM slot from `ram_slot_of` (panics if the slot is empty).
+    #[inline]
     pub fn ram_slot_bytes(&self, slot: usize) -> &[u8] {
         self.ram_slots[slot].as_deref().expect("an empty RAM slot")
     }
 
     /// Mutable bytes in a RAM slot from `ram_slot_of`. Call `ensure_writable` on the block first if it may be shared.
+    #[inline]
     pub fn ram_slot_bytes_mut(&mut self, slot: usize) -> &mut [u8] {
         self.ram_slots[slot].as_deref_mut().expect("an empty RAM slot")
     }

@@ -93,6 +93,10 @@ struct PoolKv<'a> {
     /// lookup on every read made attention 30-70% slower.)
     ram_slots: Vec<usize>,
     tokens_per_block: usize,
+    /// log2 of `tokens_per_block` when it is a power of two (airtd's 16): a slot's block and
+    /// place in it by shift and mask. Attention reads one slot per query head and position,
+    /// and a run-time division per read cost the 2017 MacBook Pro's i7 about 5-7 ns each.
+    block_shift: Option<u32>,
     n_layer: usize,
     slot_bytes: usize,
 }
@@ -100,12 +104,24 @@ struct PoolKv<'a> {
 impl<'a> PoolKv<'a> {
     fn new(pool: &'a mut PagedKvPool, blocks: &[BlockId], n_layer: usize, slot_bytes: usize) -> Self {
         let ram_slots = blocks.iter().map(|&id| pool.ram_slot_of(id).expect("a pinned cache block left RAM")).collect();
-        Self { tokens_per_block: pool.config().tokens_per_block, pool, ram_slots, n_layer, slot_bytes }
+        let tokens_per_block = pool.config().tokens_per_block;
+        let block_shift = tokens_per_block.is_power_of_two().then(|| tokens_per_block.trailing_zeros());
+        Self { tokens_per_block, block_shift, pool, ram_slots, n_layer, slot_bytes }
+    }
+
+    /// The block of position `pos` and its place in that block.
+    #[inline]
+    fn block_of(&self, pos: usize) -> (usize, usize) {
+        match self.block_shift {
+            Some(shift) => (pos >> shift, pos & (self.tokens_per_block - 1)),
+            None => (pos / self.tokens_per_block, pos % self.tokens_per_block),
+        }
     }
 
     fn place(&self, layer: usize, pos: usize) -> (usize, std::ops::Range<usize>) {
-        let start = ((pos % self.tokens_per_block) * self.n_layer + layer) * self.slot_bytes;
-        (self.ram_slots[pos / self.tokens_per_block], start..start + self.slot_bytes)
+        let (block, in_block) = self.block_of(pos);
+        let start = (in_block * self.n_layer + layer) * self.slot_bytes;
+        (self.ram_slots[block], start..start + self.slot_bytes)
     }
 }
 
@@ -433,6 +449,28 @@ impl Llm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slots_place_is_the_same_by_shift_or_by_division() {
+        use airt_kv::KvConfig;
+        for tpb in [16usize, 12, 1, 8, 5] {
+            let swap = std::env::temp_dir().join(format!("airtd-place-{tpb}-{}", std::process::id()));
+            let mut pool = PagedKvPool::new(KvConfig { tokens_per_block: tpb, block_bytes: tpb * 3 * 8, max_ram_blocks: 8, swap_path: swap }).unwrap();
+            let blocks: Vec<BlockId> = (0..5).map(|_| pool.alloc_block(None).unwrap()).collect();
+            let kv = PoolKv::new(&mut pool, &blocks, 3, 8);
+            assert_eq!(kv.block_shift.is_some(), tpb.is_power_of_two());
+            let mut seen = std::collections::HashSet::new();
+            for pos in 0..5 * tpb {
+                for layer in 0..3 {
+                    let (slot, range) = kv.place(layer, pos);
+                    assert_eq!(slot, kv.ram_slots[pos / tpb], "tpb {tpb} pos {pos}");
+                    assert_eq!(range.start, ((pos % tpb) * 3 + layer) * 8, "tpb {tpb} pos {pos} layer {layer}");
+                    assert!(range.end <= tpb * 3 * 8);
+                    assert!(seen.insert((slot, range.start)), "two slots overlap");
+                }
+            }
+        }
+    }
 
     #[test]
     fn finds_a_templates_default_system_prompt() {

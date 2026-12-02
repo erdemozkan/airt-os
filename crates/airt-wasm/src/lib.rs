@@ -36,50 +36,58 @@ use airt_engine::{Engine, Kernel, KvStore, Model, Sampler, Tokenizer};
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
 
-/// A key/value cache in one buffer, laid out as the engine's `VecKv` (slots
-/// of one token and one layer, in the model's cache format), that
-/// is grown before each forward pass with a fallible reservation, so that a
-/// conversation too long for the module's memory (4 GiB at most in wasm32)
-/// ends with an error instead of an abort.
+/// A key/value cache laid out as the engine's `VecKv` (layer-major: one buffer per layer, its
+/// positions one after another, each a slot in the model's cache format), grown before each
+/// forward pass with fallible reservations, so that a conversation too long for the module's
+/// memory (4 GiB at most in wasm32) ends with an error instead of an abort.
 struct FlatKv {
-    n_layer: usize,
     slot_bytes: usize,
-    data: Vec<u8>,
+    layers: Vec<Vec<u8>>,
 }
 
 impl FlatKv {
     fn new(model: &Model) -> Self {
         let n_layer = model.cfg.n_layer;
-        FlatKv { n_layer, slot_bytes: model.kv_bytes_per_token() / n_layer.max(1), data: Vec::new() }
+        FlatKv { slot_bytes: model.kv_bytes_per_token() / n_layer.max(1), layers: vec![Vec::new(); n_layer] }
     }
 
     /// Room for positions `0..=pos`.
     fn reserve_through(&mut self, pos: usize) -> Result<(), String> {
-        let need = (pos + 1) * self.n_layer * self.slot_bytes;
-        if need > self.data.len() {
-            let more = need - self.data.len();
-            // Doubling first (few copies), then just enough when doubling does not fit.
-            if self.data.try_reserve(more).is_err() {
-                self.data.try_reserve_exact(more).map_err(|_| format!("out of memory for the cache at {} tokens ({} MiB)", pos + 1, need >> 20))?;
+        let need = (pos + 1) * self.slot_bytes;
+        let total = need * self.layers.len();
+        for buf in &mut self.layers {
+            if need > buf.len() {
+                let more = need - buf.len();
+                // Doubling first (few copies), then just enough when doubling does not fit.
+                if buf.try_reserve(more).is_err() {
+                    buf.try_reserve_exact(more).map_err(|_| format!("out of memory for the cache at {} tokens ({} MiB)", pos + 1, total >> 20))?;
+                }
+                buf.resize(need, 0);
             }
-            self.data.resize(need, 0);
         }
         Ok(())
     }
 
-    fn range(&self, layer: usize, pos: usize) -> std::ops::Range<usize> {
-        let start = (pos * self.n_layer + layer) * self.slot_bytes;
+    fn range(&self, pos: usize) -> std::ops::Range<usize> {
+        let start = pos * self.slot_bytes;
         start..start + self.slot_bytes
+    }
+
+    /// Forget every position (the memory is kept).
+    fn clear(&mut self) {
+        for buf in &mut self.layers {
+            buf.clear();
+        }
     }
 }
 
 impl KvStore for FlatKv {
     fn slot(&self, layer: usize, pos: usize) -> &[u8] {
-        &self.data[self.range(layer, pos)]
+        &self.layers[layer][self.range(pos)]
     }
     fn slot_mut(&mut self, layer: usize, pos: usize) -> &mut [u8] {
-        let r = self.range(layer, pos);
-        &mut self.data[r]
+        let r = self.range(pos);
+        &mut self.layers[layer][r]
     }
 }
 
@@ -346,7 +354,7 @@ pub extern "C" fn airt_eos() -> i32 {
 #[no_mangle]
 pub extern "C" fn airt_reset() -> i32 {
     with_session(|s, _, _| {
-        s.kv.data.clear();
+        s.kv.clear();
         s.history.clear();
         s.have_logits = false;
         s.utf8 = Utf8Stream::default();
@@ -495,11 +503,14 @@ mod tests {
 
     #[test]
     fn the_cache_grows_to_the_position_asked_for() {
-        let mut kv = FlatKv { n_layer: 2, slot_bytes: 16, data: Vec::new() };
+        let mut kv = FlatKv { slot_bytes: 16, layers: vec![Vec::new(); 2] };
         kv.reserve_through(3).unwrap();
-        assert_eq!(kv.data.len(), 4 * 2 * 16);
+        assert!(kv.layers.iter().all(|l| l.len() == 4 * 16));
         kv.slot_mut(1, 3).fill(9);
         assert_eq!(kv.slot(1, 3), &[9; 16]);
-        assert_eq!(kv.range(1, 3), 112..128);
+        assert_eq!(kv.slot(0, 3), &[0; 16]);
+        assert_eq!(kv.range(3), 48..64);
+        kv.clear();
+        assert!(kv.layers.iter().all(Vec::is_empty));
     }
 }

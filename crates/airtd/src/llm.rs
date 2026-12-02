@@ -85,7 +85,10 @@ pub enum ChatFormat {
 /// then do not depend on the guest's time.
 const LLAMA3_DATE: &str = "26 Jul 2024";
 
-/// The cache blocks of one chain as the engine's key/value store, for one pass.
+/// The cache blocks of one chain as the engine's key/value store, for one pass. A block is
+/// layer-major: each layer's `tokens_per_block` slots one after another, then the next layer's
+/// (position-major order put one layer's positions `n_layer x slot` apart, 64 KiB for Llama 3.2
+/// 1B, a power of two that made them share cache sets: COST-MODEL.md).
 struct PoolKv<'a> {
     /// Held for the whole pass: nothing else can move, evict or replace a block's bytes while
     /// `bases` points into them. (Read only by the tests.)
@@ -144,7 +147,7 @@ impl<'a> PoolKv<'a> {
     #[cfg(test)]
     fn place(&self, layer: usize, pos: usize) -> (usize, std::ops::Range<usize>) {
         let (block, in_block) = self.block_of(pos);
-        let start = (in_block * self.n_layer + layer) * self.slot_bytes;
+        let start = (layer * self.tokens_per_block + in_block) * self.slot_bytes;
         (self.ram_slots[block], start..start + self.slot_bytes)
     }
 
@@ -155,7 +158,7 @@ impl<'a> PoolKv<'a> {
         assert!(layer < self.n_layer, "a cache layer out of range");
         let (block, in_block) = self.block_of(pos);
         // SAFETY: the offset ends within the block's buffer (see above).
-        unsafe { self.bases[block].add((in_block * self.n_layer + layer) * self.slot_bytes) }
+        unsafe { self.bases[block].add((layer * self.tokens_per_block + in_block) * self.slot_bytes) }
     }
 }
 
@@ -502,9 +505,10 @@ mod tests {
     #[test]
     fn a_slots_place_is_the_same_by_shift_or_by_division_and_reads_match_the_pool() {
         use airt_kv::KvConfig;
-        for tpb in [16usize, 12, 1, 8, 5] {
-            let swap = std::env::temp_dir().join(format!("airtd-place-{tpb}-{}", std::process::id()));
+        for (tpb, colour) in [16usize, 12, 1, 8, 5].into_iter().flat_map(|t| [(t, false), (t, true)]) {
+            let swap = std::env::temp_dir().join(format!("airtd-place-{tpb}-{colour}-{}", std::process::id()));
             let mut pool = PagedKvPool::new(KvConfig { tokens_per_block: tpb, block_bytes: tpb * 3 * 8, max_ram_blocks: 8, swap_path: swap }).unwrap();
+            pool.set_colouring(colour);
             let blocks: Vec<BlockId> = (0..5).map(|_| pool.alloc_block(None).unwrap()).collect();
             // Every byte of every block different, so a read from the wrong place shows.
             for (b, &id) in blocks.iter().enumerate() {
@@ -532,7 +536,7 @@ mod tests {
                 for layer in 0..3 {
                     let (slot, range) = kv.place(layer, pos);
                     assert_eq!(slot, kv.ram_slots[pos / tpb], "tpb {tpb} pos {pos}");
-                    assert_eq!(range.start, ((pos % tpb) * 3 + layer) * 8, "tpb {tpb} pos {pos} layer {layer}");
+                    assert_eq!(range.start, (layer * tpb + pos % tpb) * 8, "tpb {tpb} pos {pos} layer {layer}");
                     assert!(range.end <= tpb * 3 * 8);
                     assert!(seen.insert((slot, range.start)), "two slots overlap");
                 }

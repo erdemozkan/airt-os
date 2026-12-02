@@ -95,33 +95,34 @@ pub trait KvStore: Sync {
     fn slot_mut(&mut self, layer: usize, pos: usize) -> &mut [u8];
 }
 
-/// A cache in one growable buffer (tests, and programs without `airtd`).
+/// A cache in growable buffers (tests, and programs without `airtd`), layer-major: one buffer
+/// per layer, its positions one after another. (Position-major order, all layers of a position
+/// together, put one layer's positions `n_layer x slot` bytes apart; for Llama 3.2 1B that is
+/// 64 KiB, a power of two, so they fell on the same cache sets and attention past about 150
+/// positions took up to 3x as long on the M3: COST-MODEL.md.)
 pub struct VecKv {
-    n_layer: usize,
     slot_bytes: usize,
-    data: Vec<u8>,
+    layers: Vec<Vec<u8>>,
 }
 
 impl VecKv {
     pub fn new(model: &Model) -> Self {
-        Self { n_layer: model.cfg.n_layer, slot_bytes: model.kv.slot_bytes(), data: Vec::new() }
-    }
-    fn range(&self, layer: usize, pos: usize) -> std::ops::Range<usize> {
-        let start = (pos * self.n_layer + layer) * self.slot_bytes;
-        start..start + self.slot_bytes
+        Self { slot_bytes: model.kv.slot_bytes(), layers: vec![Vec::new(); model.cfg.n_layer] }
     }
 }
 
 impl KvStore for VecKv {
     fn slot(&self, layer: usize, pos: usize) -> &[u8] {
-        &self.data[self.range(layer, pos)]
+        let start = pos * self.slot_bytes;
+        &self.layers[layer][start..start + self.slot_bytes]
     }
     fn slot_mut(&mut self, layer: usize, pos: usize) -> &mut [u8] {
-        let r = self.range(layer, pos);
-        if self.data.len() < r.end {
-            self.data.resize(r.end, 0);
+        let (start, n) = (pos * self.slot_bytes, self.slot_bytes);
+        let buf = &mut self.layers[layer];
+        if buf.len() < start + n {
+            buf.resize(start + n, 0);
         }
-        &mut self.data[r]
+        &mut buf[start..start + n]
     }
 }
 

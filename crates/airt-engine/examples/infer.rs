@@ -11,9 +11,20 @@
 //! in one batched pass (the text is the same as without).
 //! `--threads=N` sets the engine's threads (default `AIRT_THREADS`, or every
 //! CPU). `--profile` times each phase of the forward pass and prints where the
-//! time went, for the prompt and for generation apart.
+//! time went, for the prompt and for generation apart. `--warm` runs one pass of
+//! the whole prompt before the timed one, on a cache of its own, so the timed
+//! prompt does not include the first touch of the mapped weights (page faults).
+//! `--window=N` (with `--profile`): every N generated tokens, one line
+//! `window FIRST_POS LAST_POS SECONDS_SINCE_START MS_PER_TOKEN PHASE=MS_PER_TOKEN...`
+//! for those tokens alone. `--fixed-pos`: run every generated token at the
+//! position right after the prompt, overwriting that one cache slot, so the
+//! context stays the same however long it runs (the text is meaningless; for
+//! timing elapsed time apart from position).
+//! `--kv-layout=layer|token` (for timing the cache layout): `layer` (the default) is the
+//! library's `VecKv`, each layer's positions together; `token` is the order before it, each
+//! position's slots of every layer together (one layer's positions `n_layer x slot` apart).
 
-use airt_engine::infer::{Engine, Logits, PhaseTimes, Sampler, VecKv, PHASE_NAMES};
+use airt_engine::infer::{Engine, KvStore, Logits, PhaseTimes, Sampler, VecKv, PHASE_NAMES};
 use airt_engine::work::{counter_freq, Work};
 use airt_engine::model::Model;
 use airt_engine::tokenizer::Tokenizer;
@@ -60,10 +71,50 @@ fn print_profile(label: &str, t: &PhaseTimes, wall: f64) {
     }
 }
 
+/// The cache in position-major order (`--kv-layout=token`, the library's order before it went
+/// layer-major), for timing only.
+struct TokenKv {
+    n_layer: usize,
+    slot_bytes: usize,
+    data: Vec<u8>,
+}
+
+impl TokenKv {
+    fn range(&self, layer: usize, pos: usize) -> std::ops::Range<usize> {
+        let start = (pos * self.n_layer + layer) * self.slot_bytes;
+        start..start + self.slot_bytes
+    }
+}
+
+impl KvStore for TokenKv {
+    fn slot(&self, layer: usize, pos: usize) -> &[u8] {
+        &self.data[self.range(layer, pos)]
+    }
+    fn slot_mut(&mut self, layer: usize, pos: usize) -> &mut [u8] {
+        let r = self.range(layer, pos);
+        if self.data.len() < r.end {
+            self.data.resize(r.end, 0);
+        }
+        &mut self.data[r]
+    }
+}
+
+fn new_store(model: &Model, kind: &str) -> Box<dyn KvStore> {
+    match kind {
+        "layer" => Box::new(VecKv::new(model)),
+        "token" => Box::new(TokenKv { n_layer: model.cfg.n_layer, slot_bytes: model.kv.slot_bytes(), data: Vec::new() }),
+        other => {
+            eprintln!("--kv-layout takes layer or token, not {other}");
+            std::process::exit(2)
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let tokenize_only = args.iter().any(|a| a == "--tokenize");
     let profile = args.iter().any(|a| a == "--profile");
+    let warm = args.iter().any(|a| a == "--warm");
     let flags: Vec<String> = args.iter().filter(|a| a.starts_with("--")).cloned().collect();
     let flag = |name: &str| flags.iter().find_map(|a| a.strip_prefix(name));
     let args: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
@@ -103,7 +154,11 @@ fn main() {
         None => Engine::new(&model),
     };
     eprintln!("threads: {}", engine.threads());
-    let mut kv = VecKv::new(&model);
+    let kv_layout = flag("--kv-layout=").unwrap_or("layer").to_string();
+    let mut kv = new_store(&model, &kv_layout);
+    if kv_layout != "layer" {
+        eprintln!("cache layout: {kv_layout}");
+    }
 
     // --score-ids="1 2 3" --dump-logits=FILE: run exactly these tokens and write the
     // logits after each one (raw little-endian f32), to compare with a reference.
@@ -111,7 +166,7 @@ fn main() {
         use std::io::Write;
         let mut f = std::io::BufWriter::new(std::fs::File::create(file).expect("cannot create the logits file"));
         for (pos, id) in list.split_whitespace().map(|s| s.parse::<u32>().expect("--score-ids takes numbers")).enumerate() {
-            engine.forward(&model, &mut kv, id, pos, true);
+            engine.forward(&model, &mut *kv, id, pos, true);
             for l in &engine.logits {
                 f.write_all(&l.to_le_bytes()).unwrap();
             }
@@ -119,6 +174,12 @@ fn main() {
         return;
     }
 
+    if warm {
+        let mut scratch = new_store(&model, &kv_layout);
+        for (i, chunk) in ids.chunks(16).enumerate() {
+            engine.forward_batch(&model, &mut *scratch, chunk, i * 16, Logits::Last);
+        }
+    }
     if profile {
         engine.profile = Some(PhaseTimes::default());
     }
@@ -127,7 +188,7 @@ fn main() {
     let batch: usize = flag("--batch=").and_then(|v| v.parse().ok()).filter(|&b| b >= 1).unwrap_or(16);
     for (i, chunk) in ids.chunks(batch).enumerate() {
         let last = (i + 1) * batch >= ids.len();
-        engine.forward_batch(&model, &mut kv, chunk, i * batch, if last { Logits::Last } else { Logits::None });
+        engine.forward_batch(&model, &mut *kv, chunk, i * batch, if last { Logits::Last } else { Logits::None });
     }
     let prefill = t1.elapsed().as_secs_f64();
     let prefill_times = engine.profile.replace(PhaseTimes::default());
@@ -136,6 +197,13 @@ fn main() {
     // --draft=N: guess up to N tokens from the context and check them in one
     // batched pass (greedy, so the text is the same as without).
     let draft_max: usize = flag("--draft=").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let window: usize = flag("--window=").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let fixed_pos = flags.iter().any(|a| a == "--fixed-pos");
+    if fixed_pos && draft_max > 0 {
+        eprintln!("--fixed-pos does not go with --draft");
+        std::process::exit(2);
+    }
+    let mut last = (PhaseTimes::default(), Instant::now(), ids.len());
     let (mut passes, mut drafted, mut kept) = (0usize, 0usize, 0usize);
     let mut out = Vec::new();
     let t2 = Instant::now();
@@ -152,13 +220,27 @@ fn main() {
         let draft = if draft_max > 0 { airt_engine::draft::lookup_draft(&ctx, draft_max.min(max_tokens - out.len())) } else { Vec::new() };
         passes += 1;
         if draft.is_empty() {
-            engine.forward(&model, &mut kv, next, pos, true);
-            pos += 1;
+            engine.forward(&model, &mut *kv, next, pos, true);
+            if !fixed_pos {
+                pos += 1;
+            }
+            if window > 0 && out.len() % window == 0 {
+                if let Some(t) = &engine.profile {
+                    let n = (t.tokens - last.0.tokens).max(1) as f64;
+                    let wall = last.1.elapsed().as_secs_f64();
+                    let phases: Vec<String> = PHASE_NAMES.iter().enumerate().map(|(i, name)| {
+                        format!("{}={:.3}", name.replace([' ', ','], "_").replace("__", "_"), (t.time[i] - last.0.time[i]).as_secs_f64() * 1e3 / n)
+                    }).collect();
+                    let first = if fixed_pos { pos } else { last.2 };
+                    eprintln!("window {first} {pos} {:.2} {:.3} {}", t2.elapsed().as_secs_f64(), wall * 1e3 / n, phases.join(" "));
+                    last = (t.clone(), Instant::now(), pos);
+                }
+            }
             continue;
         }
         let mut batch = vec![next];
         batch.extend_from_slice(&draft);
-        engine.forward_batch(&model, &mut kv, &batch, pos, Logits::All);
+        engine.forward_batch(&model, &mut *kv, &batch, pos, Logits::All);
         drafted += draft.len();
         // Row i holds the scores after batch[i]: keep drafted tokens while the model agrees.
         let mut i = 0;

@@ -239,7 +239,10 @@ impl RuntimeState {
                     max_ram_blocks,
                     swap_path: self.swap_path.clone(),
                 }) {
-                    Ok(kv) => kv,
+                    Ok(mut kv) => {
+                        kv.set_colouring(kv_colouring());
+                        kv
+                    }
                     Err(e) => return Response::Error { message: e.to_string() },
                 };
                 let c = &llm.model.cfg;
@@ -525,6 +528,12 @@ fn describe(sim: &Sim) -> String {
     format!("{} ({}, {} threads; {how})", sim.dev.name, sim.dev.about, sim.threads)
 }
 
+/// Whether the cache pool starts each RAM slot's block at a different offset in its buffer
+/// (`PagedKvPool::set_colouring`): on unless `AIRT_KV_COLOUR=0`.
+fn kv_colouring() -> bool {
+    std::env::var("AIRT_KV_COLOUR").map_or(true, |v| v != "0")
+}
+
 const NO_MODEL: &str = "no model is loaded; run `airt-cli load /path/to/model.gguf` first";
 
 /// Without a model: give `tokens` their cache blocks (sharing full blocks by prefix hash)
@@ -588,13 +597,14 @@ fn main() {
 
     let _ = std::fs::remove_file(&socket_path);
 
-    let kv = PagedKvPool::new(KvConfig {
+    let mut kv = PagedKvPool::new(KvConfig {
         tokens_per_block: TOKENS_PER_BLOCK,
         block_bytes: 64 * 1024, // 64 KiB per block until a model is loaded, then sized for it
         max_ram_blocks: ram_blocks,
         swap_path: swap_path.clone(),
     })
     .expect("failed to initialize PagedKvPool");
+    kv.set_colouring(kv_colouring());
 
     #[cfg(feature = "gpu")]
     let gpu = match WgpuEngine::init() {

@@ -68,12 +68,21 @@ pub struct KvStats {
     pub ssd_reloads: u64,
 }
 
+/// `set_colouring`: blocks in successive RAM slots start this many bytes further into their
+/// buffers, wrapping after `COLOUR_SPAN` (32 steps of a 128-byte cache line, so 4 KiB of slack
+/// at most per buffer).
+pub const COLOUR_STEP: usize = 128;
+pub const COLOUR_SPAN: usize = 4096;
+
 /// Manages a fixed-capacity RAM pool of KV blocks backed by an NVMe swap file.
 pub struct PagedKvPool {
     cfg: KvConfig,
     next_block_id: BlockId,
-    /// Fixed RAM slots (`max_ram_blocks` entries).
+    /// Fixed RAM slots (`max_ram_blocks` entries). A slot's buffer holds the block's bytes at
+    /// `colour_offset(slot)`, with that much slack in front (see `set_colouring`).
     ram_slots: Vec<Option<Vec<u8>>>,
+    /// Whether RAM buffers start their block at a slot-dependent offset (`set_colouring`).
+    colouring: bool,
     free_ram_slots: Vec<usize>,
     /// LRU queue of RAM-resident block IDs (front = oldest / eviction candidate).
     ram_lru: VecDeque<BlockId>,
@@ -113,6 +122,7 @@ impl PagedKvPool {
             cfg,
             next_block_id: 1,
             ram_slots,
+            colouring: false,
             free_ram_slots,
             ram_lru: VecDeque::new(),
             blocks: HashMap::new(),
@@ -125,6 +135,46 @@ impl PagedKvPool {
             ssd_evictions: 0,
             ssd_reloads: 0,
         })
+    }
+
+    /// Start each RAM slot's block at a different offset in its buffer (a multiple of 128
+    /// bytes, up to `COLOUR_SPAN`), so that the same place in blocks held in different slots
+    /// does not fall on the same cache sets. Only the RAM buffers change: the swap file and
+    /// every byte slice the pool hands out hold exactly the block's `block_bytes`. Call before
+    /// any block is allocated (it panics otherwise).
+    pub fn set_colouring(&mut self, on: bool) {
+        assert!(self.ram_slots.iter().all(Option::is_none), "set_colouring after blocks were allocated");
+        self.colouring = on;
+    }
+
+    /// Where a slot's block starts in its RAM buffer.
+    #[inline]
+    pub fn colour_offset(&self, slot: usize) -> usize {
+        if self.colouring {
+            (slot % (COLOUR_SPAN / COLOUR_STEP)) * COLOUR_STEP
+        } else {
+            0
+        }
+    }
+
+    /// A fresh RAM buffer for `slot`, zeroed, with the block's place at `colour_offset(slot)`.
+    fn new_ram_buffer(&self, slot: usize) -> Vec<u8> {
+        vec![0u8; self.colour_offset(slot) + self.cfg.block_bytes]
+    }
+
+    /// The block bytes of a RAM slot's buffer (without the colour slack).
+    #[inline]
+    fn data(&self, slot: usize) -> Option<&[u8]> {
+        let off = self.colour_offset(slot);
+        let n = self.cfg.block_bytes;
+        self.ram_slots[slot].as_deref().map(|b| &b[off..off + n])
+    }
+
+    #[inline]
+    fn data_mut(&mut self, slot: usize) -> Option<&mut [u8]> {
+        let off = self.colour_offset(slot);
+        let n = self.cfg.block_bytes;
+        self.ram_slots[slot].as_deref_mut().map(|b| &mut b[off..off + n])
     }
 
     pub fn config(&self) -> &KvConfig {
@@ -154,12 +204,12 @@ impl PagedKvPool {
     /// Allocate a brand-new RAM-resident block (evicting an LRU block to SSD if RAM is full).
     pub fn alloc_block(&mut self, initial_data: Option<&[u8]>) -> Result<BlockId, KvError> {
         let slot = self.acquire_ram_slot()?;
-        let mut buf = vec![0u8; self.cfg.block_bytes];
+        self.ram_slots[slot] = Some(self.new_ram_buffer(slot));
         if let Some(src) = initial_data {
+            let buf = self.data_mut(slot).unwrap();
             let n = src.len().min(buf.len());
             buf[..n].copy_from_slice(&src[..n]);
         }
-        self.ram_slots[slot] = Some(buf);
 
         let id = self.next_block_id;
         self.next_block_id += 1;
@@ -244,9 +294,11 @@ impl PagedKvPool {
             }
             BlockTier::Ssd(offset) => {
                 let slot = self.acquire_ram_slot()?;
-                let mut buf = vec![0u8; self.cfg.block_bytes];
-                self.swap_file.read_exact_at(&mut buf, offset)?;
-                self.ram_slots[slot] = Some(buf);
+                self.ram_slots[slot] = Some(self.new_ram_buffer(slot));
+                let off = self.colour_offset(slot);
+                let n = self.cfg.block_bytes;
+                let buf = self.ram_slots[slot].as_mut().unwrap();
+                self.swap_file.read_exact_at(&mut buf[off..off + n], offset)?;
                 self.free_swap_offsets.push(offset);
 
                 if let Some(meta) = self.blocks.get_mut(&id) {
@@ -262,13 +314,13 @@ impl PagedKvPool {
     /// Read block bytes (reloading from SSD transparently if swapped out).
     pub fn read_block(&mut self, id: BlockId) -> Result<&[u8], KvError> {
         let slot = self.ensure_in_ram(id)?;
-        Ok(self.ram_slots[slot].as_deref().unwrap())
+        Ok(self.data(slot).unwrap())
     }
 
     /// Write bytes into a block (reloading from SSD first if needed).
     pub fn write_block(&mut self, id: BlockId, data: &[u8]) -> Result<(), KvError> {
         let slot = self.ensure_in_ram(id)?;
-        let buf = self.ram_slots[slot].as_mut().unwrap();
+        let buf = self.data_mut(slot).unwrap();
         let n = data.len().min(buf.len());
         buf[..n].copy_from_slice(&data[..n]);
         Ok(())
@@ -287,9 +339,9 @@ impl PagedKvPool {
             return Ok(false);
         }
 
-        let buf = self.ram_slots[slot].take().unwrap();
         let offset = self.alloc_swap_offset();
-        self.swap_file.write_all_at(&buf, offset)?;
+        self.swap_file.write_all_at(self.data(slot).unwrap(), offset)?;
+        self.ram_slots[slot] = None;
 
         self.free_ram_slots.push(slot);
         self.ram_lru.retain(|&bid| bid != id);
@@ -347,7 +399,7 @@ impl PagedKvPool {
     /// Unlike `read_block` this neither reloads nor touches the LRU order.
     pub fn block_bytes(&self, id: BlockId) -> Option<&[u8]> {
         match self.blocks.get(&id)?.tier {
-            BlockTier::Ram(slot) => self.ram_slots[slot].as_deref(),
+            BlockTier::Ram(slot) => self.data(slot),
             BlockTier::Ssd(_) => None,
         }
     }
@@ -355,7 +407,7 @@ impl PagedKvPool {
     /// Mutable bytes of a block that is in RAM. Call `ensure_writable` first if it may be shared.
     pub fn block_bytes_mut(&mut self, id: BlockId) -> Option<&mut [u8]> {
         match self.blocks.get(&id)?.tier {
-            BlockTier::Ram(slot) => self.ram_slots[slot].as_deref_mut(),
+            BlockTier::Ram(slot) => self.data_mut(slot),
             BlockTier::Ssd(_) => None,
         }
     }
@@ -373,13 +425,13 @@ impl PagedKvPool {
     /// The bytes in a RAM slot from `ram_slot_of` (panics if the slot is empty).
     #[inline]
     pub fn ram_slot_bytes(&self, slot: usize) -> &[u8] {
-        self.ram_slots[slot].as_deref().expect("an empty RAM slot")
+        self.data(slot).expect("an empty RAM slot")
     }
 
     /// Mutable bytes in a RAM slot from `ram_slot_of`. Call `ensure_writable` on the block first if it may be shared.
     #[inline]
     pub fn ram_slot_bytes_mut(&mut self, slot: usize) -> &mut [u8] {
-        self.ram_slots[slot].as_deref_mut().expect("an empty RAM slot")
+        self.data_mut(slot).expect("an empty RAM slot")
     }
 
     /// Whether some block is already registered under this prefix hash.
@@ -498,6 +550,46 @@ mod tests {
         assert_ne!(private, b1);
         assert_eq!(pool.block_meta(b1).unwrap().ref_count, 2);
         assert_eq!(pool.block_meta(private).unwrap().ref_count, 1);
+    }
+
+    #[test]
+    fn coloured_blocks_read_back_the_same_after_swapping_to_other_slots() {
+        for colour in [false, true] {
+            let swap_path = std::env::temp_dir().join(format!("airt_kv_test_colour_{colour}_{}.swap", std::process::id()));
+            let mut pool = PagedKvPool::new(KvConfig { tokens_per_block: 4, block_bytes: 1000, max_ram_blocks: 3, swap_path }).unwrap();
+            pool.set_colouring(colour);
+            let pattern = |b: usize| -> Vec<u8> { (0..1000).map(|i| (i * 31 + b * 17 + 5) as u8).collect() };
+            // Six blocks through three slots: every block goes to the swap file and back, mostly to another slot.
+            let ids: Vec<BlockId> = (0..6).map(|b| pool.alloc_block(Some(&pattern(b))).unwrap()).collect();
+            let mut slots_seen = std::collections::HashMap::new();
+            for round in 0..4 {
+                for b in (0..6).map(|i| (i * [1, 5, 2, 3][round] + round) % 6) {
+                    let id = ids[b];
+                    let slot = pool.ensure_in_ram(id).unwrap();
+                    slots_seen.entry(b).or_insert_with(Vec::new).push(slot);
+                    assert_eq!(pool.ram_slot_bytes(slot), &pattern(b)[..], "colour {colour} round {round} block {b}");
+                    assert_eq!(pool.block_bytes(id).unwrap(), &pattern(b)[..]);
+                    assert_eq!(pool.ram_slot_bytes(slot).len(), 1000);
+                    if colour {
+                        assert_eq!(pool.colour_offset(slot), slot * COLOUR_STEP);
+                    }
+                }
+            }
+            assert!(slots_seen.values().any(|s| s.windows(2).any(|w| w[0] != w[1])), "no block came back to another slot");
+            assert!(pool.stats().ssd_reloads > 0);
+            // A write through a slot survives a trip through the swap file.
+            let slot = pool.ensure_in_ram(ids[0]).unwrap();
+            pool.ram_slot_bytes_mut(slot)[999] = 0xee;
+            for &id in &ids[1..4] {
+                pool.ensure_in_ram(id).unwrap();
+            }
+            assert_eq!(pool.read_block(ids[0]).unwrap()[999], 0xee);
+            // Copy-on-write of a shared block copies the block's bytes, not the slack.
+            let shared = pool.fork_blocks(&[ids[2]]).unwrap()[0];
+            let private = pool.ensure_writable(shared).unwrap();
+            assert_ne!(private, shared);
+            assert_eq!(pool.read_block(private).unwrap(), &pattern(2)[..]);
+        }
     }
 
     #[test]

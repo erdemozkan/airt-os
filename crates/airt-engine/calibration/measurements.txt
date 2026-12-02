@@ -32,6 +32,561 @@ phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 21 64 ffn_gate_+_up 4.817
 phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 21 64 ffn_down 2.945
 phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 21 64 logits 3.258
 #
+# (Lines starting "#pm " in the m3 blocks were measured with the position-major cache, before the engine went
+# layer-major on 2026-12-02: every m3 attention phase line, the sweep's run lines at 106 tokens and more, and the
+# longrun block. They are kept for reference and left out of the fit.)
+# m3 at several context lengths, 2026-12-01 10:48-11:33, after a reboot and once Spotlight had finished:
+# `crates/airt-engine/calibration/sweep.py` (examples/infer --profile, dotprod) with a prompt of N tokens
+# (one sentence repeated, no chat markers), 32 tokens generated (SmolLM2 stops after 17 at 16 tokens),
+# 1, 2 and 4 threads, the three models; 5 repetitions interleaved, the best of them for each number. Every
+# run started only with the 1-minute load average at most 2.5 and no other process above 25% of a core
+# (calibration/quiet.py; load 1.90-2.50 before the runs); 21 of 270 runs, where another process got busy
+# during the run, are left out. These give the costs that change with the context and the threads:
+# attention, the rotary positions and the prompt at each length.
+m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 16 566.7 17 262.3
+m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 46 523.6 32 239.6
+#pm m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 106 501.4 32 225.0
+#pm m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 226 428.6 32 191.2
+#pm m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 406 356.3 32 153.4
+#pm m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 601 290.2 32 125.7
+m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 16 952.6 17 396.1
+m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 46 924.7 32 361.7
+#pm m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 106 886.7 32 332.7
+#pm m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 226 764.5 32 276.7
+#pm m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 406 632.5 32 219.2
+#pm m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 601 521.7 32 180.0
+m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 16 1473.6 17 422.6
+m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 46 1421.4 32 391.7
+#pm m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 106 1345.1 32 361.1
+#pm m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 226 1187.6 32 315.8
+#pm m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 406 1017.3 32 259.7
+#pm m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 601 882.1 32 218.5
+m3 Qwen3-0.6B-Q8_0 dotprod 1 16 147.0 32 61.2
+m3 Qwen3-0.6B-Q8_0 dotprod 1 46 138.2 32 59.1
+#pm m3 Qwen3-0.6B-Q8_0 dotprod 1 106 133.9 32 53.5
+#pm m3 Qwen3-0.6B-Q8_0 dotprod 1 226 119.3 32 43.3
+#pm m3 Qwen3-0.6B-Q8_0 dotprod 1 406 100.2 32 29.9
+#pm m3 Qwen3-0.6B-Q8_0 dotprod 1 601 84.9 32 19.9
+m3 Qwen3-0.6B-Q8_0 dotprod 2 16 267.4 32 95.5
+m3 Qwen3-0.6B-Q8_0 dotprod 2 46 252.6 32 91.4
+#pm m3 Qwen3-0.6B-Q8_0 dotprod 2 106 244.6 32 82.7
+#pm m3 Qwen3-0.6B-Q8_0 dotprod 2 226 217.2 32 62.5
+#pm m3 Qwen3-0.6B-Q8_0 dotprod 2 406 181.7 32 38.7
+#pm m3 Qwen3-0.6B-Q8_0 dotprod 2 601 152.0 32 27.4
+m3 Qwen3-0.6B-Q8_0 dotprod 4 16 420.6 32 99.2
+m3 Qwen3-0.6B-Q8_0 dotprod 4 46 402.2 32 95.3
+#pm m3 Qwen3-0.6B-Q8_0 dotprod 4 106 400.1 32 88.8
+#pm m3 Qwen3-0.6B-Q8_0 dotprod 4 226 359.2 32 77.5
+#pm m3 Qwen3-0.6B-Q8_0 dotprod 4 406 307.5 32 55.0
+#pm m3 Qwen3-0.6B-Q8_0 dotprod 4 601 260.2 32 42.0
+m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 16 62.6 32 23.0
+m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 46 59.8 32 22.7
+#pm m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 106 64.1 32 22.5
+#pm m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 226 62.4 32 21.6
+#pm m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 406 59.4 32 20.1
+#pm m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 601 55.1 32 18.1
+m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 16 102.8 32 44.6
+m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 46 103.7 32 44.2
+#pm m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 106 102.9 32 43.4
+#pm m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 226 107.3 32 41.2
+#pm m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 406 101.7 32 37.1
+#pm m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 601 88.7 32 31.5
+m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 16 203.0 32 79.0
+m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 46 195.2 32 78.6
+#pm m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 106 192.8 32 77.2
+#pm m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 226 189.7 32 72.5
+#pm m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 406 181.9 32 59.9
+#pm m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 601 165.5 32 51.1
+# Generation phases at these lengths (ms per generated token).
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 16 17 attention 0.131
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 16 17 qk-norm_rope_cache_write 0.039
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 46 32 attention 0.337
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 46 32 qk-norm_rope_cache_write 0.039
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 106 32 attention 0.656
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 106 32 qk-norm_rope_cache_write 0.056
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 226 32 attention 1.463
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 226 32 qk-norm_rope_cache_write 0.043
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 406 32 attention 2.775
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 406 32 qk-norm_rope_cache_write 0.045
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 601 32 attention 4.232
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 601 32 qk-norm_rope_cache_write 0.047
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 16 17 attention 0.108
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 16 17 qk-norm_rope_cache_write 0.040
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 46 32 attention 0.262
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 46 32 qk-norm_rope_cache_write 0.041
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 106 32 attention 0.501
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 106 32 qk-norm_rope_cache_write 0.061
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 226 32 attention 1.089
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 226 32 qk-norm_rope_cache_write 0.044
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 406 32 attention 2.012
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 406 32 qk-norm_rope_cache_write 0.047
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 601 32 attention 3.018
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 601 32 qk-norm_rope_cache_write 0.049
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 16 17 attention 0.081
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 16 17 qk-norm_rope_cache_write 0.042
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 46 32 attention 0.191
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 46 32 qk-norm_rope_cache_write 0.042
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 106 32 attention 0.387
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 106 32 qk-norm_rope_cache_write 0.067
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 226 32 attention 0.806
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 226 32 qk-norm_rope_cache_write 0.046
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 406 32 attention 1.470
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 406 32 qk-norm_rope_cache_write 0.049
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 601 32 attention 2.220
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 601 32 qk-norm_rope_cache_write 0.050
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 1 16 32 attention 0.716
+phase m3 Qwen3-0.6B-Q8_0 dotprod 1 16 32 qk-norm_rope_cache_write 0.199
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 1 46 32 attention 1.333
+phase m3 Qwen3-0.6B-Q8_0 dotprod 1 46 32 qk-norm_rope_cache_write 0.185
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 1 106 32 attention 3.071
+phase m3 Qwen3-0.6B-Q8_0 dotprod 1 106 32 qk-norm_rope_cache_write 0.190
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 1 226 32 attention 7.537
+phase m3 Qwen3-0.6B-Q8_0 dotprod 1 226 32 qk-norm_rope_cache_write 0.194
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 1 406 32 attention 18.226
+phase m3 Qwen3-0.6B-Q8_0 dotprod 1 406 32 qk-norm_rope_cache_write 0.207
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 1 601 32 attention 35.637
+phase m3 Qwen3-0.6B-Q8_0 dotprod 1 601 32 qk-norm_rope_cache_write 0.212
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 2 16 32 attention 0.535
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 16 32 qk-norm_rope_cache_write 0.200
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 2 46 32 attention 1.027
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 46 32 qk-norm_rope_cache_write 0.184
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 2 106 32 attention 2.121
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 106 32 qk-norm_rope_cache_write 0.188
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 2 226 32 attention 6.091
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 226 32 qk-norm_rope_cache_write 0.195
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 2 406 32 attention 16.218
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 406 32 qk-norm_rope_cache_write 0.206
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 2 601 32 attention 27.282
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 601 32 qk-norm_rope_cache_write 0.214
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 16 32 attention 0.406
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 16 32 qk-norm_rope_cache_write 0.206
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 46 32 attention 0.818
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 46 32 qk-norm_rope_cache_write 0.198
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 106 32 attention 1.578
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 106 32 qk-norm_rope_cache_write 0.194
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 226 32 attention 3.240
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 226 32 qk-norm_rope_cache_write 0.205
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 406 32 attention 8.701
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 406 32 qk-norm_rope_cache_write 0.211
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 601 32 attention 14.482
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 601 32 qk-norm_rope_cache_write 0.220
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 16 32 attention 0.357
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 16 32 qk-norm_rope_cache_write 0.059
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 46 32 attention 0.730
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 46 32 qk-norm_rope_cache_write 0.077
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 106 32 attention 1.463
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 106 32 qk-norm_rope_cache_write 0.068
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 226 32 attention 3.296
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 226 32 qk-norm_rope_cache_write 0.072
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 406 32 attention 6.865
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 406 32 qk-norm_rope_cache_write 0.075
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 601 32 attention 12.350
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 601 32 qk-norm_rope_cache_write 0.080
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 16 32 attention 0.219
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 16 32 qk-norm_rope_cache_write 0.061
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 46 32 attention 0.433
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 46 32 qk-norm_rope_cache_write 0.075
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 106 32 attention 0.842
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 106 32 qk-norm_rope_cache_write 0.069
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 226 32 attention 1.992
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 226 32 qk-norm_rope_cache_write 0.073
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 406 32 attention 4.780
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 406 32 qk-norm_rope_cache_write 0.075
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 601 32 attention 9.662
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 601 32 qk-norm_rope_cache_write 0.080
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 16 32 attention 0.142
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 16 32 qk-norm_rope_cache_write 0.063
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 46 32 attention 0.275
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 46 32 qk-norm_rope_cache_write 0.082
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 106 32 attention 0.520
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 106 32 qk-norm_rope_cache_write 0.070
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 226 32 attention 1.179
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 226 32 qk-norm_rope_cache_write 0.075
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 406 32 attention 3.773
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 406 32 qk-norm_rope_cache_write 0.081
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 601 32 attention 6.987
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 601 32 qk-norm_rope_cache_write 0.083
+# Prompt phases (ms per prompt token, the prompt in batches of 16):
+# pphase DEVICE MODEL KERNEL THREADS PROMPT_TOKENS PHASE MS_PER_PROMPT_TOKEN
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 16 qkv_projections 0.248
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 16 qk-norm_rope_cache_write 0.040
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 16 attention 0.043
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 16 attention_output 0.151
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 16 ffn_gate_+_up 0.767
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 16 ffn_down 0.371
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 16 norms_residuals_swiglu 0.089
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 46 qkv_projections 0.265
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 46 qk-norm_rope_cache_write 0.042
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 46 attention 0.113
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 46 attention_output 0.161
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 46 ffn_gate_+_up 0.817
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 46 ffn_down 0.397
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 46 norms_residuals_swiglu 0.089
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 106 qkv_projections 0.257
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 106 qk-norm_rope_cache_write 0.041
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 106 attention 0.255
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 106 attention_output 0.157
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 106 ffn_gate_+_up 0.799
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 106 ffn_down 0.386
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 106 norms_residuals_swiglu 0.090
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 226 qkv_projections 0.255
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 226 qk-norm_rope_cache_write 0.045
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 226 attention 0.596
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 226 attention_output 0.156
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 226 ffn_gate_+_up 0.791
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 226 ffn_down 0.381
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 226 norms_residuals_swiglu 0.091
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 406 qkv_projections 0.253
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 406 qk-norm_rope_cache_write 0.045
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 406 attention 1.098
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 406 attention_output 0.154
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 406 ffn_gate_+_up 0.784
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 406 ffn_down 0.378
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 406 norms_residuals_swiglu 0.091
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 601 qkv_projections 0.267
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 601 qk-norm_rope_cache_write 0.046
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 601 attention 1.648
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 601 attention_output 0.163
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 601 ffn_gate_+_up 0.829
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 601 ffn_down 0.386
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 601 norms_residuals_swiglu 0.090
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 16 qkv_projections 0.139
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 16 qk-norm_rope_cache_write 0.040
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 16 attention 0.026
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 16 attention_output 0.086
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 16 ffn_gate_+_up 0.418
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 16 ffn_down 0.212
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 16 norms_residuals_swiglu 0.092
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 46 qkv_projections 0.143
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 46 qk-norm_rope_cache_write 0.042
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 46 attention 0.063
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 46 attention_output 0.089
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 46 ffn_gate_+_up 0.424
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 46 ffn_down 0.215
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 46 norms_residuals_swiglu 0.091
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 106 qkv_projections 0.139
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 106 qk-norm_rope_cache_write 0.042
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 106 attention 0.140
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 106 attention_output 0.086
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 106 ffn_gate_+_up 0.413
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 106 ffn_down 0.210
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 106 norms_residuals_swiglu 0.091
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 226 qkv_projections 0.138
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 226 qk-norm_rope_cache_write 0.046
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 226 attention 0.324
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 226 attention_output 0.086
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 226 ffn_gate_+_up 0.409
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 226 ffn_down 0.207
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 226 norms_residuals_swiglu 0.092
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 406 qkv_projections 0.138
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 406 qk-norm_rope_cache_write 0.045
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 406 attention 0.600
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 406 attention_output 0.086
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 406 ffn_gate_+_up 0.409
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 406 ffn_down 0.207
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 406 norms_residuals_swiglu 0.092
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 601 qkv_projections 0.145
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 601 qk-norm_rope_cache_write 0.046
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 601 attention 0.898
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 601 attention_output 0.090
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 601 ffn_gate_+_up 0.432
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 601 ffn_down 0.211
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 601 norms_residuals_swiglu 0.092
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 16 qkv_projections 0.082
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 16 qk-norm_rope_cache_write 0.040
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 16 attention 0.017
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 16 attention_output 0.055
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 16 ffn_gate_+_up 0.229
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 16 ffn_down 0.133
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 16 norms_residuals_swiglu 0.094
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 46 qkv_projections 0.085
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 46 qk-norm_rope_cache_write 0.043
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 46 attention 0.036
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 46 attention_output 0.057
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 46 ffn_gate_+_up 0.241
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 46 ffn_down 0.139
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 46 norms_residuals_swiglu 0.094
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 106 qkv_projections 0.085
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 106 qk-norm_rope_cache_write 0.042
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 106 attention 0.076
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 106 attention_output 0.057
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 106 ffn_gate_+_up 0.244
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 106 ffn_down 0.139
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 106 norms_residuals_swiglu 0.094
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 226 qkv_projections 0.084
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 226 qk-norm_rope_cache_write 0.047
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 226 attention 0.179
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 226 attention_output 0.057
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 226 ffn_gate_+_up 0.238
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 226 ffn_down 0.138
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 226 norms_residuals_swiglu 0.095
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 406 qkv_projections 0.084
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 406 qk-norm_rope_cache_write 0.047
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 406 attention 0.327
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 406 attention_output 0.057
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 406 ffn_gate_+_up 0.235
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 406 ffn_down 0.136
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 406 norms_residuals_swiglu 0.095
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 601 qkv_projections 0.084
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 601 qk-norm_rope_cache_write 0.047
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 601 attention 0.483
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 601 attention_output 0.057
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 601 ffn_gate_+_up 0.230
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 601 ffn_down 0.136
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 601 norms_residuals_swiglu 0.094
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 16 qkv_projections 1.642
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 16 qk-norm_rope_cache_write 0.160
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 16 attention 0.127
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 16 attention_output 0.797
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 16 ffn_gate_+_up 2.451
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 16 ffn_down 1.190
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 16 norms_residuals_swiglu 0.163
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 46 qkv_projections 1.731
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 46 qk-norm_rope_cache_write 0.188
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 46 attention 0.362
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 46 attention_output 0.848
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 46 ffn_gate_+_up 2.585
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 46 ffn_down 1.257
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 46 norms_residuals_swiglu 0.164
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 106 qkv_projections 1.687
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 106 qk-norm_rope_cache_write 0.180
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 106 attention 0.823
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 106 attention_output 0.822
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 106 ffn_gate_+_up 2.514
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 106 ffn_down 1.222
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 106 norms_residuals_swiglu 0.163
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 226 qkv_projections 1.664
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 226 qk-norm_rope_cache_write 0.179
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 226 attention 1.854
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 226 attention_output 0.810
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 226 ffn_gate_+_up 2.478
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 226 ffn_down 1.205
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 226 norms_residuals_swiglu 0.163
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 406 qkv_projections 1.661
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 406 qk-norm_rope_cache_write 0.184
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 406 attention 3.452
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 406 attention_output 0.809
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 406 ffn_gate_+_up 2.472
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 406 ffn_down 1.201
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 406 norms_residuals_swiglu 0.168
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 601 qkv_projections 1.653
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 601 qk-norm_rope_cache_write 0.185
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 601 attention 5.291
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 601 attention_output 0.805
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 601 ffn_gate_+_up 2.461
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 601 ffn_down 1.196
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 601 norms_residuals_swiglu 0.163
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 16 qkv_projections 0.853
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 16 qk-norm_rope_cache_write 0.163
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 16 attention 0.074
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 16 attention_output 0.424
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 16 ffn_gate_+_up 1.264
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 16 ffn_down 0.632
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 16 norms_residuals_swiglu 0.164
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 46 qkv_projections 0.894
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 46 qk-norm_rope_cache_write 0.188
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 46 attention 0.213
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 46 attention_output 0.448
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 46 ffn_gate_+_up 1.325
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 46 ffn_down 0.666
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 46 norms_residuals_swiglu 0.166
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 106 qkv_projections 0.872
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 106 qk-norm_rope_cache_write 0.183
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 106 attention 0.458
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 106 attention_output 0.435
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 106 ffn_gate_+_up 1.289
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 106 ffn_down 0.645
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 106 norms_residuals_swiglu 0.170
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 226 qkv_projections 0.861
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 226 qk-norm_rope_cache_write 0.183
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 226 attention 1.030
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 226 attention_output 0.430
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 226 ffn_gate_+_up 1.273
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 226 ffn_down 0.639
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 226 norms_residuals_swiglu 0.166
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 406 qkv_projections 0.857
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 406 qk-norm_rope_cache_write 0.185
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 406 attention 1.949
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 406 attention_output 0.428
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 406 ffn_gate_+_up 1.266
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 406 ffn_down 0.635
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 406 norms_residuals_swiglu 0.171
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 601 qkv_projections 0.855
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 601 qk-norm_rope_cache_write 0.185
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 601 attention 3.031
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 601 attention_output 0.426
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 601 ffn_gate_+_up 1.259
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 601 ffn_down 0.632
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 601 norms_residuals_swiglu 0.166
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 16 qkv_projections 0.493
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 16 qk-norm_rope_cache_write 0.166
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 16 attention 0.045
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 16 attention_output 0.255
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 16 ffn_gate_+_up 0.715
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 16 ffn_down 0.377
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 16 norms_residuals_swiglu 0.168
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 46 qkv_projections 0.514
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 46 qk-norm_rope_cache_write 0.198
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 46 attention 0.125
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 46 attention_output 0.266
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 46 ffn_gate_+_up 0.750
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 46 ffn_down 0.395
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 46 norms_residuals_swiglu 0.176
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 106 qkv_projections 0.492
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 106 qk-norm_rope_cache_write 0.190
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 106 attention 0.264
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 106 attention_output 0.256
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 106 ffn_gate_+_up 0.716
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 106 ffn_down 0.376
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 106 norms_residuals_swiglu 0.174
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 226 qkv_projections 0.487
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 226 qk-norm_rope_cache_write 0.192
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 226 attention 0.569
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 226 attention_output 0.254
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 226 ffn_gate_+_up 0.703
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 226 ffn_down 0.377
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 226 norms_residuals_swiglu 0.179
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 406 qkv_projections 0.487
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 406 qk-norm_rope_cache_write 0.193
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 406 attention 1.041
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 406 attention_output 0.254
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 406 ffn_gate_+_up 0.704
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 406 ffn_down 0.373
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 406 norms_residuals_swiglu 0.188
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 601 qkv_projections 0.487
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 601 qk-norm_rope_cache_write 0.195
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 601 attention 1.627
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 601 attention_output 0.254
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 601 ffn_gate_+_up 0.703
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 601 ffn_down 0.375
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 601 norms_residuals_swiglu 0.181
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 16 qkv_projections 1.460
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 16 qk-norm_rope_cache_write 0.054
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 16 attention 0.089
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 16 attention_output 0.951
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 16 ffn_gate_+_up 7.513
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 16 ffn_down 4.779
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 16 norms_residuals_swiglu 0.230
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 46 qkv_projections 1.587
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 46 qk-norm_rope_cache_write 0.057
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 46 attention 0.240
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 46 attention_output 1.037
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 46 ffn_gate_+_up 8.323
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 46 ffn_down 4.876
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 46 norms_residuals_swiglu 0.230
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 106 qkv_projections 1.448
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 106 qk-norm_rope_cache_write 0.066
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 106 attention 0.574
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 106 attention_output 0.945
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 106 ffn_gate_+_up 7.451
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 106 ffn_down 4.741
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 106 norms_residuals_swiglu 0.230
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 226 qkv_projections 1.431
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 226 qk-norm_rope_cache_write 0.066
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 226 attention 1.226
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 226 attention_output 0.932
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 226 ffn_gate_+_up 7.352
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 226 ffn_down 4.712
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 226 norms_residuals_swiglu 0.231
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 406 qkv_projections 1.418
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 406 qk-norm_rope_cache_write 0.067
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 406 attention 2.197
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 406 attention_output 0.924
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 406 ffn_gate_+_up 7.282
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 406 ffn_down 4.679
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 406 norms_residuals_swiglu 0.231
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 601 qkv_projections 1.438
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 601 qk-norm_rope_cache_write 0.069
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 601 attention 3.318
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 601 attention_output 0.940
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 601 ffn_gate_+_up 7.440
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 601 ffn_down 4.678
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 601 norms_residuals_swiglu 0.230
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 16 qkv_projections 0.855
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 16 qk-norm_rope_cache_write 0.055
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 16 attention 0.053
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 16 attention_output 0.565
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 16 ffn_gate_+_up 4.456
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 16 ffn_down 3.103
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 16 norms_residuals_swiglu 0.232
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 46 qkv_projections 0.861
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 46 qk-norm_rope_cache_write 0.058
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 46 attention 0.137
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 46 attention_output 0.565
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 46 ffn_gate_+_up 4.467
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 46 ffn_down 3.051
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 46 norms_residuals_swiglu 0.232
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 106 qkv_projections 0.870
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 106 qk-norm_rope_cache_write 0.066
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 106 attention 0.314
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 106 attention_output 0.572
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 106 ffn_gate_+_up 4.525
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 106 ffn_down 3.043
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 106 norms_residuals_swiglu 0.233
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 226 qkv_projections 0.739
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 226 qk-norm_rope_cache_write 0.067
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 226 attention 0.654
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 226 attention_output 0.483
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 226 ffn_gate_+_up 3.745
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 226 ffn_down 3.003
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 226 norms_residuals_swiglu 0.233
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 406 qkv_projections 0.737
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 406 qk-norm_rope_cache_write 0.067
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 406 attention 1.177
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 406 attention_output 0.482
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 406 ffn_gate_+_up 3.733
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 406 ffn_down 3.165
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 406 norms_residuals_swiglu 0.233
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 601 qkv_projections 0.859
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 601 qk-norm_rope_cache_write 0.070
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 601 attention 1.782
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 601 attention_output 0.571
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 601 ffn_gate_+_up 4.503
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 601 ffn_down 3.221
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 601 norms_residuals_swiglu 0.233
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 16 qkv_projections 0.431
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 16 qk-norm_rope_cache_write 0.056
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 16 attention 0.033
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 16 attention_output 0.281
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 16 ffn_gate_+_up 2.138
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 16 ffn_down 1.511
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 16 norms_residuals_swiglu 0.240
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 46 qkv_projections 0.468
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 46 qk-norm_rope_cache_write 0.064
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 46 attention 0.078
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 46 attention_output 0.307
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 46 ffn_gate_+_up 2.375
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 46 ffn_down 1.484
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 46 norms_residuals_swiglu 0.244
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 106 qkv_projections 0.470
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 106 qk-norm_rope_cache_write 0.069
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 106 attention 0.175
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 106 attention_output 0.314
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 106 ffn_gate_+_up 2.377
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 106 ffn_down 1.463
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 106 norms_residuals_swiglu 0.244
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 226 qkv_projections 0.465
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 226 qk-norm_rope_cache_write 0.070
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 226 attention 0.358
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 226 attention_output 0.310
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 226 ffn_gate_+_up 2.357
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 226 ffn_down 1.449
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 226 norms_residuals_swiglu 0.244
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 406 qkv_projections 0.433
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 406 qk-norm_rope_cache_write 0.073
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 406 attention 0.686
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 406 attention_output 0.287
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 406 ffn_gate_+_up 2.153
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 406 ffn_down 1.492
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 406 norms_residuals_swiglu 0.250
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 601 qkv_projections 0.467
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 601 qk-norm_rope_cache_write 0.076
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 601 attention 1.071
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 601 attention_output 0.313
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 601 ffn_gate_+_up 2.357
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 601 ffn_down 1.496
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 601 norms_residuals_swiglu 0.256
+#
 # i7-7567u: 2017 MacBook Pro, macOS 13.7.8, native (x86_64-apple-darwin), AC power, no VM running,
 # no thermal limit, 2026-11-29, with the subnormal-scale fix (9da1b96). One sitting, the fastest of
 # 3 runs per setting (runs within 3% of each other). 4 threads = both cores' hyper-threads. The
@@ -91,3 +646,897 @@ phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 21 64 attention_output 2.724
 phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 21 64 ffn_gate_+_up 21.392
 phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 21 64 ffn_down 10.646
 phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 21 64 logits 10.389
+#
+# i7-7567u at several context lengths, 2026-12-01: dist/share/truth-mac/truth.sh on the 2017 MacBook Pro
+# (i7-7567U, 2 cores / 4 threads, macOS 13.7.8 native, AC power, no VM; no thermal or speed limit in any of
+# its 37 state samples). `examples/infer --profile`, avx2, prompts of N tokens (the M3 sweep's sentence), 16
+# generated, 1, 2 and 4 threads, the three models; 3 repetitions interleaved, the best of them for each number
+# (`calibration/sweep.py --lines-text`). Load average 2.1 before the start (the machine idles at about 2),
+# 3.0-5.1 during the sweep (partly the run's own threads); no quiet gate there. The 3 repetitions differ by a
+# median of 1.4% (prompt), 2.1% (generation), 3.8% (attention phase); 90th percentile 8.0%, 6.0%, 12.0%.
+# Each run maps the model anew, so its first pass also page-faults the weights in (4 KiB pages): that adds a
+# fixed time to the prompt (matrix time per token falls with the prompt's length, SmolLM2 3.3 ms at 16 tokens,
+# 2.2 at 601), which a running airtd does not pay. So these lines keep only the generation (the prompt
+# column is "-"; the measured values are in dist/calibration-raw/pro-2026-12-01/sweep.txt) and the prompts
+# come from the warm runs below.
+i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 16 - 16 69.1
+i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 46 - 16 67.9
+#pm i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 106 - 16 62.5
+#pm i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 226 - 16 55.9
+#pm i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 406 - 16 47.1
+#pm i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 601 - 16 40.2
+i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 16 - 16 121.4
+i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 46 - 16 120.4
+#pm i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 106 - 16 109.2
+#pm i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 226 - 16 98.1
+#pm i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 406 - 16 82.5
+#pm i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 601 - 16 69.4
+i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 16 - 16 134.8
+i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 46 - 16 133.2
+#pm i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 106 - 16 123.3
+#pm i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 226 - 16 109.2
+#pm i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 406 - 16 89.2
+#pm i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 601 - 16 76.5
+i7-7567u Qwen3-0.6B-Q8_0 avx2 1 16 - 16 15.1
+i7-7567u Qwen3-0.6B-Q8_0 avx2 1 46 - 16 15.6
+#pm i7-7567u Qwen3-0.6B-Q8_0 avx2 1 106 - 16 14.4
+#pm i7-7567u Qwen3-0.6B-Q8_0 avx2 1 226 - 16 13.0
+#pm i7-7567u Qwen3-0.6B-Q8_0 avx2 1 406 - 16 10.9
+#pm i7-7567u Qwen3-0.6B-Q8_0 avx2 1 601 - 16 9.2
+i7-7567u Qwen3-0.6B-Q8_0 avx2 2 16 - 16 29.2
+i7-7567u Qwen3-0.6B-Q8_0 avx2 2 46 - 16 28.7
+#pm i7-7567u Qwen3-0.6B-Q8_0 avx2 2 106 - 16 27.5
+#pm i7-7567u Qwen3-0.6B-Q8_0 avx2 2 226 - 16 24.7
+#pm i7-7567u Qwen3-0.6B-Q8_0 avx2 2 406 - 16 20.6
+#pm i7-7567u Qwen3-0.6B-Q8_0 avx2 2 601 - 16 17.2
+i7-7567u Qwen3-0.6B-Q8_0 avx2 4 16 - 16 33.8
+i7-7567u Qwen3-0.6B-Q8_0 avx2 4 46 - 16 33.3
+#pm i7-7567u Qwen3-0.6B-Q8_0 avx2 4 106 - 16 31.6
+#pm i7-7567u Qwen3-0.6B-Q8_0 avx2 4 226 - 16 28.6
+#pm i7-7567u Qwen3-0.6B-Q8_0 avx2 4 406 - 16 24.1
+#pm i7-7567u Qwen3-0.6B-Q8_0 avx2 4 601 - 16 20.8
+i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 16 - 16 9.2
+i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 46 - 16 9.4
+#pm i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 106 - 16 9.2
+#pm i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 226 - 16 8.8
+#pm i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 406 - 16 8.1
+#pm i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 601 - 16 7.6
+i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 16 - 16 18.0
+i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 46 - 16 18.1
+#pm i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 106 - 16 17.9
+#pm i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 226 - 16 17.3
+#pm i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 406 - 16 16.2
+#pm i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 601 - 16 15.3
+i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 16 - 16 20.9
+i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 46 - 16 20.6
+#pm i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 106 - 16 20.3
+#pm i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 226 - 16 19.7
+#pm i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 406 - 16 18.5
+#pm i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 601 - 16 17.6
+# Generation phases at these lengths (ms per generated token).
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 16 16 attention 0.311
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 16 16 qk-norm_rope_cache_write 0.115
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 46 16 attention 0.723
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 46 16 qk-norm_rope_cache_write 0.134
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 106 16 attention 1.678
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 106 16 qk-norm_rope_cache_write 0.133
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 226 16 attention 3.544
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 226 16 qk-norm_rope_cache_write 0.145
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 406 16 attention 6.863
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 406 16 qk-norm_rope_cache_write 0.172
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 601 16 attention 10.872
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 601 16 qk-norm_rope_cache_write 0.186
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 16 16 attention 0.214
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 16 16 qk-norm_rope_cache_write 0.117
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 46 16 attention 0.458
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 46 16 qk-norm_rope_cache_write 0.136
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 106 16 attention 1.072
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 106 16 qk-norm_rope_cache_write 0.137
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 226 16 attention 2.233
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 226 16 qk-norm_rope_cache_write 0.153
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 406 16 attention 4.197
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 406 16 qk-norm_rope_cache_write 0.178
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 601 16 attention 6.399
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 601 16 qk-norm_rope_cache_write 0.189
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 16 16 attention 0.180
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 16 16 qk-norm_rope_cache_write 0.182
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 46 16 attention 0.419
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 46 16 qk-norm_rope_cache_write 0.171
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 106 16 attention 0.897
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 106 16 qk-norm_rope_cache_write 0.175
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 226 16 attention 1.928
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 226 16 qk-norm_rope_cache_write 0.189
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 406 16 attention 3.872
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 406 16 qk-norm_rope_cache_write 0.218
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 601 16 attention 5.919
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 601 16 qk-norm_rope_cache_write 0.240
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 16 16 attention 0.970
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 16 16 qk-norm_rope_cache_write 0.524
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 46 16 attention 2.136
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 46 16 qk-norm_rope_cache_write 0.522
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 106 16 attention 5.417
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 106 16 qk-norm_rope_cache_write 0.561
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 226 16 attention 13.580
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 226 16 qk-norm_rope_cache_write 0.597
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 406 16 attention 29.130
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 406 16 qk-norm_rope_cache_write 0.633
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 601 16 attention 46.380
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 601 16 qk-norm_rope_cache_write 0.635
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 16 16 attention 0.703
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 16 16 qk-norm_rope_cache_write 0.549
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 46 16 attention 1.251
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 46 16 qk-norm_rope_cache_write 0.570
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 106 16 attention 2.762
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 106 16 qk-norm_rope_cache_write 0.586
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 226 16 attention 6.457
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 226 16 qk-norm_rope_cache_write 0.662
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 406 16 attention 14.426
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 406 16 qk-norm_rope_cache_write 0.708
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 601 16 attention 24.739
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 601 16 qk-norm_rope_cache_write 0.676
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 16 16 attention 0.659
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 16 16 qk-norm_rope_cache_write 0.659
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 46 16 attention 1.186
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 46 16 qk-norm_rope_cache_write 0.668
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 106 16 attention 2.553
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 106 16 qk-norm_rope_cache_write 0.697
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 226 16 attention 5.815
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 226 16 qk-norm_rope_cache_write 0.760
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 406 16 attention 11.657
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 406 16 qk-norm_rope_cache_write 0.844
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 601 16 attention 18.992
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 601 16 qk-norm_rope_cache_write 0.815
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 16 16 attention 0.543
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 16 16 qk-norm_rope_cache_write 0.228
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 46 16 attention 1.343
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 46 16 qk-norm_rope_cache_write 0.232
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 106 16 attention 3.091
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 106 16 qk-norm_rope_cache_write 0.237
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 226 16 attention 8.235
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 226 16 qk-norm_rope_cache_write 0.263
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 406 16 attention 18.349
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 406 16 qk-norm_rope_cache_write 0.282
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 601 16 attention 27.369
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 601 16 qk-norm_rope_cache_write 0.301
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 16 16 attention 0.369
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 16 16 qk-norm_rope_cache_write 0.242
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 46 16 attention 0.787
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 46 16 qk-norm_rope_cache_write 0.234
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 106 16 attention 1.697
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 106 16 qk-norm_rope_cache_write 0.253
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 226 16 attention 3.687
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 226 16 qk-norm_rope_cache_write 0.277
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 406 16 attention 6.873
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 406 16 qk-norm_rope_cache_write 0.304
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 601 16 attention 10.394
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 601 16 qk-norm_rope_cache_write 0.313
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 16 16 attention 0.318
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 16 16 qk-norm_rope_cache_write 0.290
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 46 16 attention 0.795
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 46 16 qk-norm_rope_cache_write 0.297
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 106 16 attention 1.445
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 106 16 qk-norm_rope_cache_write 0.311
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 226 16 attention 3.017
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 226 16 qk-norm_rope_cache_write 0.327
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 406 16 attention 5.549
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 406 16 qk-norm_rope_cache_write 0.356
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 601 16 attention 8.864
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 601 16 qk-norm_rope_cache_write 0.384
+#
+# i7-7567u prompts without the first-pass page faults, 2026-12-01 15:02-15:32: dist/share/truth-mac2/truth2.sh on
+# the MacBook Pro (AC power, no thermal limit, every round behind a quiet gate: 1-minute load below 2.6, all 32
+# rounds quiet). `examples/infer --warm --profile` (one untimed pass of the whole prompt first), avx2, raw
+# prompts of 19-232 tokens (the sweep's sentence after a round and length prefix), 1, 2 and 4 threads, the best
+# of 3 rounds (`calibration/sweep.py --prompt-lines-text`).
+# prompt DEVICE MODEL KERNEL THREADS PROMPT_TOKENS PROMPT_TOK_S (a prompt-only run)
+prompt i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 22 185.5
+prompt i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 52 195.9
+prompt i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 112 186.7
+prompt i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 232 164.0
+prompt i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 22 319.5
+prompt i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 52 340.3
+prompt i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 112 326.3
+prompt i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 232 289.8
+prompt i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 22 321.5
+prompt i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 52 338.5
+prompt i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 112 318.8
+prompt i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 232 288.8
+prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 1 22 46.7
+prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 1 52 50.8
+prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 1 112 49.0
+prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 1 232 44.8
+prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 2 22 86.4
+prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 2 52 92.2
+prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 2 112 89.4
+prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 2 232 81.9
+prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 4 22 91.5
+prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 4 52 95.2
+prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 4 112 93.5
+prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 4 232 86.6
+prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 19 19.3
+prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 49 20.0
+prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 109 20.1
+prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 229 19.7
+prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 19 36.2
+prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 49 38.4
+prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 109 37.3
+prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 229 37.0
+prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 19 40.4
+prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 49 42.6
+prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 109 42.5
+prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 229 42.0
+# pphase DEVICE MODEL KERNEL THREADS PROMPT_TOKENS PHASE MS_PER_PROMPT_TOKEN
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 22 qkv_projections 0.769
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 22 qk-norm_rope_cache_write 0.098
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 22 attention 0.122
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 22 attention_output 0.463
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 22 ffn_gate_+_up 2.334
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 22 ffn_down 1.190
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 22 norms_residuals_swiglu 0.268
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 52 qkv_projections 0.706
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 52 qk-norm_rope_cache_write 0.103
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 52 attention 0.281
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 52 attention_output 0.428
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 52 ffn_gate_+_up 2.156
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 52 ffn_down 1.110
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 52 norms_residuals_swiglu 0.249
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 112 qkv_projections 0.693
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 112 qk-norm_rope_cache_write 0.124
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 112 attention 0.621
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 112 attention_output 0.428
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 112 ffn_gate_+_up 2.124
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 112 ffn_down 1.089
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 112 norms_residuals_swiglu 0.247
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 232 qkv_projections 0.692
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 232 qk-norm_rope_cache_write 0.120
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 232 attention 1.357
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 232 attention_output 0.441
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 232 ffn_gate_+_up 2.133
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 232 ffn_down 1.090
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 232 norms_residuals_swiglu 0.249
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 22 qkv_projections 0.416
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 22 qk-norm_rope_cache_write 0.110
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 22 attention 0.082
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 22 attention_output 0.262
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 22 ffn_gate_+_up 1.240
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 22 ffn_down 0.660
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 22 norms_residuals_swiglu 0.276
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 52 qkv_projections 0.387
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 52 qk-norm_rope_cache_write 0.106
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 52 attention 0.160
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 52 attention_output 0.244
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 52 ffn_gate_+_up 1.144
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 52 ffn_down 0.613
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 52 norms_residuals_swiglu 0.253
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 112 qkv_projections 0.379
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 112 qk-norm_rope_cache_write 0.120
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 112 attention 0.332
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 112 attention_output 0.240
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 112 ffn_gate_+_up 1.120
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 112 ffn_down 0.602
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 112 norms_residuals_swiglu 0.251
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 232 qkv_projections 0.379
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 232 qk-norm_rope_cache_write 0.122
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 232 attention 0.716
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 232 attention_output 0.244
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 232 ffn_gate_+_up 1.124
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 232 ffn_down 0.604
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 232 norms_residuals_swiglu 0.254
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 22 qkv_projections 0.390
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 22 qk-norm_rope_cache_write 0.144
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 22 attention 0.065
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 22 attention_output 0.263
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 22 ffn_gate_+_up 1.116
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 22 ffn_down 0.663
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 22 norms_residuals_swiglu 0.388
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 52 qkv_projections 0.362
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 52 qk-norm_rope_cache_write 0.135
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 52 attention 0.140
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 52 attention_output 0.243
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 52 ffn_gate_+_up 1.031
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 52 ffn_down 0.614
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 52 norms_residuals_swiglu 0.384
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 112 qkv_projections 0.361
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 112 qk-norm_rope_cache_write 0.159
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 112 attention 0.303
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 112 attention_output 0.256
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 112 ffn_gate_+_up 1.024
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 112 ffn_down 0.630
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 112 norms_residuals_swiglu 0.386
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 232 qkv_projections 0.369
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 232 qk-norm_rope_cache_write 0.157
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 232 attention 0.622
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 232 attention_output 0.244
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 232 ffn_gate_+_up 1.048
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 232 ffn_down 0.624
+pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 232 norms_residuals_swiglu 0.388
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 22 qkv_projections 5.088
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 22 qk-norm_rope_cache_write 0.512
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 22 attention 0.321
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 22 attention_output 2.533
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 22 ffn_gate_+_up 7.753
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 22 ffn_down 3.777
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 22 norms_residuals_swiglu 0.468
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 52 qkv_projections 4.721
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 52 qk-norm_rope_cache_write 0.488
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 52 attention 0.789
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 52 attention_output 2.322
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 52 ffn_gate_+_up 7.026
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 52 ffn_down 3.473
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 52 norms_residuals_swiglu 0.469
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 112 qkv_projections 4.684
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 112 qk-norm_rope_cache_write 0.489
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 112 attention 1.753
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 112 attention_output 2.331
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 112 ffn_gate_+_up 7.047
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 112 ffn_down 3.469
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 112 norms_residuals_swiglu 0.475
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 232 qkv_projections 4.693
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 232 qk-norm_rope_cache_write 0.514
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 232 attention 3.824
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 232 attention_output 2.319
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 232 ffn_gate_+_up 6.952
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 232 ffn_down 3.458
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 232 norms_residuals_swiglu 0.474
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 22 qkv_projections 2.653
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 22 qk-norm_rope_cache_write 0.474
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 22 attention 0.203
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 22 attention_output 1.342
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 22 ffn_gate_+_up 3.947
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 22 ffn_down 2.035
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 22 norms_residuals_swiglu 0.480
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 52 qkv_projections 2.472
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 52 qk-norm_rope_cache_write 0.480
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 52 attention 0.433
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 52 attention_output 1.255
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 52 ffn_gate_+_up 3.656
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 52 ffn_down 1.883
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 52 norms_residuals_swiglu 0.469
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 112 qkv_projections 2.451
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 112 qk-norm_rope_cache_write 0.495
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 112 attention 0.917
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 112 attention_output 1.249
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 112 ffn_gate_+_up 3.633
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 112 ffn_down 1.845
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 112 norms_residuals_swiglu 0.474
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 232 qkv_projections 2.458
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 232 qk-norm_rope_cache_write 0.506
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 232 attention 1.959
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 232 attention_output 1.251
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 232 ffn_gate_+_up 3.644
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 232 ffn_down 1.863
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 232 norms_residuals_swiglu 0.478
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 22 qkv_projections 2.384
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 22 qk-norm_rope_cache_write 0.577
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 22 attention 0.174
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 22 attention_output 1.251
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 22 ffn_gate_+_up 3.540
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 22 ffn_down 1.893
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 22 norms_residuals_swiglu 0.717
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 52 qkv_projections 2.259
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 52 qk-norm_rope_cache_write 0.611
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 52 attention 0.434
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 52 attention_output 1.180
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 52 ffn_gate_+_up 3.328
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 52 ffn_down 1.752
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 52 norms_residuals_swiglu 0.723
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 112 qkv_projections 2.210
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 112 qk-norm_rope_cache_write 0.601
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 112 attention 0.848
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 112 attention_output 1.167
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 112 ffn_gate_+_up 3.299
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 112 ffn_down 1.751
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 112 norms_residuals_swiglu 0.719
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 232 qkv_projections 2.241
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 232 qk-norm_rope_cache_write 0.602
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 232 attention 1.729
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 232 attention_output 1.174
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 232 ffn_gate_+_up 3.308
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 232 ffn_down 1.729
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 232 norms_residuals_swiglu 0.723
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 19 qkv_projections 5.119
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 19 qk-norm_rope_cache_write 0.188
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 19 attention 0.221
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 19 attention_output 3.436
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 19 ffn_gate_+_up 27.099
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 19 ffn_down 13.702
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 19 norms_residuals_swiglu 0.743
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 49 qkv_projections 5.018
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 49 qk-norm_rope_cache_write 0.198
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 49 attention 0.552
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 49 attention_output 3.376
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 49 ffn_gate_+_up 26.420
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 49 ffn_down 13.262
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 49 norms_residuals_swiglu 0.701
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 109 qkv_projections 4.879
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 109 qk-norm_rope_cache_write 0.197
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 109 attention 1.271
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 109 attention_output 3.275
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 109 ffn_gate_+_up 26.071
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 109 ffn_down 13.008
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 109 norms_residuals_swiglu 0.691
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 229 qkv_projections 4.865
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 229 qk-norm_rope_cache_write 0.201
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 229 attention 2.797
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 229 attention_output 3.285
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 229 ffn_gate_+_up 25.722
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 229 ffn_down 12.913
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 229 norms_residuals_swiglu 0.690
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 19 qkv_projections 2.710
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 19 qk-norm_rope_cache_write 0.169
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 19 attention 0.149
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 19 attention_output 1.809
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 19 ffn_gate_+_up 14.029
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 19 ffn_down 7.326
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 19 norms_residuals_swiglu 0.754
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 49 qkv_projections 2.572
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 49 qk-norm_rope_cache_write 0.191
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 49 attention 0.318
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 49 attention_output 1.723
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 49 ffn_gate_+_up 13.425
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 49 ffn_down 6.883
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 49 norms_residuals_swiglu 0.678
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 109 qkv_projections 2.608
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 109 qk-norm_rope_cache_write 0.197
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 109 attention 0.681
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 109 attention_output 1.785
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 109 ffn_gate_+_up 13.689
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 109 ffn_down 6.955
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 109 norms_residuals_swiglu 0.688
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 229 qkv_projections 2.574
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 229 qk-norm_rope_cache_write 0.201
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 229 attention 1.446
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 229 attention_output 1.743
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 229 ffn_gate_+_up 13.429
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 229 ffn_down 6.879
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 229 norms_residuals_swiglu 0.688
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 19 qkv_projections 2.319
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 19 qk-norm_rope_cache_write 0.244
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 19 attention 0.110
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 19 attention_output 1.614
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 19 ffn_gate_+_up 12.424
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 19 ffn_down 6.359
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 19 norms_residuals_swiglu 1.024
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 49 qkv_projections 2.291
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 49 qk-norm_rope_cache_write 0.256
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 49 attention 0.256
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 49 attention_output 1.533
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 49 ffn_gate_+_up 11.696
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 49 ffn_down 6.068
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 49 norms_residuals_swiglu 1.007
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 109 qkv_projections 2.280
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 109 qk-norm_rope_cache_write 0.260
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 109 attention 0.575
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 109 attention_output 1.533
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 109 ffn_gate_+_up 11.681
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 109 ffn_down 6.014
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 109 norms_residuals_swiglu 1.032
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 229 qkv_projections 2.253
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 229 qk-norm_rope_cache_write 0.260
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 229 attention 1.185
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 229 attention_output 1.537
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 229 ffn_gate_+_up 11.511
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 229 ffn_down 5.967
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 229 norms_residuals_swiglu 1.023
+#
+# (Lines starting "#pm " below and in the i7 blocks above were measured with the position-major cache, before the
+# engine went layer-major on 2026-12-02: every i7 attention phase line, the long-context run lines of the sweep,
+# truth4's long generations and truth5's windows. They are kept for reference and left out of the fit.)
+# i7-7567u, long generations: `examples/infer --profile --warm` on the 448-token chats (the chat text airtd
+# builds, system "assistant number 101-103"), avx2, 2 threads, the best of 3 rounds behind a quiet gate
+# (dist/share/truth-mac4/truth4.sh, 2026-12-01 evening, raw output in dist/calibration-raw/pro-2026-12-01d/).
+# The prompt column is "-": only the generation is used.
+#pm i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 - 448 88.60
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 448 qkv_projections 1.075
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 448 qk-norm_rope_cache_write 0.169
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 448 attention 2.701
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 448 attention_output 0.646
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 448 ffn_gate_+_up 3.150
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 448 ffn_down 1.599
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 448 norms_residuals_swiglu 0.290
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 448 logits 1.629
+#pm i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 - 448 22.20
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 448 qkv_projections 6.966
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 448 qk-norm_rope_cache_write 0.680
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 448 attention 9.034
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 448 attention_output 3.477
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 448 ffn_gate_+_up 10.381
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 448 ffn_down 5.116
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 448 norms_residuals_swiglu 0.540
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 448 logits 8.951
+#pm i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 - 448 15.80
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 448 qkv_projections 4.770
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 448 qk-norm_rope_cache_write 0.297
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 448 attention 4.666
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 448 attention_output 3.217
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 448 ffn_gate_+_up 25.054
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 448 ffn_down 12.396
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 448 norms_residuals_swiglu 0.742
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 448 logits 12.218
+#
+# i7-7567u, attention against position and elapsed time: `examples/infer --profile --warm --window=32`, avx2,
+# 2 threads, one sitting behind a quiet gate (dist/share/truth-mac5/truth5.sh, 2026-12-01 23:32-00:06, raw output
+# in dist/calibration-raw/pro-2026-12-01e/). L: the 448-token chat; its attention per window of 32 tokens as
+# phase lines (prompt column: the window's first position, 33 generated: 32 passes), the median of the rounds (Qwen3 3, the others 2).
+# P / T: 448 tokens all at one position (`--fixed-pos`, after a 489-508-token prompt / after the chat prompt),
+# the median of every window, as one pass at that position (2 generated). S: 32 tokens after the short and the long prompt,
+# the best round. Whole runs: L and S (prompt column "-").
+#pm i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 - 448 88.10
+#pm i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 - 32 112.20
+#pm i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 489 - 32 73.90
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 33 attention 0.514
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 73 33 attention 0.858
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 105 33 attention 1.288
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 137 33 attention 1.468
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 169 33 attention 1.804
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 201 33 attention 2.146
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 233 33 attention 2.463
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 265 33 attention 2.819
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 297 33 attention 3.274
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 329 33 attention 3.599
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 361 33 attention 3.950
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 393 33 attention 4.247
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 425 33 attention 4.640
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 489 2 attention 5.269
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 2 attention 0.368
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 32 attention 0.511
+#pm phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 489 32 attention 5.369
+#pm i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 - 448 21.90
+#pm i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 - 32 27.40
+#pm i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 - 32 18.10
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 33 attention 1.419
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 76 33 attention 2.231
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 108 33 attention 3.459
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 140 33 attention 4.089
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 172 33 attention 5.197
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 204 33 attention 6.427
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 236 33 attention 7.741
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 268 33 attention 8.915
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 300 33 attention 10.750
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 332 33 attention 12.069
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 364 33 attention 14.334
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 396 33 attention 15.853
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 428 33 attention 18.563
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 2 attention 19.098
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 2 attention 1.061
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 32 attention 1.390
+#pm phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 32 attention 19.760
+#pm i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 - 448 15.80
+#pm i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 - 32 17.40
+#pm i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 - 32 15.30
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 33 attention 1.188
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 92 33 attention 1.639
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 124 33 attention 2.130
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 156 33 attention 2.683
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 188 33 attention 3.209
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 220 33 attention 3.838
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 252 33 attention 4.411
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 284 33 attention 4.985
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 316 33 attention 5.411
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 348 33 attention 6.046
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 380 33 attention 6.605
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 412 33 attention 7.300
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 444 33 attention 7.818
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 2 attention 8.906
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 2 attention 0.914
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 32 attention 1.189
+#pm phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 32 attention 8.880
+#
+# m3, attention against position and elapsed time: `calibration/longrun.py` (examples/infer --profile --warm
+# --window=32, dotprod), 2026-12-02, one run per kind behind the quiet gate (raw output in
+# dist/calibration-raw/m3-longrun-2026-12-02/). L: the 448-token chat, its attention per window of 32 tokens as
+# phase lines (prompt column: the window's first position, 33 generated: 32 passes). P / T: 448 tokens all at one
+# position (`--fixed-pos`, after a 490-509-token prompt / after the chat prompt), the median of the windows, as one
+# pass (2 generated). S: 32 tokens after the short and the long prompt. Whole runs: L and S (prompt column "-").
+# Left out, loud during the run: L Llama 2 threads (mediaanalysisd at 99% after it) and P Llama 4 threads (routined
+# 34% after it). Skipped by the gate: L and T of Llama on 2 threads (round 2), so Llama has no 2-thread L or T.
+# Llama's attention here is up to 1.8x the M3 preset beyond about 150 positions while SmolLM2's and Qwen3's are
+# not, and its onset moved between days (the 10:48 sweep matched the preset up to 226 positions); see COST-MODEL.md.
+# The M3 preset was not refitted to these lines.
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 509 2 attention 8.944
+#pm m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 61 - 32 44.00
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 61 32 attention 0.544
+#pm m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 509 - 32 32.30
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 509 32 attention 8.972
+#pm m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 61 - 448 64.00
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 61 33 attention 0.352
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 93 33 attention 0.566
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 125 33 attention 0.932
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 157 33 attention 1.335
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 189 33 attention 1.837
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 221 33 attention 2.221
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 253 33 attention 2.356
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 285 33 attention 2.723
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 317 33 attention 3.245
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 349 33 attention 3.818
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 381 33 attention 4.261
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 413 33 attention 4.547
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 445 33 attention 4.794
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 61 2 attention 0.264
+#pm m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 61 - 32 78.20
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 61 32 attention 0.347
+#pm m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 509 - 32 54.80
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 509 32 attention 5.894
+#pm m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 - 448 296.50
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 33 attention 0.199
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 74 33 attention 0.295
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 106 33 attention 0.398
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 138 33 attention 0.501
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 170 33 attention 0.618
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 202 33 attention 0.730
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 234 33 attention 0.860
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 266 33 attention 0.953
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 298 33 attention 1.070
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 330 33 attention 1.182
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 362 33 attention 1.300
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 394 33 attention 1.416
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 426 33 attention 1.540
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 2 attention 0.137
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 490 2 attention 1.789
+#pm m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 - 32 384.50
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 32 attention 0.190
+#pm m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 490 - 32 242.60
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 490 32 attention 1.775
+#pm m3 Qwen3-0.6B-Q8_0 dotprod 4 45 - 448 67.40
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 45 33 attention 0.750
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 77 33 attention 1.159
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 109 33 attention 1.548
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 141 33 attention 1.948
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 173 33 attention 2.392
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 205 33 attention 3.015
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 237 33 attention 3.775
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 269 33 attention 4.183
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 301 33 attention 5.568
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 333 33 attention 6.894
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 365 33 attention 7.826
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 397 33 attention 8.953
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 429 33 attention 9.765
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 45 2 attention 0.563
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 493 2 attention 11.741
+#pm m3 Qwen3-0.6B-Q8_0 dotprod 4 45 - 32 96.20
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 45 32 attention 0.742
+#pm m3 Qwen3-0.6B-Q8_0 dotprod 4 493 - 32 47.40
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 493 32 attention 11.739
+#
+# i7-7567u, the layer-major cache (the engine's default since 2026-12-02): `examples/infer --profile --warm --window=32`,
+# avx2, one sitting behind the quiet gate, 0 LOUD (dist/share/truth-mac7/truth7.sh, raw output in
+# dist/calibration-raw/pro-2026-12-02g/). L: the 448-token chat on 1, 2 and 4 threads (2 threads: the faster of 2
+# rounds), its attention per 32-token window (prompt column: the window's first position, 33 generated). P / T: 448
+# tokens all at one position (--fixed-pos), the median window, as one pass. S: 32 tokens after the short and the
+# long prompt. Whole runs: L and S (prompt column "-"). "#token": the same chat with --kv-layout=token, for reference.
+i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 - 448 89.90
+# Left out ("#disturbed"): SmolLM2 on 1 thread, whose matrix phases ran 20-50% slower than in every other sitting.
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 33 attention 0.504
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 73 33 attention 0.849
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 105 33 attention 1.089
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 137 33 attention 1.388
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 169 33 attention 1.738
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 201 33 attention 2.007
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 233 33 attention 2.296
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 265 33 attention 2.720
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 297 33 attention 2.921
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 329 33 attention 3.327
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 361 33 attention 3.635
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 393 33 attention 3.972
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 425 33 attention 4.198
+#token i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 - 448 87.60
+#token phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 33 attention 0.511
+#token phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 73 33 attention 0.856
+#token phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 105 33 attention 1.299
+#token phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 137 33 attention 1.491
+#token phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 169 33 attention 1.759
+#token phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 201 33 attention 2.223
+#token phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 233 33 attention 2.436
+#token phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 265 33 attention 2.809
+#token phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 297 33 attention 3.155
+#token phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 329 33 attention 3.616
+#token phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 361 33 attention 3.889
+#token phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 393 33 attention 4.281
+#token phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 425 33 attention 4.535
+i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 41 - 448 95.90
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 41 33 attention 0.581
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 73 33 attention 0.727
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 105 33 attention 1.156
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 137 33 attention 1.350
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 169 33 attention 1.540
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 201 33 attention 1.871
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 233 33 attention 2.128
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 265 33 attention 2.611
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 297 33 attention 2.833
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 329 33 attention 3.142
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 361 33 attention 3.624
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 393 33 attention 3.759
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 425 33 attention 4.066
+#disturbed i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 41 - 448 34.60
+#disturbed phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 41 33 attention 1.017
+#disturbed phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 73 33 attention 1.891
+#disturbed phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 105 33 attention 3.032
+#disturbed phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 137 33 attention 3.904
+#disturbed phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 169 33 attention 4.533
+#disturbed phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 201 33 attention 5.386
+#disturbed phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 233 33 attention 6.089
+#disturbed phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 265 33 attention 6.797
+#disturbed phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 297 33 attention 7.452
+#disturbed phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 329 33 attention 9.344
+#disturbed phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 361 33 attention 9.389
+#disturbed phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 393 33 attention 9.489
+#disturbed phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 425 33 attention 9.535
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 489 2 attention 4.707
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 2 attention 0.381
+i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 - 32 110.50
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 32 attention 0.529
+i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 489 - 32 74.10
+phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 489 32 attention 4.818
+i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 - 448 22.20
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 33 attention 1.349
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 76 33 attention 2.146
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 108 33 attention 2.963
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 140 33 attention 3.940
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 172 33 attention 4.933
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 204 33 attention 6.282
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 236 33 attention 7.451
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 268 33 attention 8.660
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 300 33 attention 10.220
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 332 33 attention 11.352
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 364 33 attention 13.713
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 396 33 attention 15.104
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 428 33 attention 15.564
+#token i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 - 448 21.80
+#token phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 33 attention 1.534
+#token phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 76 33 attention 2.202
+#token phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 108 33 attention 3.092
+#token phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 140 33 attention 3.998
+#token phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 172 33 attention 5.202
+#token phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 204 33 attention 6.292
+#token phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 236 33 attention 8.529
+#token phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 268 33 attention 8.881
+#token phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 300 33 attention 10.609
+#token phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 332 33 attention 11.915
+#token phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 364 33 attention 15.292
+#token phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 396 33 attention 15.692
+#token phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 428 33 attention 18.074
+i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 - 448 25.50
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 33 attention 1.317
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 76 33 attention 2.092
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 108 33 attention 3.054
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 140 33 attention 3.965
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 172 33 attention 4.516
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 204 33 attention 5.375
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 236 33 attention 6.670
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 268 33 attention 7.309
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 300 33 attention 8.242
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 332 33 attention 9.225
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 364 33 attention 10.487
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 396 33 attention 11.857
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 428 33 attention 13.118
+i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 - 448 11.70
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 33 attention 2.444
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 76 33 attention 4.715
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 108 33 attention 6.990
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 140 33 attention 9.771
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 172 33 attention 12.809
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 204 33 attention 15.466
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 236 33 attention 16.729
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 268 33 attention 18.322
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 300 33 attention 20.639
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 332 33 attention 23.542
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 364 33 attention 26.099
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 396 33 attention 28.808
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 428 33 attention 31.900
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 2 attention 18.046
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 2 attention 1.015
+i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 - 32 27.60
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 32 attention 1.342
+i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 - 32 17.20
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 32 attention 23.086
+i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 - 448 15.70
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 33 attention 1.101
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 92 33 attention 1.603
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 124 33 attention 2.061
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 156 33 attention 2.571
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 188 33 attention 3.206
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 220 33 attention 3.724
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 252 33 attention 4.176
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 284 33 attention 5.043
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 316 33 attention 5.330
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 348 33 attention 5.915
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 380 33 attention 6.470
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 412 33 attention 7.018
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 444 33 attention 8.126
+#token i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 - 448 15.70
+#token phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 33 attention 1.143
+#token phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 92 33 attention 1.615
+#token phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 124 33 attention 2.132
+#token phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 156 33 attention 2.658
+#token phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 188 33 attention 3.205
+#token phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 220 33 attention 3.731
+#token phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 252 33 attention 4.326
+#token phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 284 33 attention 5.085
+#token phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 316 33 attention 5.444
+#token phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 348 33 attention 6.070
+#token phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 380 33 attention 6.554
+#token phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 412 33 attention 7.173
+#token phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 444 33 attention 7.815
+i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 - 448 18.00
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 33 attention 1.075
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 92 33 attention 1.382
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 124 33 attention 1.777
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 156 33 attention 2.477
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 188 33 attention 2.926
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 220 33 attention 3.332
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 252 33 attention 3.410
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 284 33 attention 3.798
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 316 33 attention 4.511
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 348 33 attention 4.866
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 380 33 attention 5.337
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 412 33 attention 5.868
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 444 33 attention 6.300
+i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 - 448 8.20
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 33 attention 1.933
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 92 33 attention 2.901
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 124 33 attention 3.945
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 156 33 attention 5.375
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 188 33 attention 6.953
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 220 33 attention 8.729
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 252 33 attention 10.144
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 284 33 attention 12.300
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 316 33 attention 14.106
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 348 33 attention 15.956
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 380 33 attention 17.745
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 412 33 attention 19.361
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 444 33 attention 21.097
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 2 attention 8.541
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 2 attention 0.871
+i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 - 32 17.20
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 32 attention 1.121
+i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 - 32 14.50
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 32 attention 9.243
+#
+# m3, the layer-major cache: `examples/infer --profile --warm --window=32 --kv-layout=layer` (the default), dotprod, 448
+# tokens after the chat prompt (L, 4 threads) and all at the end of a 509-token prompt (P, --fixed-pos, 2 and 4 threads),
+# 2026-12-02 (dist/calibration-raw/m3-layout-ab-2026-12-02 and m3-layout-build-2026-12-02). Every one of these runs was
+# LOUD (load 4-6: Spotlight, mediaanalysisd); 2-4 rounds each, the best of them per window and per whole run.
+m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 61 - 448 72.10
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 61 33 attention 0.287
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 93 33 attention 0.397
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 125 33 attention 0.513
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 157 33 attention 0.619
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 189 33 attention 0.729
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 221 33 attention 0.840
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 253 33 attention 0.945
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 285 33 attention 1.048
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 317 33 attention 1.161
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 349 33 attention 1.266
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 381 33 attention 1.383
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 413 33 attention 1.511
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 445 33 attention 1.672
+m3 Qwen3-0.6B-Q8_0 dotprod 4 45 - 448 73.70
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 45 33 attention 0.757
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 77 33 attention 1.212
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 109 33 attention 1.660
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 141 33 attention 2.072
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 173 33 attention 2.412
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 205 33 attention 2.777
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 237 33 attention 3.127
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 269 33 attention 3.586
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 301 33 attention 3.959
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 333 33 attention 4.346
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 365 33 attention 4.725
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 397 33 attention 5.065
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 429 33 attention 5.427
+m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 - 448 288.30
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 33 attention 0.197
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 74 33 attention 0.325
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 106 33 attention 0.415
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 138 33 attention 0.538
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 170 33 attention 0.669
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 202 33 attention 0.773
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 234 33 attention 0.874
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 266 33 attention 1.005
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 298 33 attention 1.123
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 330 33 attention 1.247
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 362 33 attention 1.433
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 394 33 attention 1.525
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 426 33 attention 1.615
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 509 2 attention 3.048
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 509 2 attention 2.104

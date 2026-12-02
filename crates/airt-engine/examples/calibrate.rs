@@ -11,10 +11,15 @@
 //! the four-input factor, memory bandwidth per thread and in total, the
 //! threads' hand-off cost, the hyper-thread gain) to minimize the squared
 //! log error, generation weighted 1 and prompts 0.5, and prints them.
+//! `--only=a,b`: fit only these numbers (names as `--fit` prints them), the
+//! others staying as the preset has them.
 //! `--holdout`: for each model, fit on the other models' runs and check on its
 //! own, which the fit has not seen. `phase` lines (one phase's milliseconds per
-//! generated token) also enter the fit, weighted 0.5: they separate costs that
-//! whole runs cannot, such as Q4_K's from Q6_K's in a Q4_K_M model.
+//! generated token) and `pphase` lines (one phase's milliseconds per prompt
+//! token) also enter the fit, weighted 0.5: they separate costs that whole runs
+//! cannot, such as Q4_K's from Q6_K's in a Q4_K_M model, or attention's and the
+//! rotary positions' from the matrices' at each context length. When there are
+//! more phase lines than runs, the phase lines together weigh half the runs.
 
 use airt_engine::device::{self, Device, FORMATS};
 use airt_engine::infer::{Logits, PHASE_NAMES};
@@ -22,7 +27,8 @@ use airt_engine::model::Model;
 use airt_engine::quant::Kernel;
 use std::collections::HashMap;
 
-/// One phase's measured time per generated token in a run (`phase` lines).
+/// One phase's measured time per generated token in a run (`phase` lines), or
+/// per prompt token (`pphase` lines: `generated` is 0).
 struct Phase {
     model: String,
     kernel: Kernel,
@@ -50,14 +56,28 @@ fn predict(models: &HashMap<String, Model>, dev: &Device, r: &Run) -> (f64, f64)
     let m = &models[&r.model];
     let dev = dev.clone().with_kernel(r.kernel);
     let p = device::prompt_tok_s(m, &dev, r.threads, r.prompt_tokens, 16);
+    if r.generated == 0 {
+        return (p, 0.0);
+    }
     let secs: f64 = (r.prompt_tokens..r.prompt_tokens + r.generated - 1).map(|pos| device::pass_seconds(m, &dev, r.threads, pos, 1, Logits::Last)).sum();
     (p, r.generated as f64 / secs.max(1e-12))
 }
 
-/// A phase's predicted milliseconds per generated token, averaged as `examples/infer` averages it.
+/// A phase's predicted milliseconds per generated token (or per prompt token,
+/// the prompt in batches of 16), averaged as `examples/infer` averages it.
 fn predict_phase(models: &HashMap<String, Model>, dev: &Device, ph: &Phase) -> f64 {
     let m = &models[&ph.model];
     let dev = dev.clone().with_kernel(ph.kernel);
+    if ph.generated == 0 {
+        let (mut secs, mut pos) = (0.0, 0);
+        while pos < ph.prompt_tokens {
+            let n = 16.min(ph.prompt_tokens - pos);
+            let want = if pos + n == ph.prompt_tokens { Logits::Last } else { Logits::None };
+            secs += device::predict(m, &dev, ph.threads, pos, n, want)[ph.phase].seconds();
+            pos += n;
+        }
+        return secs / ph.prompt_tokens as f64 * 1e3;
+    }
     let passes = ph.prompt_tokens..ph.prompt_tokens + ph.generated - 1;
     let n = passes.len().max(1) as f64;
     passes.map(|pos| device::predict(m, &dev, ph.threads, pos, 1, Logits::Last)[ph.phase].seconds()).sum::<f64>() / n * 1e3
@@ -67,11 +87,16 @@ fn loss(models: &HashMap<String, Model>, dev: &Device, runs: &[&Run], phases: &[
     let r: f64 = runs
         .iter()
         .map(|r| {
+            // A run line may hold only one of the two ("-", or a `prompt` line): no term for the other.
             let (p, g) = predict(models, dev, r);
-            (g / r.gen_tok_s).ln().powi(2) + 0.5 * (p / r.prompt_tok_s).ln().powi(2)
+            let gen = if r.gen_tok_s > 0.0 { (g / r.gen_tok_s).ln().powi(2) } else { 0.0 };
+            let prompt = if r.prompt_tok_s > 0.0 { 0.5 * (p / r.prompt_tok_s).ln().powi(2) } else { 0.0 };
+            gen + prompt
         })
         .sum();
-    let p: f64 = phases.iter().map(|ph| 0.5 * (predict_phase(models, dev, ph) / ph.ms).ln().powi(2)).sum();
+    // The phase lines weigh as much together as half the runs: many phase lines must not outweigh the runs.
+    let w = 0.5 * (runs.len() as f64 / phases.len().max(1) as f64).min(1.0);
+    let p: f64 = phases.iter().map(|ph| w * (predict_phase(models, dev, ph) / ph.ms).ln().powi(2)).sum();
     r + p
 }
 
@@ -83,18 +108,33 @@ fn params(d: &mut Device, formats: &[bool; 3]) -> Vec<(&'static str, *mut f64)> 
             v.push((["mac_cost Q8_0", "mac_cost Q4/Q5", "mac_cost Q6_K"][g], &mut d.mac_cost[g]));
         }
     }
-    v.push(("batched", &mut d.batched));
+    for (g, &used) in formats.iter().enumerate() {
+        if used {
+            v.push((["batched Q8_0", "batched Q4/Q5", "batched Q6_K"][g], &mut d.batched[g]));
+        }
+    }
+    v.push(("attn_mac_cost", &mut d.attn_mac_cost));
+    v.push(("attn_pos_cost", &mut d.attn_pos_cost));
+    v.push(("attn_cache_cost", &mut d.attn_cache_cost));
+    v.push(("attn_cache_pos_cost", &mut d.attn_cache_pos_cost));
+    v.push(("attn_kv_cost", &mut d.attn_kv_cost));
+    v.push(("attn_thread_cost", &mut d.attn_thread_cost));
+    v.push(("rope_cost", &mut d.rope_cost));
+    v.push(("norm_cost", &mut d.norm_cost));
+    v.push(("silu_cost", &mut d.silu_cost));
     v.push(("core_gbs", &mut d.core_gbs));
     v.push(("mem_gbs", &mut d.mem_gbs));
     v.push(("sync_us", &mut d.sync_us));
+    v.push(("core_cost", &mut d.core_cost));
     if d.smt > 1 {
         v.push(("smt_gain", &mut d.smt_gain));
+        v.push(("smt_serial_cost", &mut d.smt_serial_cost));
     }
     v
 }
 
-/// Coordinate descent in multiplicative steps.
-fn fit(models: &HashMap<String, Model>, start: &Device, runs: &[&Run], phases: &[&Phase]) -> Device {
+/// Coordinate descent in multiplicative steps, over the numbers named in `only` (all if empty).
+fn fit(models: &HashMap<String, Model>, start: &Device, runs: &[&Run], phases: &[&Phase], only: &[&str]) -> Device {
     let mut d = start.clone();
     let own: Vec<&Run> = runs.iter().copied().filter(|r| r.kernel == d.kernel).collect();
     let own_phases: Vec<&Phase> = phases.iter().copied().filter(|p| p.kernel == d.kernel).collect();
@@ -110,12 +150,12 @@ fn fit(models: &HashMap<String, Model>, start: &Device, runs: &[&Run], phases: &
             }
         }
     }
-    let n = params(&mut d, &formats).len();
+    let chosen: Vec<usize> = params(&mut d, &formats).iter().enumerate().filter(|(_, (name, _))| only.is_empty() || only.contains(name)).map(|(i, _)| i).collect();
     let mut best = loss(models, &d, &own, &own_phases);
     let mut step = 0.5;
     while step > 1e-3 {
         let mut improved = false;
-        for i in 0..n {
+        for &i in &chosen {
             for f in [1.0 + step, 1.0 / (1.0 + step)] {
                 let mut t = d.clone();
                 let p = params(&mut t, &formats)[i].1;
@@ -147,12 +187,17 @@ fn report(models: &HashMap<String, Model>, dev: &Device, runs: &[&Run], label: &
     let mut gen_errors = Vec::new();
     for r in runs {
         let (p, g) = predict(models, dev, r);
-        let (ep, eg) = (100.0 * (p / r.prompt_tok_s - 1.0), 100.0 * (g / r.gen_tok_s - 1.0));
-        gen_errors.push(eg);
-        println!(
-            "  {:<30} {:<8} {:>3} | {:>9.1} {:>9.1} {:>+6.1}% | {:>9.1} {:>9.1} {:>+6.1}%",
-            r.model, r.kernel.name(), r.threads, r.prompt_tok_s, p, ep, r.gen_tok_s, g, eg
-        );
+        let cell = |meas: f64, pred: f64| {
+            if meas > 0.0 {
+                format!("{:>9.1} {:>9.1} {:>+6.1}%", meas, pred, 100.0 * (pred / meas - 1.0))
+            } else {
+                format!("{:>9} {:>9} {:>7}", "-", "-", "-")
+            }
+        };
+        if r.gen_tok_s > 0.0 {
+            gen_errors.push(100.0 * (g / r.gen_tok_s - 1.0));
+        }
+        println!("  {:<30} {:<8} {:>3} | {} | {}", r.model, r.kernel.name(), r.threads, cell(r.prompt_tok_s, p), cell(r.gen_tok_s, g));
     }
     gen_errors
 }
@@ -160,8 +205,8 @@ fn report(models: &HashMap<String, Model>, dev: &Device, runs: &[&Run], label: &
 fn print_device(d: &Device) {
     let costs: Vec<String> = d.mac_cost.iter().zip(FORMATS).map(|(c, f)| format!("{f} {c:.3}")).collect();
     println!(
-        "  fitted: mac_cost [{}] (at ipc_matrix {}), batched {:.3}, core_gbs {:.2}, mem_gbs {:.2}, sync_us {:.2}, smt_gain {:.3}",
-        costs.join(", "), d.ipc_matrix, d.batched, d.core_gbs, d.mem_gbs, d.sync_us, d.smt_gain
+        "  fitted: mac_cost [{}] (at ipc_matrix {}), batched {:.3?}, attn_mac_cost {:.3}, attn_pos_cost {:.2}, attn_cache_cost {:.4}, attn_cache_pos_cost {:.3}, attn_kv_cost {:.3}, attn_thread_cost {:.3}, rope_cost {:.2}, norm_cost {:.2}, silu_cost {:.2} (at ipc_float {}), core_gbs {:.2}, mem_gbs {:.2}, sync_us {:.2}, smt_gain {:.3}, smt_serial_cost {:.3}, core_cost {:.3}",
+        costs.join(", "), d.ipc_matrix, d.batched, d.attn_mac_cost, d.attn_pos_cost, d.attn_cache_cost, d.attn_cache_pos_cost, d.attn_kv_cost, d.attn_thread_cost, d.rope_cost, d.norm_cost, d.silu_cost, d.ipc_float, d.core_gbs, d.mem_gbs, d.sync_us, d.smt_gain, d.smt_serial_cost, d.core_cost
     );
 }
 
@@ -190,12 +235,25 @@ fn main() {
         .filter(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty())
         .filter_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
+            // DEVICE MODEL KERNEL THREADS PROMPT_TOKENS PROMPT_TOK_S|- GENERATED GEN_TOK_S, or
+            // prompt DEVICE MODEL KERNEL THREADS PROMPT_TOKENS PROMPT_TOK_S (a prompt-only run)
+            if f.len() == 7 && f[0] == "prompt" && f[1] == dev.name {
+                return Some(Run {
+                    model: f[2].to_string(),
+                    kernel: Kernel::parse(f[3]).unwrap_or_else(|| panic!("unknown kernel {}", f[3])),
+                    threads: f[4].parse().unwrap(),
+                    prompt_tokens: f[5].parse().unwrap(),
+                    prompt_tok_s: f[6].parse().unwrap(),
+                    generated: 0,
+                    gen_tok_s: 0.0,
+                });
+            }
             (f.len() == 8 && f[0] == dev.name).then(|| Run {
                 model: f[1].to_string(),
                 kernel: Kernel::parse(f[2]).unwrap_or_else(|| panic!("unknown kernel {}", f[2])),
                 threads: f[3].parse().unwrap(),
                 prompt_tokens: f[4].parse().unwrap(),
-                prompt_tok_s: f[5].parse().unwrap(),
+                prompt_tok_s: if f[5] == "-" { 0.0 } else { f[5].parse().unwrap() },
                 generated: f[6].parse().unwrap(),
                 gen_tok_s: f[7].parse().unwrap(),
             })
@@ -203,18 +261,21 @@ fn main() {
         .collect();
     let runs: Vec<&Run> = runs.iter().filter(|r| has("--all-kernels") || r.kernel == dev.kernel).collect();
     // phase DEVICE MODEL KERNEL THREADS PROMPT_TOKENS GENERATED PHASE MS_PER_TOKEN (generation)
+    // pphase DEVICE MODEL KERNEL THREADS PROMPT_TOKENS PHASE MS_PER_PROMPT_TOKEN
+    let phase_index = |name: &str| PHASE_NAMES.iter().position(|n| n.replace(' ', "_").replace(',', "") == name).unwrap_or_else(|| panic!("unknown phase {name}"));
     let phases: Vec<Phase> = text
         .lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
-            (f.len() == 9 && f[0] == "phase" && f[1] == dev.name).then(|| Phase {
+            let prompt = f.len() == 8 && f[0] == "pphase";
+            ((f.len() == 9 && f[0] == "phase" || prompt) && f[1] == dev.name).then(|| Phase {
                 model: f[2].to_string(),
                 kernel: Kernel::parse(f[3]).unwrap_or_else(|| panic!("unknown kernel {}", f[3])),
                 threads: f[4].parse().unwrap(),
                 prompt_tokens: f[5].parse().unwrap(),
-                generated: f[6].parse().unwrap(),
-                phase: PHASE_NAMES.iter().position(|n| n.replace(' ', "_").replace(',', "") == f[7]).unwrap_or_else(|| panic!("unknown phase {}", f[7])),
-                ms: f[8].parse().unwrap(),
+                generated: if prompt { 0 } else { f[6].parse().unwrap() },
+                phase: phase_index(if prompt { f[6] } else { f[7] }),
+                ms: f[f.len() - 1].parse().unwrap(),
             })
         })
         .collect();
@@ -235,15 +296,20 @@ fn main() {
     let e = report(&models, &dev, &runs, "preset as it is:");
     println!("  {}", summary(&e));
     if has("--fit") {
-        let fitted = fit(&models, &dev, &runs, &phases);
+        let only: Vec<&str> = flag("--only=").map(|v| v.split(',').collect()).unwrap_or_default();
+        let fitted = fit(&models, &dev, &runs, &phases, &only);
         let e = report(&models, &fitted, &runs, "\nfitted to all runs:");
         print_device(&fitted);
         println!("  {}", summary(&e));
         if !phases.is_empty() {
-            println!("  phases (ms per generated token): measured, predicted");
+            println!("  phases (ms per generated token, or per prompt token for \"prompt\"): measured, predicted");
             for ph in &phases {
                 let p = predict_phase(&models, &fitted, ph);
-                println!("    {:<30} {:<8} {:>2} {:<28} {:>8.3} {:>8.3} {:>+6.1}%", ph.model, ph.kernel.name(), ph.threads, PHASE_NAMES[ph.phase], ph.ms, p, 100.0 * (p / ph.ms - 1.0));
+                let what = if ph.generated == 0 { "prompt" } else { "generate" };
+                println!(
+                    "    {:<30} {:<8} {:>2} {:>4} {:<8} {:<28} {:>8.3} {:>8.3} {:>+6.1}%",
+                    ph.model, ph.kernel.name(), ph.threads, ph.prompt_tokens, what, PHASE_NAMES[ph.phase], ph.ms, p, 100.0 * (p / ph.ms - 1.0)
+                );
             }
         }
     }
@@ -255,7 +321,7 @@ fn main() {
             let train: Vec<&Run> = runs.iter().copied().filter(|r| &r.model != name).collect();
             let test: Vec<&Run> = runs.iter().copied().filter(|r| &r.model == name).collect();
             let train_phases: Vec<&Phase> = phases.iter().copied().filter(|p| &p.model != name).collect();
-            let fitted = fit(&models, &dev, &train, &train_phases);
+            let fitted = fit(&models, &dev, &train, &train_phases, &[]);
             all.extend(report(&models, &fitted, &test, &format!("\nfitted without {name}, checked on it:")));
         }
         println!("  held out: {}", summary(&all));

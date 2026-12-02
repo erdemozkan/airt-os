@@ -57,10 +57,50 @@ pub struct Device {
     /// device for the others, where the instructions are not counted (then they
     /// are "instructions at `ipc_matrix`": only their product with it is known).
     pub mac_cost: [f64; 3],
-    /// Factor on `mac_cost` for the four-input kernels (prompts, drafts).
-    pub batched: f64,
+    /// Factor on `mac_cost` for the four-input kernels (prompts, drafts), by format
+    /// group: they decode each block of weights once for four inputs, which saves
+    /// more where decoding costs more.
+    pub batched: [f64; 3],
+    /// Attention, in instructions at `ipc_float`: per multiply-add of the scores
+    /// and the weighted sum, and per (query head, cached position) for what each
+    /// position costs besides them (reading its cache slot, the softmax step).
+    pub attn_mac_cost: f64,
+    pub attn_pos_cost: f64,
+    /// More instructions per attention multiply-add of one token for each MB of
+    /// key/value cache the pass reads: the longer the context, the less of the cache
+    /// stays in the processor's caches, and each read waits longer. The tokens of a
+    /// batch read the same positions together, so a batch pays it once, not per token.
+    pub attn_cache_cost: f64,
+    /// The same per (key/value head, position read) once per pass: a read that misses the caches
+    /// waits per access (latency, the page table) whatever the head's width, and the query heads
+    /// that share a key/value head find its slot in the cache after the first. The i7 fits this
+    /// form (attention per window of 448-token generations, COST-MODEL.md); the M3 keeps the per
+    /// multiply-add form, where a per-position form did not fit better.
+    pub attn_cache_pos_cost: f64,
+    /// Instructions at `ipc_float` per cached key or value number read, counted once per
+    /// key/value head (the query heads that share it find its rows in the caches): with a
+    /// layer-major cache the M3's attention follows this, not the multiply-adds (COST-MODEL.md).
+    pub attn_kv_cost: f64,
+    /// Attention on several threads: each thread's share takes this much longer for
+    /// every other thread working with it (0.2 = 20%): they share the caches and the
+    /// memory the keys and values come from.
+    pub attn_thread_cost: f64,
+    /// Instructions at `ipc_float` per rotary-position operation (sine, cosine, rotation).
+    pub rope_cost: f64,
+    /// Instructions at `ipc_float` per element-wise operation of the RMS norms and residual
+    /// additions (and of a model's query/key norms), which run on one thread.
+    pub norm_cost: f64,
+    /// Instructions at `ipc_float` per value of SwiGLU (an exponential and three operations).
+    pub silu_cost: f64,
     /// Extra computing a core's second hardware thread adds (0.2 = 20%).
     pub smt_gain: f64,
+    /// How much longer the one-thread phases (embedding, norms, rotary positions) take when
+    /// the threads use the cores' second hardware threads: the pool's waiting workers share
+    /// the core with the thread doing that work (0.5 = 50%).
+    pub smt_serial_cost: f64,
+    /// Each core computes this much slower for every other core in use (0.05 = 5%): the clock
+    /// with several cores busy is lower than one core's boost, and they share caches.
+    pub core_cost: f64,
     /// Memory bandwidth all threads reach together (GB/s, 1e9 bytes).
     pub mem_gbs: f64,
     /// The memory's specified peak bandwidth (GB/s): an upper bound for `mem_gbs`.
@@ -89,16 +129,33 @@ pub fn presets() -> Vec<Device> {
             ipc_matrix: 6.6,
             ipc_float: 4.0,
             mac_cost: [0.670, 0.842, 1.084],
-            batched: 0.530,
+            batched: [0.576, 0.458, 0.585],
+            attn_mac_cost: 0.0,
+            attn_pos_cost: 0.0,
+            attn_cache_cost: 0.0,
+            attn_cache_pos_cost: 0.0,
+            attn_kv_cost: 9.282,
+            attn_thread_cost: 0.092,
+            rope_cost: 7.37,
+            norm_cost: 2.20,
+            silu_cost: 26.33,
             smt_gain: 0.0,
+            smt_serial_cost: 0.0,
+            core_cost: 0.073,
             mem_gbs: 61.8,
             peak_gbs: 100.0,
             core_gbs: 61.2,
             sync_us: 0.0,
             source: "ipc_matrix from SmolLM2 Q8_0 neon on one thread (27 G instructions/s, 1 per multiply-add counted \
-                     by kwemu); mac_cost, batched, memory and sync fitted to the 6 dotprod runs in \
-                     calibration/measurements.txt and Llama's 10 phase times (generation within 4.7%; with \
-                     a model left out of the fit, 3.0% on average)",
+                     by kwemu); mac_cost, memory and sync fitted to the 6 dotprod runs of 2026-11-29 and Llama's \
+                     phase times; batched, attention and rotary fitted, the rest held, to 54 runs at 16-601 \
+                     positions on 1, 2 and 4 threads and their phase times (calibration/sweep.py, 2026-12-01, \
+                     quiet); norms, SwiGLU, rotary and core_cost fitted to the prompt and generation phase times \
+                     (2026-12-01 evening); attention refitted for the layer-major cache as one cost per key or value \
+                     number read (attn_kv_cost) and the thread term, to the attention per 32-token window of \
+                     448-token generations on 4 threads and two 509-position runs (2026-12-02, loud: the best of 2-4 \
+                     rounds): those windows within 5% (SmolLM2 within 10%), generation within 5% for 20 of the 27 \
+                     layer-major-era runs, 10.4% at worst",
             calibrated: true,
         },
         Device {
@@ -111,15 +168,37 @@ pub fn presets() -> Vec<Device> {
             ipc_matrix: 3.0,
             ipc_float: 2.5,
             mac_cost: [1.305, 1.111, 1.027],
-            batched: 0.464,
+            batched: [0.392, 0.517, 0.570],
+            attn_mac_cost: 1.797,
+            attn_pos_cost: 230.5,
+            attn_cache_cost: 0.0,
+            attn_cache_pos_cost: 21.04,
+            attn_kv_cost: 0.0,
+            attn_thread_cost: 0.0,
+            rope_cost: 13.53,
+            norm_cost: 2.01,
+            silu_cost: 50.33,
             smt_gain: 0.123,
+            smt_serial_cost: 0.335,
+            core_cost: 0.0,
             mem_gbs: 21.0,
             peak_gbs: 34.1,
             core_gbs: 20.5,
             sync_us: 5.8,
-            source: "fitted to the 9 avx2 runs and 45 phase times in calibration/measurements.txt, measured after the \
-                     subnormal-scale fix (generation within 5.7%, 2.6% on average; a Q8_0 model left out of the \
-                     fit within 6%); mac_cost is in instructions at the assumed ipc_matrix 3",
+            source: "mac_cost, memory, sync and smt_gain fitted to the 9 avx2 runs and 45 phase times of 2026-11-29 \
+                     (after the subnormal-scale fix; mac_cost in instructions at the assumed ipc_matrix 3); batched, \
+                     attention and rotary fitted, the rest held, to 54 runs at 16-601 positions on 1, 2 and 4 threads \
+                     and their phase times (truth.sh on the MacBook Pro, 2026-12-01): generation within 5% for 56 of \
+                     63 runs, 8.9% at worst; airtd chats of 96 tokens within 3.8%; norms, SwiGLU, rotary and \
+                     smt_serial_cost fitted to the phase times; batched (and core_cost, which fits to 0) fitted to \
+                     36 prompts without the first-pass page faults (truth2.sh, 2026-12-01): within 5% for 24, 11% at \
+                     worst; airtd prompts of 19-232 tokens on 1, 2 and 4 threads within 5% for 25 of 36; attention \
+                     refitted with its cache term per position read, adding 3 warm 448-token generations and \
+                     their phase times (truth4, 2026-12-01); attention refitted with its cache term per key/value head \
+                     and position read, adding its time per 32-token window of 448-token generations (truth5, \
+                     2026-12-01); attention refitted (same form) to the layer-major cache's windows of 448-token \
+                     generations on 1, 2 and 4 threads (truth7, 2026-12-02): generation within 5% for 38 of 41 runs, \
+                     7.2% at worst; airtd chats of 96 and 448 tokens within 3.2%",
             calibrated: true,
         },
         Device {
@@ -132,13 +211,27 @@ pub fn presets() -> Vec<Device> {
             ipc_matrix: 3.0,
             ipc_float: 2.0,
             mac_cost: [0.670, 0.842, 1.084],
-            batched: 0.530,
+            batched: [0.576, 0.458, 0.585],
+            attn_mac_cost: 0.0,
+            attn_pos_cost: 0.0,
+            attn_cache_cost: 0.0,
+            attn_cache_pos_cost: 0.0,
+            attn_kv_cost: 9.282,
+            attn_thread_cost: 0.0,
+            rope_cost: 7.37,
+            norm_cost: 2.1,
+            silu_cost: 26.33,
             smt_gain: 0.0,
+            smt_serial_cost: 0.0,
+            core_cost: 0.0,
             mem_gbs: 10.0,
             peak_gbs: 17.1,
             core_gbs: 6.0,
             sync_us: 5.0,
-            source: "the dotprod kernel's costs fitted on the M3; the rest estimated from the specification (A76: 4-wide, \
+            source: "the dotprod kernel's costs, rotary and SwiGLU fitted on the M3, attention as on the M3 with the layer-major \
+                     cache (one cost per key or value number read, no growth per MB of cache; a small last-level \
+                     cache may still need one, as the i7 does), norms between the M3 and the i7 (2.2 and 2.0); no \
+                     core_cost (unknown); no thread term (private L2 per core, as on the i7), all guesses; the rest estimated from the specification (A76: 4-wide, \
                      two 128-bit SIMD pipes); to calibrate on a Pi 5",
             calibrated: false,
         },
@@ -152,13 +245,27 @@ pub fn presets() -> Vec<Device> {
             ipc_matrix: 3.2,
             ipc_float: 2.2,
             mac_cost: [0.670, 0.842, 1.084],
-            batched: 0.530,
+            batched: [0.576, 0.458, 0.585],
+            attn_mac_cost: 0.0,
+            attn_pos_cost: 0.0,
+            attn_cache_cost: 0.0,
+            attn_cache_pos_cost: 0.0,
+            attn_kv_cost: 9.282,
+            attn_thread_cost: 0.0,
+            rope_cost: 7.37,
+            norm_cost: 2.1,
+            silu_cost: 26.33,
             smt_gain: 0.0,
+            smt_serial_cost: 0.0,
+            core_cost: 0.0,
             mem_gbs: 45.0,
             peak_gbs: 68.0,
             core_gbs: 12.0,
             sync_us: 6.0,
-            source: "the dotprod kernel's costs fitted on the M3; the rest estimated from the specification (A78: 4-wide, \
+            source: "the dotprod kernel's costs, rotary and SwiGLU fitted on the M3, attention as on the M3 with the layer-major \
+                     cache (one cost per key or value number read, no growth per MB of cache; a small last-level \
+                     cache may still need one, as the i7 does), norms between the M3 and the i7 (2.2 and 2.0); no \
+                     core_cost (unknown); no thread term (private L2 per core, as on the i7), all guesses; the rest estimated from the specification (A78: 4-wide, \
                      two 128-bit SIMD pipes); to calibrate on a Jetson",
             calibrated: false,
         },
@@ -200,16 +307,17 @@ impl Device {
         if kernel != self.kernel {
             self.kernel = kernel;
             self.mac_cost = [DType::Q8_0, DType::Q4K, DType::Q6K].map(|d| insns_per_mac(kernel, d, false));
-            self.batched = insns_per_mac(kernel, DType::Q8_0, true) / insns_per_mac(kernel, DType::Q8_0, false);
+            self.batched = [insns_per_mac(kernel, DType::Q8_0, true) / insns_per_mac(kernel, DType::Q8_0, false); 3];
         }
         self
     }
 
     /// Instructions per multiply-add of a `dtype` matrix on the device's kernel.
     pub fn mac_cost_of(&self, dtype: DType, batched: bool) -> f64 {
-        let c = self.mac_cost[format_group(dtype)];
+        let g = format_group(dtype);
+        let c = self.mac_cost[g];
         if batched {
-            c * self.batched
+            c * self.batched[g]
         } else {
             c
         }
@@ -228,13 +336,6 @@ impl Device {
         self.mem_gbs.min(self.core_gbs * t as f64) * 1e9
     }
 }
-
-/// Instructions per multiply-add in attention (float), measured: 2.5-3.1.
-const ATTENTION_INSNS_PER_MAC: f64 = 3.0;
-/// Instructions per "other" operation (`Work::other`), measured: norms and
-/// SwiGLU about 6, rotary positions (sine and cosine) about 16.
-const NORM_INSNS_PER_OP: f64 = 6.0;
-const ROPE_INSNS_PER_OP: f64 = 16.0;
 
 /// One phase's predicted time and what limits it.
 #[derive(Debug, Default, Clone, Copy)]
@@ -288,11 +389,26 @@ pub fn predict(model: &Model, dev: &Device, threads: usize, pos: usize, n: usize
     if logit_rows > 0 {
         add_mat(work::LOGITS, &model.out, logit_rows);
     }
-    out[work::ATTENTION].instructions += w[work::ATTENTION].macs as f64 * ATTENTION_INSNS_PER_MAC;
-    out[work::ROPE_CACHE].instructions += w[work::ROPE_CACHE].other as f64 * ROPE_INSNS_PER_OP;
-    for p in [work::NORMS, work::ATTENTION, work::LOGITS] {
-        out[p].instructions += w[p].other as f64 * NORM_INSNS_PER_OP;
-    }
+    // Attention: its multiply-adds, and each query head's cached positions.
+    let attended = (n * pos + n * (n + 1) / 2) as f64;
+    let head_positions = (model.layers.len() * model.cfg.n_head) as f64 * attended;
+    let cache_mb = (model.kv_bytes_per_token() * (pos + n)) as f64 / 1e6;
+    let macs = w[work::ATTENTION].macs as f64;
+    let pass_kv_positions = (model.layers.len() * model.cfg.n_kv_head * (pos + n)) as f64;
+    // Keys and values read, once per key/value head: 2 x head_dim numbers per head and position attended.
+    let kv_values = (model.layers.len() * model.cfg.n_kv_head * 2 * model.cfg.head_dim) as f64 * attended;
+    out[work::ATTENTION].instructions += macs * dev.attn_mac_cost
+        + (macs / n as f64 * dev.attn_cache_cost + pass_kv_positions * dev.attn_cache_pos_cost) * cache_mb
+        + head_positions * dev.attn_pos_cost
+        + kv_values * dev.attn_kv_cost;
+    // The rotary phase also holds a model's query/key norms (3 operations per value, `work::pass_work`): norms' cost.
+    let qk_norm_ops: f64 = model.layers.iter().filter(|l| l.q_norm.is_some()).map(|_| (3 * n * (model.cfg.n_head + model.cfg.n_kv_head) * model.cfg.head_dim) as f64).sum();
+    let rope_ops = w[work::ROPE_CACHE].other as f64 - qk_norm_ops;
+    out[work::ROPE_CACHE].instructions += rope_ops * dev.rope_cost + qk_norm_ops * dev.norm_cost;
+    // Norms and residuals at the norms' cost; SwiGLU's values (4 operations each in `Work::other`) at its own.
+    let silu_values = (model.layers.len() * n * model.cfg.n_ff) as f64;
+    out[work::NORMS].instructions += (w[work::NORMS].other as f64 - 4.0 * silu_values) * dev.norm_cost + silu_values * dev.silu_cost;
+    out[work::LOGITS].instructions += w[work::LOGITS].other as f64 * dev.norm_cost;
 
     // Parallel regions per pass (one per matrix call and per layer's attention).
     let layers = model.layers.len() as f64;
@@ -309,7 +425,16 @@ pub fn predict(model: &Model, dev: &Device, threads: usize, pos: usize, n: usize
         let tp = if matches!(p, work::EMBED | work::NORMS | work::ROPE_CACHE) { 1 } else { threads.max(1) };
         let ipc = if matches!(p, work::QKV | work::ATTN_OUT | work::FFN_GATE_UP | work::FFN_DOWN | work::LOGITS) { dev.ipc_matrix } else { dev.ipc_float };
         c.bytes = (w[p].weight_bytes + w[p].kv_read + w[p].kv_write) as f64;
-        c.compute_s = c.instructions / (ipc * hz * dev.compute_parallel(tp));
+        c.compute_s = c.instructions / (ipc * hz * dev.compute_parallel(tp)) * (1.0 + dev.core_cost * (tp.min(dev.cores) - 1) as f64);
+        if tp == 1 && threads > dev.cores {
+            c.compute_s *= 1.0 + dev.smt_serial_cost;
+        }
+        // Attention is shared out as one job per (token, query head), all about
+        // the same size: the threads finish with the busiest one.
+        if p == work::ATTENTION && tp > 1 {
+            let jobs = n * model.cfg.n_head;
+            c.compute_s *= (jobs.div_ceil(tp) * tp) as f64 / jobs as f64 * (1.0 + dev.attn_thread_cost * (tp - 1) as f64);
+        }
         c.memory_s = c.bytes / dev.bandwidth(tp);
         c.sync_s = if threads > 1 { regions(p) * dev.sync_us * 1e-6 } else { 0.0 };
     }
@@ -349,7 +474,7 @@ mod tests {
     fn presets_are_complete() {
         for d in presets() {
             assert!(d.cores > 0 && d.smt > 0 && d.ghz > 0.0 && d.ipc_matrix > 0.0 && d.ipc_float > 0.0 && d.mem_gbs > 0.0 && d.core_gbs > 0.0, "{}", d.name);
-            assert!(d.mac_cost.iter().all(|&c| c > 0.0) && d.batched > 0.0, "{}", d.name);
+            assert!(d.mac_cost.iter().all(|&c| c > 0.0) && d.batched.iter().all(|&b| b > 0.0), "{}", d.name);
             assert!(d.mem_gbs <= d.peak_gbs, "{}", d.name);
             assert_eq!(preset(d.name).unwrap().name, d.name);
         }

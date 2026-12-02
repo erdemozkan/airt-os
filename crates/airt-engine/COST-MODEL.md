@@ -88,7 +88,7 @@ work to the threads. For each phase of a pass:
 
 - **compute time** = instructions / (instructions per cycle x clock x cores in use), with instructions =
   multiply-adds x the kernel's instructions per multiply-add for that weight format (step 1's table), plus
-  attention (3 per multiply-add) and the element-wise steps;
+  attention (first 3 per multiply-add; now fitted per device, see the last section) and the element-wise steps;
 - **memory time** = bytes / bandwidth of the cores in use;
 - the phase takes the longer of the two, plus one hand-off per parallel region on more than one thread.
   Norms and rotary positions run on one thread, as the engine does.
@@ -98,7 +98,8 @@ cargo run --release --no-default-features -p airt-engine --example predict -- MO
 cargo run --release --no-default-features -p airt-engine --example predict -- MODEL.gguf --device=pi5 --detail
 ```
 
-Presets: `m3` (two of its numbers come from step 1's measurements), and `i7-7567u`, `pi5`, `orin-nano`
+Presets (as first written; attention, the rotary positions and prompts were refitted later, see the last
+section): `m3` (two of its numbers come from step 1's measurements), and `i7-7567u`, `pi5`, `orin-nano`
 (from their specifications, to be calibrated). First predictions, generation tokens/s (all cores):
 
 | model | m3 predicted | m3 measured | i7-7567u | pi5 | orin-nano |
@@ -228,5 +229,293 @@ load average about 3):
 | Qwen3-0.6B Q8_0 | 84.4-86.8 | 86.8 | 0 to +3% | 387-402 | 408 | +2-5% |
 | Llama 3.2 1B Q4_K_M | 68.6-70.1 | 73.0 | +4-6% | 168-183 | 205 | +12-21% |
 
-SmolLM2's 9% is this sitting, not airtd: `examples/infer` ran it at 332-335 tok/s at the same time,
-against 383 in the calibration's sitting (`calibration/measurements.txt`).
+That SmolLM2 gap was first put down to the sitting; measured, it was not (next section): airtd's own cache
+reads made attention slower than the engine's, and the device model's attention had never been fitted.
+
+## Attention, longer contexts and prompts (2026-12-01)
+
+**airtd's cache reads.** In a chat, `infer` and airtd ran every phase equally fast except attention, which was
+27-68% slower in airtd. Attention reads one cache slot per query head and position, for keys and again for
+values, and airtd's store (`PoolKv`) looked each block up in the pool's map (`HashMap`, SipHash) on every
+read: 8.7-9.4 ns a read against 0.95 ns in one contiguous buffer, 6.7-7.5 ns of it the map lookup. The store
+now looks up each block's RAM slot once per pass (`PagedKvPool::ram_slot_of`; the blocks are pinned and the
+store holds the pool for the whole pass, so none moves; a block that left RAM still panics). Attention, ms per
+generated token (SmolLM2 / Qwen3 / Llama, 96-token chat, best of 6): airtd 0.669 / 2.085 / 1.397 before,
+0.502 / 1.630 / 0.944 after, `infer` 0.444 / 1.615 / 0.830; the same replies. What is left (about 10% of
+attention, 1-2% of a pass) is the cache being in 16-position blocks rather than one buffer: `infer` with such
+blocks is as much slower.
+
+**Measuring.** `calibration/sweep.py` runs `examples/infer --profile` at prompts of 16 to 601 tokens on 1, 2
+and 4 threads (5 repetitions interleaved, the best kept) and writes the lines of `calibration/measurements.txt`;
+`calibration/truth.py` runs airtd chats that simulate the machine they run on and compares `sim` with what was
+measured. Both start a run only when the machine is quiet (`calibration/quiet.py`: 1-minute load at most 2.5, no
+other process above 25% of a core). The M3 numbers below were measured that way on 2026-12-01 (10:48-12:07,
+load 1.9-2.5 before each run); an hour earlier, with the owner's apps busy, four threads ran 8-20% slower and
+those runs were discarded.
+
+**Attention in the model.** On one thread attention costs more per multiply-add as the context grows (ns per
+query head and position: SmolLM2 20 to 25, Llama 22 to 39, Qwen3 50 to 129 from 16 to 601 positions); a
+constant, or a constant plus a per-position term, leaves 30-53% errors. On several threads it gains far less
+than the threads: 1.6-2.6 times faster on 4 threads, 1.1-1.9 on 2. Measured as the keys and values each query
+head reads, one thread streams 21-26 GB/s for all three models; four threads reach 59 GB/s for Llama (about the
+memory's limit), 42 for SmolLM2 and 36 for Qwen3. The form that the 1-, 2- and 4-thread data support:
+
+- `attn_mac_cost`: instructions per multiply-add (one thread, keys and values in the caches);
+- `attn_cache_cost`: more per multiply-add of one token for each MB of cache the pass reads (the longer the
+  context, the more of it comes from memory; a prompt batch reads each position once for all its tokens);
+- the job split: one job per (token, query head), so the threads wait for the busiest (`jobs.div_ceil(T)`);
+- `attn_thread_cost`: each thread's share takes this much longer per other thread working with it (they share
+  the caches and the memory the keys and values come from).
+
+The hand-off per parallel region fits to about 0.25 us, so `sync_us` stays 0. Fitted on the M3 with the matrix
+costs and bandwidths of 2026-11-29 held (`calibrate --device=m3 --fit --only=attn_mac_cost,attn_cache_cost,
+attn_thread_cost,rope_cost,batched Q8_0,batched Q4/Q5,batched Q6_K`): `attn_mac_cost` 2.351, `attn_cache_cost`
+0.0524, `attn_thread_cost` 0.175, `attn_pos_cost` 0, `rope_cost` 6.51 (was 16), `batched` [0.616, 0.498,
+0.634] for Q8_0, Q4/Q5 and Q6_K (was 0.530 for all: the k-quant kernels decode more per weight, so four inputs
+save more). Error of whole runs, predicted against measured generation, by prompt length:
+
+| model | threads | 16 | 46 | 106 | 226 | 406 | 601 |
+|---|---|---|---|---|---|---|---|
+| SmolLM2 | 1 | +10.9% | +11.6% | +8.8% | +7.0% | +2.5% | -4.3% |
+| SmolLM2 | 2 | +5.2% | +6.3% | +6.3% | +7.9% | +5.8% | -0.6% |
+| SmolLM2 | 4 | -0.7% | -0.1% | +1.4% | +0.9% | -0.9% | -6.2% |
+| Qwen3 | 1 | +5.3% | +4.2% | +3.2% | -2.3% | -8.1% | -10.7% |
+| Qwen3 | 2 | -2.3% | -1.8% | -1.3% | +3.2% | +12.4% | +5.3% |
+| Qwen3 | 4 | -4.9% | -3.5% | -2.8% | -5.8% | -2.0% | -8.9% |
+| Llama | 1 | +3.7% | +4.3% | +3.5% | +3.7% | +3.9% | +5.4% |
+| Llama | 2 | +6.0% | +6.0% | +5.9% | +6.7% | +9.3% | +16.2% |
+| Llama | 4 | -2.6% | -3.0% | -3.2% | -1.7% | +9.3% | +15.1% |
+
+Prompts (same runs): within ±13% everywhere; Qwen3 and Llama on one thread 4-13% too slow, SmolLM2 on four
+threads 6-13% too fast below 226 tokens. The attention phase alone is within about ±20% at up to 226 positions,
+but off by up to -41% (Qwen3, 4 threads, short contexts) and -39% (Llama, 4 threads, 601 positions): which
+model's attention scales how is not fully captured by these terms. The rotary phase (1-2% of a pass) is off
+by -45% to +51%: it mixes the rotary positions and Qwen3's query/key norms. The 6 runs of 2026-11-29 fit
+within 3.4% (generation).
+
+**Checked against airtd** (`calibration/truth.py`, AIRT_DEVICE=m3, 4 threads, dotprod, rounds where the gate
+held): the 96-token chat, 9 rounds, simulated against the best and the median measured generation: SmolLM2
++2.4% / +3.9%, Qwen3 -3.0% / -2.1%, Llama -2.7% / +2.4%. The 448-token chat, 4 rounds: SmolLM2 +3.2%, Qwen3
+-4.7%, Llama +9.6% / +10.9% (Llama's attention at long contexts, as in the table). Prompts in those chats (about
+40 tokens): SmolLM2 +18%, Qwen3 +2%, Llama +7%.
+
+**The i7-7567U (2017 MacBook Pro), 2026-12-01.** `dist/share/truth-mac/truth.sh` ran the same sweep there (avx2,
+1, 2 and 4 threads, 3 repetitions; AC power, no thermal limit, load 2-5 with no gate; the repetitions differ by
+a median of 1.4% for prompts, 2.1% for generation, 3.8% for the attention phase) and the airtd chats and prompts
+with the bundle's `sim`. Each `infer` run maps the model anew and its first pass page-faults the weights in (4
+KiB pages), so its prompts of 16 and 46 tokens are 17-43% slower than the model; airtd, which keeps the model,
+does not show this (its 22-token prompts fit like the longer ones). Attention there: one thread reads 10-12
+GB/s of keys and values; two threads (two cores) are 1.4-2.7 times as fast, more than two at long contexts (each
+core has its own L2); four threads (both cores' second hardware threads) add only 5-25%, which `smt_gain`
+already says. Fitted with the matrices, memory and hand-off of 2026-11-29 held (a joint fit was better on the
+new runs but worse on the old ones, and moved `core_gbs` from 20.5 to 9.2): `attn_mac_cost` 2.042,
+`attn_pos_cost` 189.8, `attn_cache_cost` 0.0339, `attn_thread_cost` 0 (the data wants none), `rope_cost`
+12.84, `batched` [0.454, 0.576, 0.642]. Generation within 5% for 57 of 63 runs, 9.3% at worst (SmolLM2, 2
+threads, 601 positions); the 9 runs of 2026-11-29 within 5.0%. Checked on the airtd lines the fit has not
+seen (simulated against the best measured): 96-token chats SmolLM2 +2.5%, Qwen3 +3.4%, Llama +1.3%; 448-token
+chats SmolLM2 +13.2%, Qwen3 +8.8%, Llama +3.7%; prompts of 22-232 tokens on 4 threads SmolLM2 +1.5 to +6.0%,
+Qwen3 -5.8 to -11.6%, Llama -5.2 to -11.8%.
+
+**The two machines side by side**, in time (instructions over `ipc_float` x clock):
+
+| term | M3 | i7-7567U |
+|---|---|---|
+| attention per multiply-add | 0.145 ns | 0.209 ns |
+| per query head and position | 0 | 19.5 ns (4 KiB pages: likely a TLB miss per position read; not measured) |
+| per multiply-add and MB of cache read | 3.2 ps | 3.5 ps |
+| per other thread on attention | +17.5% (4 cores share one L2) | 0 (each core has its own L2) |
+| rotary, per operation | 0.40 ns | 1.32 ns |
+
+The cache term is about the same time on both, though their caches differ; the thread term appears where cores
+share their L2. A per-thread term that grows linearly is not defensible beyond the 4 threads it was fitted on
+(on 6 threads it gave orin-nano's Qwen3 at 400 positions 17.5 tok/s instead of 37.6): contention for a shared
+resource should stop at that resource's limit, which is the form to try when a device with more cores is
+measured.
+
+**Presets.** `m3`: calibrated as above. `i7-7567u`: calibrated as above. `pi5`, `orin-nano`: estimates. They
+take the M3's kernel costs, attention per multiply-add, rotary and batched factors; attention's cache term is
+the same time as on the two measured machines (3.4 ps per multiply-add and MB), and they have no thread term
+(private L2 per core, as on the i7) and no per-position term (unknown; a 4 KiB-page system such as the Jetson's
+Linux may pay one, as the i7 does).
+
+**Prompts and the one-thread phases (milestone 3, 2026-12-01 evening).** From the prompt phase times of both
+machines (756 lines), without new measurements:
+
+- The norms/residuals/SwiGLU phase was off by +19 to +33% on the M3 and -20 to -53% on the i7, the same at
+  every length: one cost per element-wise operation does not fit RMS norms (a few multiply-adds per value)
+  and SwiGLU (an exponential per value) together. Now `norm_cost` (norms, residuals, a model's query/key
+  norms) and `silu_cost` (per SwiGLU value): `norm_cost` fits to 2.20 on the M3 and 2.01 on the i7
+  (instructions at `ipc_float`), `silu_cost` to 26.3 and 50.3. The phase is now within -6 to +8% on the M3.
+- Qwen3's rotary phase was +26 to +59% on both machines: it holds the query/key norms, which were priced as
+  sine and cosine work; priced as norms they fit (M3 within -7 to +5%).
+- On the i7 with 4 threads (both hardware threads of each core) the one-thread phases take a third longer
+  (`smt_serial_cost` 0.335): the pool's waiting workers share the core with the thread doing that work. The
+  engine could avoid it (workers that wait without spinning on the sibling thread); not changed.
+- The M3's compute-bound prompt matrices run 3.35-3.51 times faster on 4 threads than on 1, not 4: the same
+  share of every region, so not a fixed hand-off per region (rejected) but a slower core when others are busy
+  (`core_cost` 0.073 per other core: the clock with several cores busy, shared caches); attention's thread
+  term falls from 0.175 to 0.078 with it. The last partial batch shows no effect (rejected).
+- M3 whole runs: prompt error mean 6.3% -> 4.5%, worst 14.1% -> 13.5%; generation mean 4.9% -> 4.6%, worst
+  16.2% -> 13.8%. M3 airtd chats (prompt of about 40 tokens, 4 threads): SmolLM2 +17.8% -> +11.4%, Qwen3
+  +2.0% -> -3.9%, Llama +7.6% -> -2.1% against the best measured.
+- The i7's first sweep timed each prompt with the model's first page faults (matrix time per token falls
+  with the prompt's length: SmolLM2 3.3 ms at 16 tokens, 2.2 at 601), so its batched factors are fitted on
+  slower prompts than airtd sees; its airtd prompts are now predicted 5-15% too slow. Its batched factors
+  and `core_cost` wait for the second Pro run (`infer --warm` and airtd, 1, 2 and 4 threads).
+
+**The i7's prompts without page faults (2026-12-01, `truth2.sh`).** `infer --warm` (one untimed pass first) and
+a running airtd, prompts of 19-232 tokens on 1, 2 and 4 threads, every round behind a quiet gate. Short prompts
+are no longer slower per token (SmolLM2 on one thread: 185.5 tok/s at 22 tokens; the cold sweep had 125.8 at
+16). The first sweep's prompt values are kept out of the fit (their column is "-"; the raw values are in
+`dist/calibration-raw/pro-2026-12-01/sweep.txt`). Refitted on the warm prompts: `batched` [0.392, 0.517, 0.570]
+(was [0.454, 0.576, 0.642]); `core_cost` fits to 0 (the i7-7567U's turbo drops from 4.0 GHz on one core to
+3.9 on two; the M3 loses more with four cores busy, 0.073). Warm prompt lines: mean error 11.4% -> 3.9%, worst
+19.2% -> 11.0%. airtd's prompts (not fitted; new `sim` from replaying the same requests): within 5% for 25 of
+36 (model, threads, length) points against the best measured; the rest are Llama's 19-token prompts (-5 to
+-9%) and SmolLM2 on 2 and 4 threads (+7 to +12%, as SmolLM2 on the M3's 4 threads: the smallest matrices on
+several threads, still open).
+
+**Tried and not taken: attention memory with a ceiling (2026-12-01).** Attention's reads of the cached keys
+and values counted once per pass (a batch's tokens read the same positions) at a per-thread rate up to a
+ceiling, instead of the linear thread term. Fitted on both machines' attention phase lines: per-thread
+21.9 GB/s and ceiling 38.1 on the M3 (its memory: 61.8), 11.5 and 22.6 on the i7 (its memory: 21.0). On the
+M3 it fits prompt attention better (rms 14.3% -> 9.5%) but generation attention worse (17.4% -> 21.3%, worst
+42% -> 62%); on the i7 the two forms are within noise (20.2% / 9.4% against 19.7% / 9.0%). Not a clear gain
+on both, so the model keeps `attn_thread_cost`; its linear growth is still not to be trusted beyond 4 threads.
+
+
+**Long generations on the i7: the attention cache term per position read (2026-12-01).** With airtd within
+1-2% of the engine (truth4), the model was +4.0% (SmolLM2), +3.8% (Qwen3) and +1.1% (Llama) too fast on the
+warm 448-token engine generations (infer --profile --warm, 2 threads, now in measurements.txt). Per phase,
+measured minus predicted per token: attention is the largest part on every model (SmolLM2 0.42 ms, more than
+its whole gap; Llama 0.48 ms; Qwen3 1.2 ms). Within attention it is the cache read, not the multiply-adds or
+the per-position softmax: the 64-wide-head models (SmolLM2, Llama) were too cheap at long contexts and the
+128-wide one (Qwen3) too dear, which a cost per multiply-add per MB of cache cannot give and a cost per (query
+head, position read) per MB can (a missed read waits per access, whatever the head's width). The i7 refit with
+the per-position form (`attn_cache_pos_cost` 7.97, `attn_cache_cost` fits to 0, `attn_mac_cost` 2.30,
+`attn_pos_cost` 130.8): generation within 5% for 61 of 66 runs (was 59), mean 2.5% (2.7%), worst 7.1% (8.9%);
+the 448-token generations +2.9% / +4.4% / +0.4%. Qwen3's remainder is not attention: its memory-bound matrices
+are 2-4% slower in the long runs than in the short-context phase lines, and the cache write +0.15 ms per token
+(likely the first touch of new cache pages); the model has no term for either. On the M3 the same form does
+not fit better (both terms: mean 4.5% -> 4.4%, worst 13.7% -> 15.2%, 38 of 60 within 5% instead of 39; its
+long Llama runs improve, +13.7% -> +10.9% on 4 threads at 601 positions, but SmolLM2 at 601 positions goes
+-5.5% -> -10.2%), so the M3 keeps the per multiply-add form (`attn_cache_pos_cost` 0) and its long Llama
+miss stays open.
+
+**Tried and not taken: a cost per input value moved to the other cores (2026-12-01).** The i7's multi-thread
+matrix excess in the chats fitted a cost per input value per other core per parallel region (about 2.7 ns).
+regionbench (truth4 on the MacBook Pro: one Q8_0 region, 576-6144 rows x 576-3072 columns, 1 and 16 inputs,
+1-4 threads) measures it directly: case (a) rewrites the inputs on the calling thread before every call, as
+the forward pass does, and case (b) reuses them; neither times the quantizing. Their difference is 0.01-0.1 ns
+per input value per other core (median 0.05 on 2 threads, from the medians; 0.01 from the minimums), 30 to
+300 times less than the chats' fit, and within noise of zero for the large shapes. At that size the term
+would add about 0.1% to a SmolLM2 prompt on 2 threads, nothing next to its +7 to +12% misses or the
+acceptance points. What the bench does show on 2 threads: every shape runs 2-6% slower than half the one-thread
+time (larger shares for the narrower matrices), in proportion to the work rather than to the inputs (576 and
+6144 rows at 3072 columns and 16 inputs: 28 and 216 us), plus well under 1 us per region; on 3 and 4 threads
+(hyperthreads) the large shapes gain up to 15%. So the excess is a rate loss on the second core, not a
+transfer of the inputs; the i7's prompt fit already sets `core_cost` to 0, and the SmolLM2 multi-thread prompt
+misses stay open. Note the bench's cost per region (well under 1 us) is far below the fitted `sync_us` 5.8: in
+the bench the workers spin between back-to-back regions, in the forward pass one-thread work separates them.
+
+**Qwen3's long chat on the i7 (+7.5% at 448 tokens): where it goes (2026-12-01, open).** From truth4's airtd
+profiles (one daemon per model, the 96-token chats then the 448-token chats in one sitting): the miss is +2.8%
+already at 96 tokens; from 96 to 448 tokens the measured time per token grows 8.1 ms, the model's 6.4 ms.
+Of the 1.7 ms more: attention about 1.0 ms; time outside the phases about 0.45 ms (airtd evicting older
+sessions' cache blocks to the swap file once its 64 RAM blocks are full, from the 8th session on: 190
+evictions, and the outside time goes from 0.1 to 0.5 ms per token at 96 tokens and to 1.0 at 448); the
+matrices about 0.3 ms (+0.8%, inside the ±1% spread between rounds); the cache write +0.02 ms (airtd reuses its
+slots, so first touch of new pages does not apply). Elapsed time is not supported: the matrices, which on the
+i7 are compute-bound and would show a clock drop first, do not drift over ten back-to-back 96-token rounds,
+are within 1% between the 96- and 448-token chats, and Llama's 30 s chats (right after Qwen3's) show +0.4%;
+the sweep's sub-second runs show the same 1-2% matrix rise at 406-601 positions. But the engine's attention in
+the long runs is above the short sweep runs at the same positions (+7.0% Qwen3, +3.5% SmolLM2, +1.5% Llama,
+averaged over the same positions; the model matches the short runs), and the two come from different days,
+so these files cannot say whether that is elapsed time, the cache being written token by token, or the day.
+truth5.sh (dist/share/truth-mac5) times the same generation with the position fixed (`infer --fixed-pos`,
+elapsed time only), at a fixed long position, and in 32-token runs, all in one sitting with per-window phase
+lines (`infer --window=32`), plus airtd without evictions. No term is added until it is back.
+
+**Attention against position and elapsed time on the i7 (truth5, 2026-12-01 night).** `infer --window=32`
+gives attention per 32-token window in one sitting (dist/calibration-raw/pro-2026-12-01e). Elapsed time is
+ruled out: with the position held (`--fixed-pos`, 15-27 s) attention and the matrices stay flat (Qwen3 at 44:
+1.04-1.08 ms, Llama at 60: 0.91-0.92, SmolLM2 at 41: 0.36-0.38), and at a long position attention is the same
+from the first window on (Qwen3 at 492: 19.1, Llama at 508: 8.8, SmolLM2 at 489: 5.2). It is position: the
+time per position read grows with the context (summed over layers and heads: Qwen3 24 -> 42 us from 60 to 444
+positions, SmolLM2 9.0 -> 10.5, Llama 15.6 -> 17.0). How the cache was built matters little: SmolLM2 and
+Llama read the same per position in the 448-token run as with a prompt-built cache at the next position; for
+Qwen3 the last window of the run is 5-10% above the prompt-built cache, within the spread of the windows.
+The shape: the per-(query head) form over-prices Llama's growth (-6% at 60 to +12% at 444, fitted on these
+lines alone), since Llama's four query heads per key/value head read the same slot and only the first misses.
+Counting the term per (key/value head, position read) per MB gives every model's windows within about 5%
+(fitted on these lines alone: rms 8.1%, the rest SmolLM2 below 100 positions, where the fixed `sync_us` of
+5.8 us per region over-prices attention's short regions by up to 40%; regionbench measured well under 1 us).
+The per multiply-add form fits as well on Qwen3 and Llama but leaves SmolLM2 6-8% under at long contexts;
+the bytes-with-a-ceiling form was not re-tested (no code), as the per-kv-head form leaves no systematic
+growth to explain. The i7 now uses the per-kv-head form (`attn_cache_pos_cost` 18.59, `attn_mac_cost` 1.984,
+`attn_pos_cost` 208, `attn_cache_cost` 0), fitted to all lines: generation within 5% for 70 of 75 runs (69
+before), mean 2.5%, worst 10.7% (7.1%: Qwen3 on 4 threads at 601 positions, the mixed-day sweep, -7.1% ->
+-10.7%; Qwen3 on one thread at 601 goes -2.4% -> -6.4%). Acceptance chats, sim against the best measured:
+448 tokens SmolLM2 +4.5% / +4.1%, Qwen3 +6.0% / +5.4%, Llama +1.9% / +1.6% (truth4's daemons, which evicted /
+truth5's, which did not); 96 tokens -1.0%, +2.7%, +0.4% (truth4) and -0.8%, +3.3%, +0.4% (truth5).
+
+**Evictions do not explain the acceptance miss.** truth5's daemons had room for every block (0 evictions)
+and gave the same 448-token speeds as truth4's (SmolLM2 86.98 / 86.65, Qwen3 21.64 / 21.50, Llama 15.66 /
+15.61 tok/s at best). The earlier estimate (0.45 ms per token for Qwen3) counted only the time outside the
+phases: without evictions that time stays at 0.12 ms, but the cache write rises from 0.42 to 0.64 ms per
+token (new blocks are fresh memory, first touched there, where truth4's recycled evicted ones). Net, evicting
+cost about 0.3 ms per token (0.7%). What is left of Qwen3's +5.4% at 448 tokens is in the phases: airtd's
+attention (9.6-9.7 ms per token) is about 7% above the engine's in the same chat, and the matrices 1% above.
+For the M3 (Llama +7.6% to +13.7% too fast at 406-601 positions on 2 and 4 threads, the per multiply-add
+form): `calibration/longrun.py` runs the same L/T/P/S set there (Llama on 2 and 4 threads, 2 rounds;
+SmolLM2 and Qwen3 on 4 threads; about 15 minutes, quiet gate per run). Not run yet: the Mac was not quiet.
+
+**M3 long contexts (calibration/longrun.py, 2026-12-02).** Elapsed time is ruled out here too: with the
+position held, attention stays flat (Llama 4 threads at 61: 0.26-0.28 ms; SmolLM2 0.13-0.14; Qwen3
+0.56-0.58). Against position the three models disagree. SmolLM2's time per position read stays flat (3.3-3.5
+us from 58 to 442 positions); Qwen3's rises from 12 to 22 us, most of it between 200 and 360 positions; Llama's
+doubles between about 110 and 200 positions (5 to 9-10 us, on 4 threads) and then stays there, so Llama's
+attention is 35-48% above the preset beyond 150 positions while SmolLM2 and Qwen3 are within about -15% to +15%.
+No form fits all three: refitting the per multiply-add term, the per key/value head and position term, or both
+leaves Llama's windows 37-44% under, and the run lines get no better (within 5%: 46 of 71 with the preset, 44-45
+refitted). The morning sweep (same machine, same program) matched the preset for Llama up to 226 positions and
+put the jump between 226 and 406, and today the prompt-built cache (P, S-long at 509) read slower than the
+generated one (L) at about the same position, so where the jump falls depends on where the cache lands in
+memory, not only on its size. A likely cause: in the engine's cache layout (and within airtd's 16-token
+blocks) one layer's positions lie 64 KiB apart for Llama (16 layers x 4 KiB), a power of two, so they compete
+for the same cache sets and the query heads that share a key/value head stop finding its rows; SmolLM2 (45 KiB)
+and Qwen3 (224 KiB) do not have that stride. Not a cost term: the M3 preset stays as it was, and the fix to try
+is the layout (layer-major blocks, or a padded slot stride), checked with the same windows.
+The layout A/B (`infer --kv-layout`, 2026-12-02, dist/calibration-raw/m3-layout-ab-2026-12-02, a loud Mac but
+an effect far above it) confirms it: with each layer's positions contiguous, Llama's time per position read
+stays at 3.5-3.7 us from 61 to 461 positions on 4 threads (4.3 -> 10.7 us in today's layout) and Qwen3's at
+12.2-13.3 us (12.7 -> 22.5); at 509 positions Llama's attention drops from 13.6 to 4.1 us per position on 4
+threads and from 18.0 to 6.0 on 2; SmolLM2 and the matrix phases do not move. Padding the position stride by
+128 bytes removes most of the jump (Llama 4.7 -> 5.7 us, Qwen3 flat at about 15) but costs more than
+layer-major. So the cost model should not get a term for it; the cache layout should change.
+
+**The cache is layer-major now (2026-12-02).** The engine's `VecKv` (and airt-wasm's store) keep each layer's
+positions together, and airtd's blocks hold each layer's 16 positions together, with each RAM slot's block
+starting at a different multiple of 128 bytes in its buffer (`AIRT_KV_COLOUR=0` turns that off). Same tokens
+out as before for all three models (engine and airtd). On the M3, 448-token chats on 4 threads: airtd's
+attention per position read 4.3 us for Llama (9.3 before; the engine's layer-major windows 4.2-4.4, flat),
+13.6 for Qwen3 (17.4), 3.6 for SmolLM2 (unchanged); whole chats +9% (Llama) and +7% (Qwen3). Every preset's
+attention terms were fitted on the old layout and are to be refitted (the i7 first, from the Pro).
+
+**Refit for the layer-major cache (2026-12-02).** The position-major measurements stay in measurements.txt as
+"#pm" lines, out of the fit. i7 (truth7, quiet): the same form refitted (`attn_mac_cost` 1.797, `attn_pos_cost`
+230.5, `attn_cache_pos_cost` 21.04 per key/value head and position per MB): generation within 5% for 38 of 41
+runs (37 with the old values), mean 2.4% (2.6%), worst 7.2% (7.2%); the acceptance chats (not in the fit) stay
+within 3.2% (448 tokens: +0.5%, -0.3%, +0.5% for SmolLM2, Qwen3, Llama). On the i7 attention still grows per MB
+of cache with layer-major, and the 1-thread runs are under-predicted (Llama -30% at 450 positions), not fitted
+yet. airtd's attention is now within -8% to +4% of the engine's in the same chat (Qwen3 faster than the engine:
+airtd's blocks are coloured, the engine's per-layer buffers are not). M3: with layer-major the time per position
+read is flat for all three models, and it follows the keys and values read once per key/value head (Qwen3's
+per-position time is 3.1x Llama's, the key/value numbers per position 3.5x), not the multiply-adds per query
+head; one new term, `attn_kv_cost` (9.28 instructions per number read), with the thread term (0.092) and no
+cache term fits every window of all three models within 5% (SmolLM2 within 10%). Fitted on loud runs (the best of
+2-4 rounds), so its level is good to about 10-15%; calibration/longrun.py now measures the layer-major default
+(and one position-major run per model) for a quiet check. airtd's 448-token chats on the M3, sim against
+measured: Qwen3 -2.8% / -0.7% (4 / 2 threads; was -9.9% / -10.8%), Llama +4.7% / +0.9%, SmolLM2 +1.7% / +11.0%
+(SmolLM2 on 2 threads is not attention). The Pi 5 and Jetson estimates now take the M3's attention (no growth per
+MB); a device with a small last-level cache may still need such a term, as the i7 does.

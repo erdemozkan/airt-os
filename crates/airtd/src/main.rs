@@ -300,14 +300,25 @@ impl RuntimeState {
                     let sim_start = llm.sim_seconds;
                     let prefill = Instant::now();
                     let grown = llm.extend(kv, chain, &tokens, true)?;
-                    let prefill_ms = prefill.elapsed().as_millis() as u64;
+                    let prefill_s = prefill.elapsed().as_secs_f64();
+                    let prefill_ms = (prefill_s * 1e3) as u64;
                     let sim_prefill = llm.sim_seconds;
+                    let prefill_profile = llm.take_profile();
                     let generating = Instant::now();
                     let stops: Vec<&str> = stop.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
                     let (out, reply, stop) = llm.generate(kv, chain, max_tokens as usize, &mut sampler, &stops, matcher.as_mut(), &mut |piece| {
                         emit(&Response::Token { text: piece.to_string() })
                     })?;
                     let secs = generating.elapsed().as_secs_f32();
+                    // AIRT_PROFILE: the turn's exact times and its phases, on stderr.
+                    if let Some(generate_profile) = llm.take_profile() {
+                        eprintln!(
+                            "airtd profile: session {id}, prompt {} tokens ({} reused) in {:.3} ms, {} generated in {:.3} ms",
+                            tokens.len(), grown.reused, prefill_s * 1e3, out.len(), generating.elapsed().as_secs_f64() * 1e3
+                        );
+                        eprintln!("airtd profile prompt: {}", prefill_profile.unwrap_or_default());
+                        eprintln!("airtd profile generate: {generate_profile}");
+                    }
                     let sim = llm.sim.as_ref().map(|s| SimTimes {
                         device: s.dev.name.to_string(),
                         about: s.dev.about.to_string(),

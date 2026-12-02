@@ -9,7 +9,7 @@
 //! tail block copies that block.
 
 use airt_engine::device::{pass_seconds, Device};
-use airt_engine::infer::{Engine, KvStore, Logits};
+use airt_engine::infer::{Engine, KvStore, Logits, PhaseTimes, PHASE_NAMES};
 use airt_engine::grammar::{GrammarMatcher, TokenTable};
 use airt_engine::json::Json;
 use airt_engine::sample::{stop_scan, Sampler};
@@ -87,11 +87,20 @@ const LLAMA3_DATE: &str = "26 Jul 2024";
 
 /// The cache blocks of one chain as the engine's key/value store, for one pass.
 struct PoolKv<'a> {
+    /// Held for the whole pass: nothing else can move, evict or replace a block's bytes while
+    /// `bases` points into them. (Read only by the tests.)
+    #[cfg_attr(not(test), allow(dead_code))]
     pool: &'a mut PagedKvPool,
-    /// The RAM slot of each of the chain's blocks, looked up once: the store holds the
-    /// pool for the whole pass and the blocks are pinned, so none of them moves. (A map
-    /// lookup on every read made attention 30-70% slower.)
+    /// The RAM slot of each of the chain's blocks, looked up once: the blocks are pinned, so
+    /// none of them moves. (A map lookup on every read made attention 30-70% slower.) Read
+    /// only by the tests now; `bases` is what reads use.
+    #[cfg_attr(not(test), allow(dead_code))]
     ram_slots: Vec<usize>,
+    /// Where each block's bytes start, resolved once per pass from `ram_slots`: a read is then
+    /// one load and an offset, where going through the pool for each read (the slot table, its
+    /// `Option`, two bounds checks, a stack frame) cost the i7 about 2-5 ns per read, 5-7% of
+    /// attention against the engine's own store.
+    bases: Vec<*mut u8>,
     tokens_per_block: usize,
     /// log2 of `tokens_per_block` when it is a power of two (airtd's 16): a slot's block and
     /// place in it by shift and mask. Attention reads one slot per query head and position,
@@ -101,12 +110,25 @@ struct PoolKv<'a> {
     slot_bytes: usize,
 }
 
+// SAFETY: `bases` points into the pool's block buffers, which `PoolKv` borrows mutably for its
+// whole life; reads through `&PoolKv` only read them, and writes need `&mut PoolKv`.
+unsafe impl Sync for PoolKv<'_> {}
+
 impl<'a> PoolKv<'a> {
     fn new(pool: &'a mut PagedKvPool, blocks: &[BlockId], n_layer: usize, slot_bytes: usize) -> Self {
-        let ram_slots = blocks.iter().map(|&id| pool.ram_slot_of(id).expect("a pinned cache block left RAM")).collect();
+        let ram_slots: Vec<usize> = blocks.iter().map(|&id| pool.ram_slot_of(id).expect("a pinned cache block left RAM")).collect();
         let tokens_per_block = pool.config().tokens_per_block;
+        let block_bytes = tokens_per_block * n_layer * slot_bytes;
+        let bases = ram_slots
+            .iter()
+            .map(|&slot| {
+                let bytes = pool.ram_slot_bytes_mut(slot);
+                assert!(bytes.len() >= block_bytes, "a cache block holds {} bytes, {block_bytes} needed", bytes.len());
+                bytes.as_mut_ptr()
+            })
+            .collect();
         let block_shift = tokens_per_block.is_power_of_two().then(|| tokens_per_block.trailing_zeros());
-        Self { tokens_per_block, block_shift, pool, ram_slots, n_layer, slot_bytes }
+        Self { tokens_per_block, block_shift, pool, ram_slots, bases, n_layer, slot_bytes }
     }
 
     /// The block of position `pos` and its place in that block.
@@ -118,21 +140,36 @@ impl<'a> PoolKv<'a> {
         }
     }
 
+    /// The RAM slot and byte range of a slot, through the pool (the reference for `slot_ptr`).
+    #[cfg(test)]
     fn place(&self, layer: usize, pos: usize) -> (usize, std::ops::Range<usize>) {
         let (block, in_block) = self.block_of(pos);
         let start = (in_block * self.n_layer + layer) * self.slot_bytes;
         (self.ram_slots[block], start..start + self.slot_bytes)
     }
+
+    /// Where a slot's bytes start: within its block's buffer (`new` checked the buffers' size,
+    /// `block_of` keeps the place below `tokens_per_block`, and the layer is checked here).
+    #[inline]
+    fn slot_ptr(&self, layer: usize, pos: usize) -> *mut u8 {
+        assert!(layer < self.n_layer, "a cache layer out of range");
+        let (block, in_block) = self.block_of(pos);
+        // SAFETY: the offset ends within the block's buffer (see above).
+        unsafe { self.bases[block].add((in_block * self.n_layer + layer) * self.slot_bytes) }
+    }
 }
 
 impl KvStore for PoolKv<'_> {
+    #[inline]
     fn slot(&self, layer: usize, pos: usize) -> &[u8] {
-        let (slot, range) = self.place(layer, pos);
-        &self.pool.ram_slot_bytes(slot)[range]
+        // SAFETY: in bounds (`slot_ptr`); the bytes live as long as the borrow of the pool, and
+        // no `&mut` to them exists while `&self` is held.
+        unsafe { std::slice::from_raw_parts(self.slot_ptr(layer, pos), self.slot_bytes) }
     }
+    #[inline]
     fn slot_mut(&mut self, layer: usize, pos: usize) -> &mut [u8] {
-        let (slot, range) = self.place(layer, pos);
-        &mut self.pool.ram_slot_bytes_mut(slot)[range]
+        // SAFETY: as in `slot`, and `&mut self` makes this the only access.
+        unsafe { std::slice::from_raw_parts_mut(self.slot_ptr(layer, pos), self.slot_bytes) }
     }
 }
 
@@ -170,11 +207,23 @@ impl Llm {
             ChatFormat::Plain
         };
         let default_system = tok.chat_template.as_deref().and_then(template_system);
-        let engine = Engine::new(&model);
+        let mut engine = Engine::new(&model);
+        // AIRT_PROFILE=1: time every phase of every pass (the engine's profiler; off, it costs nothing).
+        if std::env::var("AIRT_PROFILE").is_ok_and(|v| !v.is_empty() && v != "0") {
+            engine.profile = Some(PhaseTimes::default());
+        }
         Ok(Self { model, tok, engine, stop, format, default_system, table: None, sim: None, sim_seconds: 0.0 })
     }
 
     /// Bytes of one cache block holding `tokens_per_block` tokens.
+    /// With AIRT_PROFILE: the passes since the last call, as "tokens=N phase=ms ..." (milliseconds
+    /// in each phase, summed over the passes; tokens counts each token of a batch), and start again.
+    pub fn take_profile(&mut self) -> Option<String> {
+        let p = self.engine.profile.replace(PhaseTimes::default())?;
+        let phases: Vec<String> = PHASE_NAMES.iter().zip(p.time).map(|(n, t)| format!("{}={:.3}", n.replace([' ', ','], "_").replace("__", "_"), t.as_secs_f64() * 1e3)).collect();
+        Some(format!("tokens={} {}", p.tokens, phases.join(" ")))
+    }
+
     pub fn block_bytes(&self, tokens_per_block: usize) -> usize {
         tokens_per_block * self.model.kv_bytes_per_token()
     }
@@ -451,14 +500,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_slots_place_is_the_same_by_shift_or_by_division() {
+    fn a_slots_place_is_the_same_by_shift_or_by_division_and_reads_match_the_pool() {
         use airt_kv::KvConfig;
         for tpb in [16usize, 12, 1, 8, 5] {
             let swap = std::env::temp_dir().join(format!("airtd-place-{tpb}-{}", std::process::id()));
             let mut pool = PagedKvPool::new(KvConfig { tokens_per_block: tpb, block_bytes: tpb * 3 * 8, max_ram_blocks: 8, swap_path: swap }).unwrap();
             let blocks: Vec<BlockId> = (0..5).map(|_| pool.alloc_block(None).unwrap()).collect();
-            let kv = PoolKv::new(&mut pool, &blocks, 3, 8);
+            // Every byte of every block different, so a read from the wrong place shows.
+            for (b, &id) in blocks.iter().enumerate() {
+                let slot = pool.ram_slot_of(id).unwrap();
+                for (i, v) in pool.ram_slot_bytes_mut(slot).iter_mut().enumerate() {
+                    *v = (b * 131 + i * 7) as u8;
+                }
+            }
+            let mut kv = PoolKv::new(&mut pool, &blocks, 3, 8);
             assert_eq!(kv.block_shift.is_some(), tpb.is_power_of_two());
+            for pos in 0..5 * tpb {
+                for layer in 0..3 {
+                    let (slot, range) = kv.place(layer, pos);
+                    let want = kv.pool.ram_slot_bytes(slot)[range.clone()].to_vec();
+                    assert_eq!(kv.slot(layer, pos), &want[..], "tpb {tpb} pos {pos} layer {layer}");
+                    assert_eq!(kv.slot_mut(layer, pos), &want[..], "tpb {tpb} pos {pos} layer {layer}");
+                }
+            }
+            // A write through the store lands where the pool has that slot.
+            kv.slot_mut(2, 5 * tpb - 1).copy_from_slice(&[0xee; 8]);
+            let (slot, range) = kv.place(2, 5 * tpb - 1);
+            assert_eq!(&kv.pool.ram_slot_bytes(slot)[range], &[0xee; 8]);
             let mut seen = std::collections::HashSet::new();
             for pos in 0..5 * tpb {
                 for layer in 0..3 {

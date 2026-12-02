@@ -85,6 +85,12 @@ pub enum ChatFormat {
 /// then do not depend on the guest's time.
 const LLAMA3_DATE: &str = "26 Jul 2024";
 
+/// The times gathered so far, leaving a fresh count in their place; None (and still None) when
+/// profiling is off. (`Option::replace` would switch profiling on.)
+fn take_times(profile: &mut Option<PhaseTimes>) -> Option<PhaseTimes> {
+    profile.as_mut().map(std::mem::take)
+}
+
 /// The cache blocks of one chain as the engine's key/value store, for one pass. A block is
 /// layer-major: each layer's `tokens_per_block` slots one after another, then the next layer's
 /// (position-major order put one layer's positions `n_layer x slot` apart, 64 KiB for Llama 3.2
@@ -218,15 +224,16 @@ impl Llm {
         Ok(Self { model, tok, engine, stop, format, default_system, table: None, sim: None, sim_seconds: 0.0 })
     }
 
-    /// Bytes of one cache block holding `tokens_per_block` tokens.
     /// With AIRT_PROFILE: the passes since the last call, as "tokens=N phase=ms ..." (milliseconds
     /// in each phase, summed over the passes; tokens counts each token of a batch), and start again.
+    /// Without it: None, and profiling stays off.
     pub fn take_profile(&mut self) -> Option<String> {
-        let p = self.engine.profile.replace(PhaseTimes::default())?;
+        let p = take_times(&mut self.engine.profile)?;
         let phases: Vec<String> = PHASE_NAMES.iter().zip(p.time).map(|(n, t)| format!("{}={:.3}", n.replace([' ', ','], "_").replace("__", "_"), t.as_secs_f64() * 1e3)).collect();
         Some(format!("tokens={} {}", p.tokens, phases.join(" ")))
     }
 
+    /// Bytes of one cache block holding `tokens_per_block` tokens.
     pub fn block_bytes(&self, tokens_per_block: usize) -> usize {
         tokens_per_block * self.model.kv_bytes_per_token()
     }
@@ -542,6 +549,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn taking_the_profile_leaves_it_off_when_off_and_restarts_it_when_on() {
+        let mut off: Option<PhaseTimes> = None;
+        assert!(take_times(&mut off).is_none());
+        assert!(off.is_none(), "taking the times switched profiling on");
+        let mut on = Some(PhaseTimes { tokens: 7, ..PhaseTimes::default() });
+        assert_eq!(take_times(&mut on).map(|t| t.tokens), Some(7));
+        assert_eq!(on.as_ref().map(|t| t.tokens), Some(0), "profiling should go on, counting from zero");
     }
 
     #[test]

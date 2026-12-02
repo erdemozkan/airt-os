@@ -134,8 +134,8 @@ pub fn presets() -> Vec<Device> {
             attn_pos_cost: 0.0,
             attn_cache_cost: 0.0,
             attn_cache_pos_cost: 0.0,
-            attn_kv_cost: 9.282,
-            attn_thread_cost: 0.092,
+            attn_kv_cost: 10.286,
+            attn_thread_cost: 0.035,
             rope_cost: 7.37,
             norm_cost: 2.20,
             silu_cost: 26.33,
@@ -154,8 +154,9 @@ pub fn presets() -> Vec<Device> {
                      (2026-12-01 evening); attention refitted for the layer-major cache as one cost per key or value \
                      number read (attn_kv_cost) and the thread term, to the attention per 32-token window of \
                      448-token generations on 4 threads and two 509-position runs (2026-12-02, loud: the best of 2-4 \
-                     rounds): those windows within 5% (SmolLM2 within 10%), generation within 5% for 20 of the 27 \
-                     layer-major-era runs, 10.4% at worst",
+                     rounds), then both refitted to the quiet-gated longrun.py runs of 2026-12-02 (layer-major, 4 \
+                     threads for all three models, 2 threads for Llama; 21 of them): attention per window within \
+                     about 6% (Qwen3's 493-position runs +11-15%), those runs' generation within 5.6%",
             calibrated: true,
         },
         Device {
@@ -216,7 +217,7 @@ pub fn presets() -> Vec<Device> {
             attn_pos_cost: 0.0,
             attn_cache_cost: 0.0,
             attn_cache_pos_cost: 0.0,
-            attn_kv_cost: 9.282,
+            attn_kv_cost: 10.286,
             attn_thread_cost: 0.0,
             rope_cost: 7.37,
             norm_cost: 2.1,
@@ -250,7 +251,7 @@ pub fn presets() -> Vec<Device> {
             attn_pos_cost: 0.0,
             attn_cache_cost: 0.0,
             attn_cache_pos_cost: 0.0,
-            attn_kv_cost: 9.282,
+            attn_kv_cost: 10.286,
             attn_thread_cost: 0.0,
             rope_cost: 7.37,
             norm_cost: 2.1,

@@ -519,3 +519,18 @@ cache term fits every window of all three models within 5% (SmolLM2 within 10%).
 measured: Qwen3 -2.8% / -0.7% (4 / 2 threads; was -9.9% / -10.8%), Llama +4.7% / +0.9%, SmolLM2 +1.7% / +11.0%
 (SmolLM2 on 2 threads is not attention). The Pi 5 and Jetson estimates now take the M3's attention (no growth per
 MB); a device with a small last-level cache may still need such a term, as the i7 does.
+
+**M3 attention checked on quiet runs (2026-12-02).** longrun.py behind the quiet gate, layer-major (25 of 36
+runs; skipped: Llama 4 threads P and S, Llama 2 threads L round 2, Llama 4 threads T and L token round 2,
+SmolLM2 L; two marked disturbed, loud after the run). The preset fitted on loud runs (`attn_kv_cost` 9.282,
+`attn_thread_cost` 0.092) was off in level by more than 3% for two of the four groups: attention per window,
+median predicted against measured, Qwen3 4 threads +7.7%, Llama 2 threads -4.7%, Llama 4 threads -1.4%,
+SmolLM2 4 threads +1.4%. Refitted on the quiet runs (the rest held): `attn_kv_cost` 10.286, `attn_thread_cost`
+0.035 (attention rms 6.4% -> 4.4%; Qwen3 +3.6%, Llama 2 threads +0.2%, Llama 4 threads -5.3%, SmolLM2 -2.6%;
+Qwen3's 493-position runs stay 11-15% over). The Pi 5 and Jetson estimates copy the new `attn_kv_cost`.
+calibrate m3 on everything in the fit: 28 -> 32 of 37 runs within 5%, mean 3.4% -> 3.3%, worst 10.4% -> 9.9%;
+the i7 is unchanged. airtd's 448-token chats on the M3 (measured in m3-layout-build): SmolLM2 +2.8% / +9.3%
+(4 / 2 threads), Qwen3 -1.8% / -2.3%, Llama +5.0% / +0.6%. Still missing: Llama on 4 threads at a fixed long
+position (P, S-long), a second quiet 2-thread L run, and any 2-thread run of SmolLM2 or Qwen3 (the thread term
+rests on Llama alone); Qwen3's whole runs are 3-6% slow in the model at every position, so that part is not
+attention.

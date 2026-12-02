@@ -1540,3 +1540,149 @@ phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 394 33 attention 1.525
 phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 426 33 attention 1.615
 phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 509 2 attention 3.048
 phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 509 2 attention 2.104
+#
+# m3, the layer-major cache behind the quiet gate: `calibration/longrun.py` (examples/infer --profile --warm --window=32,
+# dotprod, infer built 05:27), 2026-12-02 08:50-10:08 (raw output in dist/calibration-raw/m3-longrun-layer-2026-12-02/).
+# 25 of 36 planned runs completed, 11 skipped by the gate (Llama 4 threads P and S both rounds, Llama 2 threads L round 2,
+# Llama 4 threads L token and T round 2, SmolLM2 L layer). Same line forms as the longrun block above; P and T: the
+# median window; where a run was done twice, both rounds are here. "#disturbed": loud after the run (S-long Llama 2
+# threads round 2: FPCKService 65%; L Llama 4 threads round 2: another process at 189%). "#pm": the --kv-layout=token
+# runs (position-major), for reference. Builds ran on this Mac during part of the run (09:00-10:07); the T run of Llama
+# on 4 threads has one window with matrix phases 9% off the rest, the P run of Qwen3 a rising last window.
+m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 61 - 448 40.80
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 61 33 attention 0.457
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 93 33 attention 0.631
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 125 33 attention 0.824
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 157 33 attention 0.999
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 189 33 attention 1.186
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 221 33 attention 1.368
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 253 33 attention 1.552
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 285 33 attention 1.729
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 317 33 attention 1.908
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 349 33 attention 2.087
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 381 33 attention 2.268
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 413 33 attention 2.443
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 445 33 attention 2.619
+#pm m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 61 - 448 36.70
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 61 33 attention 0.548
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 93 33 attention 0.828
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 125 33 attention 1.132
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 157 33 attention 1.609
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 189 33 attention 2.163
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 221 33 attention 2.869
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 253 33 attention 3.999
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 285 33 attention 4.899
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 317 33 attention 5.609
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 349 33 attention 6.417
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 381 33 attention 6.916
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 413 33 attention 7.254
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 445 33 attention 7.949
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 61 2 attention 0.374
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 509 2 attention 3.003
+m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 61 - 32 44.20
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 61 32 attention 0.454
+m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 509 - 32 39.50
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 509 32 attention 3.063
+m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 61 - 448 70.00
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 61 33 attention 0.283
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 93 33 attention 0.395
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 125 33 attention 0.505
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 157 33 attention 0.619
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 189 33 attention 0.738
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 221 33 attention 0.853
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 253 33 attention 0.993
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 285 33 attention 1.126
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 317 33 attention 1.241
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 349 33 attention 1.361
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 381 33 attention 1.485
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 413 33 attention 1.608
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 445 33 attention 1.729
+#pm m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 61 - 448 63.80
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 61 33 attention 0.361
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 93 33 attention 0.638
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 125 33 attention 1.034
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 157 33 attention 1.447
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 189 33 attention 1.713
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 221 33 attention 1.978
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 253 33 attention 2.233
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 285 33 attention 2.848
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 317 33 attention 3.541
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 349 33 attention 3.776
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 381 33 attention 3.996
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 413 33 attention 4.352
+#pm phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 445 33 attention 4.814
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 61 2 attention 0.244
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 61 2 attention 0.373
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 509 2 attention 2.976
+m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 61 - 32 44.20
+phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 61 32 attention 0.450
+#disturbed m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 509 - 32 39.40
+#disturbed phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 509 32 attention 3.041
+#disturbed m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 61 - 448 70.60
+#disturbed phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 61 33 attention 0.283
+#disturbed phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 93 33 attention 0.396
+#disturbed phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 125 33 attention 0.504
+#disturbed phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 157 33 attention 0.617
+#disturbed phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 189 33 attention 0.721
+#disturbed phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 221 33 attention 0.841
+#disturbed phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 253 33 attention 0.963
+#disturbed phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 285 33 attention 1.073
+#disturbed phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 317 33 attention 1.210
+#disturbed phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 349 33 attention 1.337
+#disturbed phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 381 33 attention 1.464
+#disturbed phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 413 33 attention 1.645
+#disturbed phase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 445 33 attention 1.878
+#pm m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 - 448 293.30
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 33 attention 0.192
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 74 33 attention 0.300
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 106 33 attention 0.417
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 138 33 attention 0.523
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 170 33 attention 0.642
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 202 33 attention 0.761
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 234 33 attention 0.882
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 266 33 attention 1.010
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 298 33 attention 1.114
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 330 33 attention 1.232
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 362 33 attention 1.350
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 394 33 attention 1.465
+#pm phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 426 33 attention 1.585
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 2 attention 0.140
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 490 2 attention 1.732
+m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 - 32 390.90
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 32 attention 0.187
+m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 490 - 32 240.90
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 490 32 attention 1.770
+m3 Qwen3-0.6B-Q8_0 dotprod 4 45 - 448 76.00
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 45 33 attention 0.753
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 77 33 attention 1.165
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 109 33 attention 1.535
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 141 33 attention 1.913
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 173 33 attention 2.268
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 205 33 attention 2.634
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 237 33 attention 2.974
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 269 33 attention 3.421
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 301 33 attention 3.746
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 333 33 attention 4.065
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 365 33 attention 4.425
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 397 33 attention 4.823
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 429 33 attention 5.191
+#pm m3 Qwen3-0.6B-Q8_0 dotprod 4 45 - 448 69.00
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 45 33 attention 0.746
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 77 33 attention 1.156
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 109 33 attention 1.556
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 141 33 attention 1.986
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 173 33 attention 2.434
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 205 33 attention 2.998
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 237 33 attention 3.579
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 269 33 attention 3.892
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 301 33 attention 4.526
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 333 33 attention 5.697
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 365 33 attention 6.959
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 397 33 attention 7.901
+#pm phase m3 Qwen3-0.6B-Q8_0 dotprod 4 429 33 attention 9.300
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 45 2 attention 0.553
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 493 2 attention 5.277
+m3 Qwen3-0.6B-Q8_0 dotprod 4 45 - 32 96.30
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 45 32 attention 0.723
+m3 Qwen3-0.6B-Q8_0 dotprod 4 493 - 32 63.20
+phase m3 Qwen3-0.6B-Q8_0 dotprod 4 493 32 attention 5.644

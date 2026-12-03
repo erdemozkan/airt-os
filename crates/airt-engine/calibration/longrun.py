@@ -13,6 +13,11 @@
 #
 #   cargo build --release --no-default-features -p airt-engine --example infer
 #   python3 crates/airt-engine/calibration/longrun.py MODELS_DIR OUT.txt [--kernel dotprod] [--quick]
+#           [--plan MODEL:T,T;MODEL:T] [--rounds N] [--kinds L,T,...] [--wait SECONDS]
+# --plan / --rounds: these models and thread counts instead of the default plan, N rounds, interleaved (every
+# model and thread count once per round). --kinds: only these kinds (L, L-token, T, P, S-short, S-long).
+# --wait: how long the quiet gate waits before skipping a run (default 300). A run already in OUT.txt (its
+# header without SKIPPED) is not run again, so the same command resumes.
 # --quick: 64/8 tokens, one round, no rest; --dry: also no quiet gate (to try the script, not to measure).
 import os, subprocess, sys, time
 
@@ -45,16 +50,28 @@ def main(args):
     quick = "--quick" in args or "--dry" in args
     dry = "--dry" in args
     long_n, short_n, rest = (64, 8, 0) if quick else (448, 32, 10)
-    plan = [("Llama-3.2-1B-Instruct-Q4_K_M", t, r) for r in ((1,) if quick else (1, 2)) for t in (2, 4)]
-    plan += [(m, 4, 1) for m in ("SmolLM2-135M-Instruct-Q8_0", "Qwen3-0.6B-Q8_0")]
+    opt = lambda name, default: args[args.index(name) + 1] if name in args else default
+    if "--plan" in args:
+        pairs = [(m, int(t)) for part in opt("--plan", "").split(";") for m, ts in [part.split(":")] for t in ts.split(",")]
+        plan = [(m, t, r) for r in range(1, int(opt("--rounds", "1")) + 1) for m, t in pairs]
+    else:
+        plan = [("Llama-3.2-1B-Instruct-Q4_K_M", t, r) for r in ((1,) if quick else (1, 2)) for t in (2, 4)]
+        plan += [(m, 4, 1) for m in ("SmolLM2-135M-Instruct-Q8_0", "Qwen3-0.6B-Q8_0")]
     kinds = [("L", "layer", USER, long_n, []), ("L", "token", USER, long_n, ["--kv-layout=token"]),
              ("T", "layer", USER, long_n, ["--fixed-pos"]), ("P", "layer", LONG, long_n, ["--fixed-pos"]),
              ("S-short", "layer", USER, short_n, []), ("S-long", "layer", LONG, short_n, [])]
+    if "--kinds" in args:
+        want = opt("--kinds", "").split(",")
+        kinds = [k for k in kinds if (k[0] if k[1] == "layer" else f"{k[0]}-{k[1]}") in want]
+    wait = int(opt("--wait", "300"))
+    done = set(l.strip() for l in open(out)) if os.path.exists(out) else set()
     with open(out, "a") as f:
         for model, threads, rnd in plan:
             for kind, layout, user, n, extra in kinds:
+                if f"== {kind} {model} threads={threads} {layout} round {rnd}" in done:
+                    continue
                 time.sleep(rest)
-                s = quiet.state() if dry else quiet.wait_quiet(max_wait_s=300, every_s=5, log=lambda x: print(x, flush=True))
+                s = quiet.state() if dry else quiet.wait_quiet(max_wait_s=wait, every_s=5, log=lambda x: print(x, flush=True))
                 if s is None:
                     print(f"not quiet: {kind} {layout} {model} threads={threads} round {rnd} skipped", flush=True)
                     f.write(f"== {kind} {model} threads={threads} {layout} round {rnd} SKIPPED (not quiet)\n")

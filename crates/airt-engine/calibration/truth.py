@@ -4,7 +4,7 @@
 #
 #   cargo build --release --no-default-features -p airtd
 #   python3 crates/airt-engine/calibration/truth.py MODELS_DIR OUT.jsonl [--rounds 10] [--max 96]
-#           [--device m3] [--threads 4] [--kernel dotprod] [--prompts]
+#           [--device m3] [--threads 4] [--kernel dotprod] [--prompts] [--models smol,qwen,llama] [--wait SECONDS]
 #   python3 crates/airt-engine/calibration/truth.py --table OUT.jsonl
 #
 # Chat mode: the "dragon" chat with a system prompt naming the round (so no two rounds share cache
@@ -54,10 +54,13 @@ def measure(args):
     env = dict(os.environ, AIRT_DEVICE=opt(args, "--device", "m3"), AIRT_THREADS=opt(args, "--threads", "4"),
                AIRT_DEVICE_THREADS=opt(args, "--threads", "4"), AIRT_KERNEL=opt(args, "--kernel", "dotprod"))
     procs, socks = [], {}
+    only = opt(args, "--models", ",".join(MODELS)).split(",")
     for m, f in MODELS.items():
+        if m not in only:
+            continue
         sock = f"/tmp/airt-truth-{os.getpid()}-{m}.sock"  # short: socket paths are limited to 104 bytes
         e = dict(env, AIRT_SOCKET=sock, AIRT_SWAP=f"{run_dir}/{m}.swap", AIRT_AUDIT_LOG=f"{run_dir}/audit.jsonl", AIRT_MODEL=f"{models_dir}/{f}")
-        procs.append(subprocess.Popen(["target/release/airtd"], env=e, stdout=subprocess.DEVNULL, stderr=open(f"{run_dir}/{m}.log", "w")))
+        procs.append(subprocess.Popen(["target/release/airtd"], env=e, stdout=subprocess.DEVNULL, stderr=open(f"{run_dir}/{m}.log", "a")))
         socks[m] = sock
     try:
         for sock in socks.values():
@@ -65,11 +68,11 @@ def measure(args):
                 time.sleep(0.1)
         out = open(out_path, "a")
         for r in range(rounds + 1):  # round 0 warms up
-            s = quiet.wait_quiet(max_wait_s=1800, every_s=5, log=lambda x: print(x, flush=True))
+            s = quiet.wait_quiet(max_wait_s=int(opt(args, "--wait", "1800")), every_s=5, log=lambda x: print(x, flush=True))
             if s is None:
                 print("the machine did not get quiet; stopping", flush=True)
                 return
-            for m in MODELS:
+            for m in socks:
                 reqs = ([{"op": "chat", "raw": True, "prompt": f"{r:03d} " + SENTENCE * k, "max_tokens": 1} for k in [1, 3, 7, 15]] if prompts
                         else [{"op": "chat", "system": f"You are assistant number {r}. Answer at length.", "prompt": USER, "max_tokens": max_tokens}])
                 for req in reqs:

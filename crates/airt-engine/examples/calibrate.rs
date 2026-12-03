@@ -125,6 +125,7 @@ fn params(d: &mut Device, formats: &[bool; 3]) -> Vec<(&'static str, *mut f64)> 
     v.push(("core_gbs", &mut d.core_gbs));
     v.push(("mem_gbs", &mut d.mem_gbs));
     v.push(("sync_us", &mut d.sync_us));
+    v.push(("split_us", &mut d.split_us));
     v.push(("core_cost", &mut d.core_cost));
     if d.smt > 1 {
         v.push(("smt_gain", &mut d.smt_gain));
@@ -205,8 +206,8 @@ fn report(models: &HashMap<String, Model>, dev: &Device, runs: &[&Run], label: &
 fn print_device(d: &Device) {
     let costs: Vec<String> = d.mac_cost.iter().zip(FORMATS).map(|(c, f)| format!("{f} {c:.3}")).collect();
     println!(
-        "  fitted: mac_cost [{}] (at ipc_matrix {}), batched {:.3?}, attn_mac_cost {:.3}, attn_pos_cost {:.2}, attn_cache_cost {:.4}, attn_cache_pos_cost {:.3}, attn_kv_cost {:.3}, attn_thread_cost {:.3}, rope_cost {:.2}, norm_cost {:.2}, silu_cost {:.2} (at ipc_float {}), core_gbs {:.2}, mem_gbs {:.2}, sync_us {:.2}, smt_gain {:.3}, smt_serial_cost {:.3}, core_cost {:.3}",
-        costs.join(", "), d.ipc_matrix, d.batched, d.attn_mac_cost, d.attn_pos_cost, d.attn_cache_cost, d.attn_cache_pos_cost, d.attn_kv_cost, d.attn_thread_cost, d.rope_cost, d.norm_cost, d.silu_cost, d.ipc_float, d.core_gbs, d.mem_gbs, d.sync_us, d.smt_gain, d.smt_serial_cost, d.core_cost
+        "  fitted: mac_cost [{}] (at ipc_matrix {}), batched {:.3?}, attn_mac_cost {:.3}, attn_pos_cost {:.2}, attn_cache_cost {:.4}, attn_cache_pos_cost {:.3}, attn_kv_cost {:.3}, attn_thread_cost {:.3}, rope_cost {:.2}, norm_cost {:.2}, silu_cost {:.2} (at ipc_float {}), core_gbs {:.2}, mem_gbs {:.2}, sync_us {:.2}, split_us {:.2}, smt_gain {:.3}, smt_serial_cost {:.3}, core_cost {:.3}",
+        costs.join(", "), d.ipc_matrix, d.batched, d.attn_mac_cost, d.attn_pos_cost, d.attn_cache_cost, d.attn_cache_pos_cost, d.attn_kv_cost, d.attn_thread_cost, d.rope_cost, d.norm_cost, d.silu_cost, d.ipc_float, d.core_gbs, d.mem_gbs, d.sync_us, d.split_us, d.smt_gain, d.smt_serial_cost, d.core_cost
     );
 }
 

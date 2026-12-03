@@ -1686,3 +1686,242 @@ m3 Qwen3-0.6B-Q8_0 dotprod 4 45 - 32 96.30
 phase m3 Qwen3-0.6B-Q8_0 dotprod 4 45 32 attention 0.723
 m3 Qwen3-0.6B-Q8_0 dotprod 4 493 - 32 63.20
 phase m3 Qwen3-0.6B-Q8_0 dotprod 4 493 32 attention 5.644
+#
+# m3, SmolLM2 on 1, 2 and 4 threads and Qwen3 on 2: `calibration/longrun.py --plan ... --kinds L,T --rounds 3`, layer-major,
+# dotprod, behind the quiet gate (load 1.9-2.3), 2026-12-02 (raw output in dist/calibration-raw/m3-smol-t2-2026-12-02/engine.txt).
+# L: the 448-token chat, attention per 32-token window, every round, without the windows where another process
+# showed (the window's matrix phases more than 5% above the run's median window: their attention moved with them);
+# its whole-run line only when no window was dropped. T: every token at the position after the prompt, the median
+# window as one pass, every round.
+m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 - 448 180.70
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 33 attention 0.308
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 74 33 attention 0.472
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 106 33 attention 0.668
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 138 33 attention 0.842
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 170 33 attention 1.034
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 202 33 attention 1.223
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 234 33 attention 1.469
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 266 33 attention 1.574
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 298 33 attention 1.904
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 330 33 attention 2.103
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 362 33 attention 2.370
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 394 33 attention 2.692
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 426 33 attention 2.929
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 2 attention 0.225
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 2 qkv_projections 0.481
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 2 attention_output 0.287
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 2 ffn_gate_+_up 1.483
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 2 ffn_down 0.708
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 2 logits 0.783
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 33 attention 0.236
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 74 33 attention 0.374
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 106 33 attention 0.511
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 138 33 attention 0.671
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 170 33 attention 0.820
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 202 33 attention 0.964
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 234 33 attention 1.131
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 266 33 attention 1.317
+#disturbed phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 298 33 attention 1.918
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 330 33 attention 1.636
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 362 33 attention 1.753
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 394 33 attention 1.907
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 426 33 attention 2.049
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 2 attention 0.182
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 2 qkv_projections 0.345
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 2 attention_output 0.210
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 2 ffn_gate_+_up 0.934
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 2 ffn_down 0.483
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 2 logits 0.449
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 33 attention 0.179
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 74 33 attention 0.277
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 106 33 attention 0.375
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 138 33 attention 0.481
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 170 33 attention 0.594
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 202 33 attention 0.703
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 234 33 attention 0.827
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 266 33 attention 0.912
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 298 33 attention 1.035
+#disturbed phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 330 33 attention 1.348
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 362 33 attention 1.314
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 394 33 attention 1.395
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 426 33 attention 1.506
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 2 attention 0.143
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 2 qkv_projections 0.309
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 2 attention_output 0.183
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 2 ffn_gate_+_up 0.872
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 2 ffn_down 0.466
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 2 logits 0.448
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 33 attention 1.235
+#disturbed phase m3 Qwen3-0.6B-Q8_0 dotprod 2 77 33 attention 1.982
+#disturbed phase m3 Qwen3-0.6B-Q8_0 dotprod 2 109 33 attention 2.973
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 141 33 attention 3.172
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 173 33 attention 3.885
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 205 33 attention 4.432
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 237 33 attention 4.960
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 269 33 attention 5.669
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 301 33 attention 6.231
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 333 33 attention 6.717
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 365 33 attention 7.390
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 397 33 attention 7.984
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 429 33 attention 8.617
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 2 attention 0.823
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 2 qkv_projections 2.012
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 2 attention_output 1.002
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 2 ffn_gate_+_up 2.885
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 2 ffn_down 1.478
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 2 logits 2.451
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 33 attention 0.330
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 74 33 attention 0.471
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 106 33 attention 0.644
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 138 33 attention 0.817
+#disturbed phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 170 33 attention 1.129
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 202 33 attention 1.235
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 234 33 attention 1.428
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 266 33 attention 1.724
+#disturbed phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 298 33 attention 2.156
+#disturbed phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 330 33 attention 2.836
+#disturbed phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 362 33 attention 3.014
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 394 33 attention 2.834
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 426 33 attention 2.873
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 2 attention 0.227
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 2 qkv_projections 0.481
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 2 attention_output 0.287
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 2 ffn_gate_+_up 1.483
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 2 ffn_down 0.707
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 2 logits 0.783
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 33 attention 0.236
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 74 33 attention 0.379
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 106 33 attention 0.514
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 138 33 attention 0.666
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 170 33 attention 0.823
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 202 33 attention 0.964
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 234 33 attention 1.122
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 266 33 attention 1.305
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 298 33 attention 1.498
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 330 33 attention 1.601
+#disturbed phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 362 33 attention 2.611
+#disturbed phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 394 33 attention 2.058
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 426 33 attention 2.066
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 2 attention 0.183
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 2 qkv_projections 0.345
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 2 attention_output 0.211
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 2 ffn_gate_+_up 0.934
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 2 ffn_down 0.484
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 2 logits 0.447
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 33 attention 0.181
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 74 33 attention 0.279
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 106 33 attention 0.377
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 138 33 attention 0.486
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 170 33 attention 0.593
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 202 33 attention 0.708
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 234 33 attention 0.812
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 266 33 attention 0.921
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 298 33 attention 1.030
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 330 33 attention 1.163
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 362 33 attention 1.267
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 394 33 attention 1.374
+#disturbed phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 426 33 attention 1.684
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 2 attention 0.138
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 2 qkv_projections 0.306
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 2 attention_output 0.182
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 2 ffn_gate_+_up 0.871
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 2 ffn_down 0.465
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 2 logits 0.449
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 33 attention 1.141
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 77 33 attention 1.817
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 109 33 attention 2.502
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 141 33 attention 3.194
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 173 33 attention 3.852
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 205 33 attention 4.471
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 237 33 attention 5.060
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 269 33 attention 5.683
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 301 33 attention 6.286
+#disturbed phase m3 Qwen3-0.6B-Q8_0 dotprod 2 333 33 attention 7.576
+#disturbed phase m3 Qwen3-0.6B-Q8_0 dotprod 2 365 33 attention 7.913
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 397 33 attention 8.127
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 429 33 attention 8.671
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 2 attention 0.842
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 2 qkv_projections 2.022
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 2 attention_output 1.005
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 2 ffn_gate_+_up 2.891
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 2 ffn_down 1.484
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 2 logits 2.453
+m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 - 448 181.10
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 33 attention 0.304
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 74 33 attention 0.474
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 106 33 attention 0.656
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 138 33 attention 0.840
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 170 33 attention 1.024
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 202 33 attention 1.219
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 234 33 attention 1.455
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 266 33 attention 1.845
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 298 33 attention 1.798
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 330 33 attention 1.972
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 362 33 attention 2.148
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 394 33 attention 2.502
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 426 33 attention 2.802
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 2 attention 0.225
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 2 qkv_projections 0.478
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 2 attention_output 0.286
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 2 ffn_gate_+_up 1.480
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 2 ffn_down 0.705
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 2 logits 0.783
+#disturbed phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 33 attention 0.311
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 74 33 attention 0.412
+#disturbed phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 106 33 attention 0.648
+#disturbed phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 138 33 attention 1.035
+#disturbed phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 170 33 attention 1.025
+#disturbed phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 202 33 attention 1.171
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 234 33 attention 1.209
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 266 33 attention 1.350
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 298 33 attention 1.473
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 330 33 attention 1.619
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 362 33 attention 1.766
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 394 33 attention 1.932
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 426 33 attention 2.122
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 2 attention 0.181
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 2 qkv_projections 0.345
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 2 attention_output 0.209
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 2 ffn_gate_+_up 0.932
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 2 ffn_down 0.481
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 2 logits 0.447
+m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 - 448 300.80
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 33 attention 0.183
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 74 33 attention 0.281
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 106 33 attention 0.377
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 138 33 attention 0.487
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 170 33 attention 0.595
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 202 33 attention 0.700
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 234 33 attention 0.805
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 266 33 attention 0.922
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 298 33 attention 1.034
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 330 33 attention 1.154
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 362 33 attention 1.267
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 394 33 attention 1.389
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 426 33 attention 1.504
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 2 attention 0.137
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 2 qkv_projections 0.304
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 2 attention_output 0.181
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 2 ffn_gate_+_up 0.868
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 2 ffn_down 0.461
+phase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 2 logits 0.446
+m3 Qwen3-0.6B-Q8_0 dotprod 2 45 - 448 62.90
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 33 attention 1.197
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 77 33 attention 1.913
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 109 33 attention 2.578
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 141 33 attention 3.319
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 173 33 attention 3.987
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 205 33 attention 4.887
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 237 33 attention 5.330
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 269 33 attention 5.958
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 301 33 attention 6.603
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 333 33 attention 7.186
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 365 33 attention 7.758
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 397 33 attention 8.417
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 429 33 attention 9.398
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 2 attention 0.832
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 2 qkv_projections 2.018
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 2 attention_output 1.005
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 2 ffn_gate_+_up 2.894
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 2 ffn_down 1.481
+phase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 2 logits 2.446

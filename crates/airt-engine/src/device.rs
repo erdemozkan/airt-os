@@ -110,6 +110,11 @@ pub struct Device {
     /// Handing work to the threads and waiting for the last one, per parallel
     /// region (microseconds; not counted on one thread).
     pub sync_us: f64,
+    /// A parallel region's start, shared by its threads (microseconds of the region's wall time
+    /// on one thread's share: `split_us / threads` per region, not counted on one thread). On the
+    /// M3 a streamed matrix region of 0.3-2 MiB takes about 2 us more on 2 threads and 1 us on 4
+    /// than its bytes at full bandwidth (regionbench, 2026-12-02); large regions do not show it.
+    pub split_us: f64,
     /// Where the numbers come from.
     pub source: &'static str,
     /// Fitted to measured runs on the real device (else an estimate from its specification).
@@ -142,10 +147,11 @@ pub fn presets() -> Vec<Device> {
             smt_gain: 0.0,
             smt_serial_cost: 0.0,
             core_cost: 0.073,
-            mem_gbs: 61.8,
+            mem_gbs: 64.0,
             peak_gbs: 100.0,
             core_gbs: 61.2,
             sync_us: 0.0,
+            split_us: 4.0,
             source: "ipc_matrix from SmolLM2 Q8_0 neon on one thread (27 G instructions/s, 1 per multiply-add counted \
                      by kwemu); mac_cost, memory and sync fitted to the 6 dotprod runs of 2026-11-29 and Llama's \
                      phase times; batched, attention and rotary fitted, the rest held, to 54 runs at 16-601 \
@@ -156,7 +162,10 @@ pub fn presets() -> Vec<Device> {
                      448-token generations on 4 threads and two 509-position runs (2026-12-02, loud: the best of 2-4 \
                      rounds), then both refitted to the quiet-gated longrun.py runs of 2026-12-02 (layer-major, 4 \
                      threads for all three models, 2 threads for Llama; 21 of them): attention per window within \
-                     about 6% (Qwen3's 493-position runs +11-15%), those runs' generation within 5.6%",
+                     about 6% (Qwen3's 493-position runs +11-15%), those runs' generation within 5.6%; mem_gbs (61.8 -> 64.0) and a start cost per parallel \
+                     region shared by its threads (split_us 4, from regionbench on 1, 2 and 4 threads with \
+                     the weights streamed, 2026-12-02) for SmolLM2's small matrices on 2 threads: generation \
+                     within 5% for 39 of 41 runs, 9.9% at worst (one thread, 2026-12-01)",
             calibrated: true,
         },
         Device {
@@ -186,6 +195,7 @@ pub fn presets() -> Vec<Device> {
             peak_gbs: 34.1,
             core_gbs: 20.5,
             sync_us: 5.8,
+            split_us: 0.0,
             source: "mac_cost, memory, sync and smt_gain fitted to the 9 avx2 runs and 45 phase times of 2026-11-29 \
                      (after the subnormal-scale fix; mac_cost in instructions at the assumed ipc_matrix 3); batched, \
                      attention and rotary fitted, the rest held, to 54 runs at 16-601 positions on 1, 2 and 4 threads \
@@ -229,6 +239,7 @@ pub fn presets() -> Vec<Device> {
             peak_gbs: 17.1,
             core_gbs: 6.0,
             sync_us: 5.0,
+            split_us: 0.0,
             source: "the dotprod kernel's costs, rotary and SwiGLU fitted on the M3, attention as on the M3 with the layer-major \
                      cache (one cost per key or value number read, no growth per MB of cache; a small last-level \
                      cache may still need one, as the i7 does), norms between the M3 and the i7 (2.2 and 2.0); no \
@@ -263,6 +274,7 @@ pub fn presets() -> Vec<Device> {
             peak_gbs: 68.0,
             core_gbs: 12.0,
             sync_us: 6.0,
+            split_us: 0.0,
             source: "the dotprod kernel's costs, rotary and SwiGLU fitted on the M3, attention as on the M3 with the layer-major \
                      cache (one cost per key or value number read, no growth per MB of cache; a small last-level \
                      cache may still need one, as the i7 does), norms between the M3 and the i7 (2.2 and 2.0); no \
@@ -437,7 +449,7 @@ pub fn predict(model: &Model, dev: &Device, threads: usize, pos: usize, n: usize
             c.compute_s *= (jobs.div_ceil(tp) * tp) as f64 / jobs as f64 * (1.0 + dev.attn_thread_cost * (tp - 1) as f64);
         }
         c.memory_s = c.bytes / dev.bandwidth(tp);
-        c.sync_s = if threads > 1 { regions(p) * dev.sync_us * 1e-6 } else { 0.0 };
+        c.sync_s = if threads > 1 { regions(p) * (dev.sync_us + dev.split_us / tp as f64) * 1e-6 } else { 0.0 };
     }
     out
 }

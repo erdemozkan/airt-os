@@ -534,3 +534,21 @@ the i7 is unchanged. airtd's 448-token chats on the M3 (measured in m3-layout-bu
 position (P, S-long), a second quiet 2-thread L run, and any 2-thread run of SmolLM2 or Qwen3 (the thread term
 rests on Llama alone); Qwen3's whole runs are 3-6% slow in the model at every position, so that part is not
 attention.
+
+**SmolLM2 on the M3's 2 threads: a start cost per region (2026-12-02).** The airtd chats were 7-10% faster in the
+model on 2 threads (4 threads within 3%). Quiet fixed-position runs put the gap in SmolLM2's small per-layer
+matrices (0.3-1.8 MiB per region), not in the memory bandwidth of 2 cores: on 2 threads Qwen3's 6.4 MiB matrices
+and SmolLM2's 28.7 MiB logits run at 65-68 GB/s. regionbench on the M3 (`--shapes`, Q8_0, Q4_K and Q6_K, weights
+streamed from 256 MiB of copies, 1, 2 and 4 threads, behind the quiet gate) separates the two readings. A Q8_0
+region takes a fixed amount more than its bytes at full bandwidth, the same at 0.34, 0.56, 0.9 and 1.8 MiB
+(about 2.0 us on 2 threads, 0.8-1.7 on 4), although compute and memory time are about equal at every one of
+those sizes; so it is a cost per region shared by the threads, not compute and memory failing to overlap (that
+excess would grow with the region). Large regions reach 70-72 GB/s on 2 threads and 73-75 on 4. The model takes
+`split_us` / threads per parallel region on 2 threads and more (`split_us` 4.0 on the M3, from regionbench) and
+`mem_gbs` 64.0 (was 61.8; 66.2 fits the runs best but pushes the airtd chats up). calibrate m3: 36 -> 39 of 41
+runs within 5%, mean 3.0% -> 2.8%; worst still 9.9% (SmolLM2 on one thread, 2026-12-01: one thread is 6-10% slow in
+the model on every matrix, a compute-rate level, not this). M3 airtd 448-token chats, sim against the best quiet
+round: SmolLM2 2 threads +9.7% -> +3.4% (and the new chats +7.0% -> +0.9%), 4 threads +2.8% -> +0.7% (+2.3% ->
++0.2%), Qwen3 -1.8% -> -0.3% / -2.3% -> -1.9%, Llama +5.0% -> +5.7% (4 threads, still outside) / +1.9% -> +1.1%.
+The i7 keeps `split_us` 0 (its regionbench shows a 2-6% rate loss on 2 threads, not a fixed cost per region, and it
+has `sync_us`), and so do the Pi 5 and Jetson estimates (their `sync_us` guesses stand for the per-region costs).

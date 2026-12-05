@@ -231,6 +231,12 @@ impl Engine {
         }
     }
 
+    /// Where the attention's own buffers are now (for timing tools that report addresses):
+    /// the outputs (`att_out`) and the scores.
+    pub fn attention_buffers(&self) -> [(&'static str, usize); 2] {
+        [("outputs", self.att_out.as_ptr() as usize), ("scores", self.scores.as_ptr() as usize)]
+    }
+
     /// Threads the matrix-vector products run on.
     pub fn threads(&self) -> usize {
         self.pool.threads()

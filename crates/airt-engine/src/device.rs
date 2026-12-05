@@ -147,7 +147,7 @@ pub fn presets() -> Vec<Device> {
             smt_gain: 0.0,
             smt_serial_cost: 0.0,
             core_cost: 0.073,
-            mem_gbs: 64.0,
+            mem_gbs: 65.0,
             peak_gbs: 100.0,
             core_gbs: 61.2,
             sync_us: 0.0,
@@ -165,7 +165,9 @@ pub fn presets() -> Vec<Device> {
                      about 6% (Qwen3's 493-position runs +11-15%), those runs' generation within 5.6%; mem_gbs (61.8 -> 64.0) and a start cost per parallel \
                      region shared by its threads (split_us 4, from regionbench on 1, 2 and 4 threads with \
                      the weights streamed, 2026-12-02) for SmolLM2's small matrices on 2 threads: generation \
-                     within 5% for 39 of 41 runs, 9.9% at worst (one thread, 2026-12-01)",
+                     within 5% for 39 of 41 runs, 9.9% at worst (one thread, 2026-12-01); mem_gbs 65.0 \
+                     chosen against rested airtd chats of all three models on 2 and 4 threads (2026-12-03): \
+                     within 2.1% of the best rested chat each",
             calibrated: true,
         },
         Device {

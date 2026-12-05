@@ -22,7 +22,19 @@
 //! timing elapsed time apart from position).
 //! `--kv-layout=layer|token` (for timing the cache layout): `layer` (the default) is the
 //! library's `VecKv`, each layer's positions together; `token` is the order before it, each
-//! position's slots of every layer together (one layer's positions `n_layer x slot` apart).
+//! position's slots of every layer together (one layer's positions `n_layer x slot` apart);
+//! `blocks` is airtd's store: blocks of `--kv-block=N` positions (default 16), each its own
+//! buffer, layer-major inside a block, the block's bytes starting at (block number mod 32) x
+//! 128 bytes into its buffer (`--kv-colour=0` turns that off; `--kv-arena` puts every block in
+//! one buffer, one after another, instead of a buffer each; `--kv-arena=layer` gives each layer
+//! its own buffer and puts block b's run of that layer at b x block x slot in it, so a layer's
+//! positions are contiguous across blocks as in `layer`; `--kv-arena=layer-shuffled` does the
+//! same with the blocks in a fixed scrambled order, at most 64 blocks; `--kv-arena=superN` is
+//! airtd's pool: a buffer per superblock of N blocks (16 if N is left out), layer-major inside it).
+//! `padded` is a buffer per layer starting on a 4 KiB boundary, with `--kv-pad=N` bytes added to
+//! the stride between positions, `--kv-offset=N` bytes before position 0, `--kv-gap=N` bytes more
+//! after every `--kv-gap-run=R` positions (default 16), room for `--kv-max=N` positions (1024).
+//! With `--profile`, the addresses of a few slots (mod 4 KiB and 64 KiB) are printed.
 
 use airt_engine::infer::{Engine, KvStore, Logits, PhaseTimes, Sampler, VecKv, PHASE_NAMES};
 use airt_engine::work::{counter_freq, Work};
@@ -99,12 +111,222 @@ impl KvStore for TokenKv {
     }
 }
 
-fn new_store(model: &Model, kind: &str) -> Box<dyn KvStore> {
+/// airtd's cache store (`--kv-layout=blocks`), for timing only: blocks of `block` positions,
+/// layer-major inside a block, each block's bytes at a coloured offset in its own buffer
+/// (or in one arena).
+struct BlocksKv {
+    n_layer: usize,
+    slot_bytes: usize,
+    block: usize,
+    colour: bool,
+    arena: Arena,
+    /// One buffer per block, one arena holding them all (`buffers[0]`), or one per layer.
+    buffers: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Arena {
+    /// A buffer per block.
+    None,
+    /// All blocks in one buffer, one after another.
+    One,
+    /// A buffer per layer; block b's run at b (or at a scrambled place) in it.
+    Layer { shuffled: bool },
+    /// airtd's pool: a buffer per superblock of `run` blocks, layer-major inside it (layer l's
+    /// runs for the superblock's blocks one after another, then the next layer's).
+    Super { run: usize },
+}
+
+/// `--kv-arena=layer-shuffled`: how many blocks a layer's buffer holds, and where block b goes.
+const SHUFFLE_BLOCKS: usize = 64;
+fn shuffled(b: usize) -> usize {
+    assert!(b < SHUFFLE_BLOCKS, "--kv-arena=layer-shuffled holds {SHUFFLE_BLOCKS} blocks");
+    (b * 37 + 11) % SHUFFLE_BLOCKS
+}
+
+impl BlocksKv {
+    fn block_bytes(&self) -> usize {
+        self.block * self.n_layer * self.slot_bytes
+    }
+    fn run_bytes(&self) -> usize {
+        self.block * self.slot_bytes
+    }
+    fn offset(&self, b: usize) -> usize {
+        let colour = if self.colour { (b % 32) * 128 } else { 0 };
+        match self.arena {
+            Arena::One => b * (self.block_bytes() + if self.colour { 4096 } else { 0 }) + colour,
+            Arena::None => colour,
+            Arena::Layer { .. } => 0,
+            Arena::Super { run } => if self.colour { ((b / run) % 32) * 128 } else { 0 },
+        }
+    }
+    /// The buffer and the byte offset of a slot.
+    fn place(&self, layer: usize, pos: usize) -> (usize, usize) {
+        let (b, i) = (pos / self.block, pos % self.block);
+        match self.arena {
+            Arena::One => (0, self.offset(b) + (layer * self.block + i) * self.slot_bytes),
+            Arena::None => (b, self.offset(b) + (layer * self.block + i) * self.slot_bytes),
+            Arena::Layer { shuffled: s } => (layer, (if s { shuffled(b) } else { b }) * self.run_bytes() + i * self.slot_bytes),
+            Arena::Super { run } => (b / run, self.offset(b) + (layer * run + b % run) * self.run_bytes() + i * self.slot_bytes),
+        }
+    }
+}
+
+impl KvStore for BlocksKv {
+    fn slot(&self, layer: usize, pos: usize) -> &[u8] {
+        let (b, start) = self.place(layer, pos);
+        &self.buffers[b][start..start + self.slot_bytes]
+    }
+    fn slot_mut(&mut self, layer: usize, pos: usize) -> &mut [u8] {
+        let b = pos / self.block;
+        match self.arena {
+            Arena::One => {
+                let need = self.offset(b) + self.block_bytes();
+                if self.buffers.is_empty() {
+                    self.buffers.push(Vec::new());
+                }
+                if self.buffers[0].len() < need {
+                    self.buffers[0].resize(need, 0);
+                }
+            }
+            Arena::None => {
+                while self.buffers.len() <= b {
+                    let k = self.buffers.len();
+                    self.buffers.push(vec![0u8; self.offset(k) + self.block_bytes()]);
+                }
+            }
+            Arena::Super { run } => {
+                while self.buffers.len() <= b / run {
+                    let first = self.buffers.len() * run;
+                    self.buffers.push(vec![0u8; self.offset(first) + run * self.block_bytes()]);
+                }
+            }
+            Arena::Layer { shuffled: s } => {
+                if self.buffers.is_empty() {
+                    let size = if s { SHUFFLE_BLOCKS * self.run_bytes() } else { 0 };
+                    self.buffers = (0..self.n_layer).map(|_| vec![0u8; size]).collect();
+                }
+                if !s {
+                    let need = (b + 1) * self.run_bytes();
+                    for buf in &mut self.buffers {
+                        if buf.len() < need {
+                            buf.resize(need, 0);
+                        }
+                    }
+                }
+            }
+        }
+        let (i, start) = self.place(layer, pos);
+        &mut self.buffers[i][start..start + self.slot_bytes]
+    }
+}
+
+/// `--kv-layout=padded` (for timing only): a buffer per layer, allocated once and its start put
+/// on a 4 KiB boundary, position p's slot at `offset + p x (slot + pad) + (p / gap_run) x gap`.
+/// With every option 0 it is `layer` with a known alignment; `--kv-pad` changes the stride
+/// between positions, `--kv-offset` where position 0 starts past the boundary, and `--kv-gap`
+/// with `--kv-gap-run` shifts each run of positions by a further `gap` bytes (airtd's block
+/// colouring, (block mod 32) x 128, inside one contiguous buffer when gap is 128 and the run 16).
+struct PaddedKv {
+    slot_bytes: usize,
+    stride: usize,
+    offset: usize,
+    gap: usize,
+    gap_run: usize,
+    max_pos: usize,
+    /// Per layer: the buffer and where its 4 KiB-aligned start is in it.
+    layers: Vec<(Vec<u8>, usize)>,
+}
+
+impl PaddedKv {
+    /// Without a gap this is one multiply-add, as `VecKv` (an integer division per slot
+    /// costs the i7 about 1 ms/token of Qwen3's attention: truth9's E1 against E2).
+    #[inline]
+    fn at(&self, pos: usize) -> usize {
+        let gap = if self.gap == 0 { 0 } else if self.gap_run.is_power_of_two() { (pos >> self.gap_run.trailing_zeros()) * self.gap } else { pos / self.gap_run * self.gap };
+        self.offset + pos * self.stride + gap
+    }
+}
+
+impl KvStore for PaddedKv {
+    fn slot(&self, layer: usize, pos: usize) -> &[u8] {
+        let (buf, base) = &self.layers[layer];
+        let start = base + self.at(pos);
+        &buf[start..start + self.slot_bytes]
+    }
+    fn slot_mut(&mut self, layer: usize, pos: usize) -> &mut [u8] {
+        assert!(pos < self.max_pos, "--kv-layout=padded holds {} positions (--kv-max=N)", self.max_pos);
+        let start = self.at(pos);
+        let (buf, base) = &mut self.layers[layer];
+        if buf.is_empty() {
+            // Zeroed and untouched until written (calloc), so the reserve costs no memory.
+            *buf = vec![0u8; 4096 + self.offset + self.max_pos * self.stride + self.max_pos / self.gap_run * self.gap];
+            *base = (4096 - buf.as_ptr() as usize % 4096) % 4096;
+        }
+        let start = *base + start;
+        &mut buf[start..start + self.slot_bytes]
+    }
+}
+
+/// Where the cache's slots are: for layers 0 and 1, the address of a few positions modulo
+/// 4 KiB and 64 KiB and the step from the position before, so that a log shows the layout used.
+fn print_addresses(kv: &dyn KvStore, n_layer: usize, n_pos: usize) {
+    let picks = [0usize, 1, 2, 3, 15, 16, 17, 31, 32, 255, 256, 257];
+    for l in 0..n_layer.min(2) {
+        let mut parts = Vec::new();
+        for &p in picks.iter().filter(|&&p| p < n_pos) {
+            let a = kv.slot(l, p).as_ptr() as usize;
+            let step = if p > 0 { a as isize - kv.slot(l, p - 1).as_ptr() as isize } else { 0 };
+            parts.push(format!("p{p}:{:#x}/{:#x}{}", a % 4096, a % 65536, if p > 0 { format!("(+{step})") } else { String::new() }));
+        }
+        eprintln!("cache addresses layer {l} (address mod 4 KiB / mod 64 KiB, (step from the position before)): {}", parts.join(" "));
+    }
+    if n_layer > 1 && n_pos > 0 {
+        let d = kv.slot(1, 0).as_ptr() as isize - kv.slot(0, 0).as_ptr() as isize;
+        eprintln!("cache addresses: layer 1 position 0 is {d} bytes from layer 0 position 0");
+    }
+}
+
+fn new_store(model: &Model, kind: &str, flags: &[String]) -> Box<dyn KvStore> {
+    let flag = |name: &str| flags.iter().find_map(|a| a.strip_prefix(name));
+    let num = |name: &str, default: usize| {
+        flag(name).map_or(default, |v| v.parse().unwrap_or_else(|_| {
+            eprintln!("{name} takes a number");
+            std::process::exit(2)
+        }))
+    };
     match kind {
+        "padded" => Box::new(PaddedKv {
+            slot_bytes: model.kv.slot_bytes(),
+            stride: model.kv.slot_bytes() + num("--kv-pad=", 0),
+            offset: num("--kv-offset=", 0),
+            gap: num("--kv-gap=", 0),
+            gap_run: num("--kv-gap-run=", 16).max(1),
+            max_pos: num("--kv-max=", 1024),
+            layers: (0..model.cfg.n_layer).map(|_| (Vec::new(), 0)).collect(),
+        }),
+        "blocks" => Box::new(BlocksKv {
+            n_layer: model.cfg.n_layer,
+            slot_bytes: model.kv.slot_bytes(),
+            block: flag("--kv-block=").map_or(16, |v| v.parse().expect("--kv-block takes a number")),
+            colour: flag("--kv-colour=") != Some("0"),
+            arena: match (flags.iter().any(|a| a == "--kv-arena"), flag("--kv-arena=")) {
+                (true, _) => Arena::One,
+                (_, Some("layer")) => Arena::Layer { shuffled: false },
+                (_, Some("layer-shuffled")) => Arena::Layer { shuffled: true },
+                (_, Some(v)) if v.starts_with("super") => Arena::Super { run: v[5..].parse().unwrap_or(16) },
+                (_, Some(other)) => {
+                    eprintln!("--kv-arena= takes layer or layer-shuffled, not {other}");
+                    std::process::exit(2)
+                }
+                (false, None) => Arena::None,
+            },
+            buffers: Vec::new(),
+        }),
         "layer" => Box::new(VecKv::new(model)),
         "token" => Box::new(TokenKv { n_layer: model.cfg.n_layer, slot_bytes: model.kv.slot_bytes(), data: Vec::new() }),
         other => {
-            eprintln!("--kv-layout takes layer or token, not {other}");
+            eprintln!("--kv-layout takes layer, token, blocks or padded, not {other}");
             std::process::exit(2)
         }
     }
@@ -155,9 +377,9 @@ fn main() {
     };
     eprintln!("threads: {}", engine.threads());
     let kv_layout = flag("--kv-layout=").unwrap_or("layer").to_string();
-    let mut kv = new_store(&model, &kv_layout);
+    let mut kv = new_store(&model, &kv_layout, &flags);
     if kv_layout != "layer" {
-        eprintln!("cache layout: {kv_layout}");
+        eprintln!("cache layout: {kv_layout} {}", flags.iter().filter(|a| a.starts_with("--kv-")).cloned().collect::<Vec<_>>().join(" "));
     }
 
     // --score-ids="1 2 3" --dump-logits=FILE: run exactly these tokens and write the
@@ -175,7 +397,7 @@ fn main() {
     }
 
     if warm {
-        let mut scratch = new_store(&model, &kv_layout);
+        let mut scratch = new_store(&model, &kv_layout, &flags);
         for (i, chunk) in ids.chunks(16).enumerate() {
             engine.forward_batch(&model, &mut *scratch, chunk, i * 16, Logits::Last);
         }
@@ -270,6 +492,12 @@ fn main() {
         "prompt: {} tokens in {:.2} s ({:.1} tok/s); generated: {} tokens in {:.2} s ({:.1} tok/s)",
         ids.len(), prefill, ids.len() as f64 / prefill.max(1e-9), out.len(), gen, out.len() as f64 / gen.max(1e-9)
     );
+    if engine.profile.is_some() {
+        eprintln!("cache slot: {} bytes per position and layer (keys {} then values)", model.kv.slot_bytes(), model.kv.slot_bytes() / 2);
+        print_addresses(&*kv, model.cfg.n_layer, if fixed_pos { ids.len() + 1 } else { pos });
+        let bufs: Vec<String> = engine.attention_buffers().iter().map(|(n, a)| format!("{n} {:#x}/{:#x}", a % 4096, a % 65536)).collect();
+        eprintln!("attention buffers (mod 4 KiB / mod 64 KiB; head h's outputs h x {} bytes on): {}", model.cfg.head_dim * 4, bufs.join(", "));
+    }
     if let Some(t) = &prefill_times {
         print_profile("prompt", t, prefill);
     }

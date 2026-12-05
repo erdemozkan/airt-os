@@ -16,7 +16,7 @@ use airt_engine::sample::{stop_scan, Sampler};
 use std::sync::Arc;
 use airt_engine::model::Model;
 use airt_engine::tokenizer::{Tokenizer, Utf8Stream};
-use airt_kv::{BlockId, PagedKvPool, TokenId};
+use airt_kv::{BlockId, PagedKvPool, Place, TokenId};
 
 /// A session's tokens and the cache blocks that hold their keys and values.
 #[derive(Default, Clone)]
@@ -66,6 +66,10 @@ pub struct Llm {
     /// The simulated device, if any, and the seconds of every pass run on it so far.
     pub sim: Option<Sim>,
     pub sim_seconds: f64,
+    /// Whether the current turn needs more new blocks than the pool has free (`plan`): then a
+    /// block may evict the least recently used one to stay next to the chain's previous block
+    /// (`PagedKvPool::alloc_block_at`), as the pool would evict for this turn anyway.
+    evict_to_place: bool,
 }
 
 /// How a chat turn is written for the model, from the markers its tokenizer has.
@@ -92,9 +96,11 @@ fn take_times(profile: &mut Option<PhaseTimes>) -> Option<PhaseTimes> {
 }
 
 /// The cache blocks of one chain as the engine's key/value store, for one pass. A block is
-/// layer-major: each layer's `tokens_per_block` slots one after another, then the next layer's
-/// (position-major order put one layer's positions `n_layer x slot` apart, 64 KiB for Llama 3.2
-/// 1B, a power of two that made them share cache sets: COST-MODEL.md).
+/// layer-major: each layer's `tokens_per_block` slots one after another (position-major order
+/// put one layer's positions `n_layer x slot` apart, 64 KiB for Llama 3.2 1B, a power of two
+/// that made them share cache sets: COST-MODEL.md). The pool keeps blocks in superblocks, where
+/// a layer's piece of the next slot follows this one's, so a session in consecutive slots reads
+/// each layer's positions in one contiguous run (`layer_stride` apart from layer to layer).
 struct PoolKv<'a> {
     /// Held for the whole pass: nothing else can move, evict or replace a block's bytes while
     /// `bases` points into them. (Read only by the tests.)
@@ -105,11 +111,17 @@ struct PoolKv<'a> {
     /// only by the tests now; `bases` is what reads use.
     #[cfg_attr(not(test), allow(dead_code))]
     ram_slots: Vec<usize>,
-    /// Where each block's bytes start, resolved once per pass from `ram_slots`: a read is then
-    /// one load and an offset, where going through the pool for each read (the slot table, its
-    /// `Option`, two bounds checks, a stack frame) cost the i7 about 2-5 ns per read, 5-7% of
-    /// attention against the engine's own store.
+    /// Where each block's layer-0 piece starts, resolved once per pass from `ram_slots`: a read
+    /// is then one load and an offset, where going through the pool for each read (the slot
+    /// table, its `Option`, two bounds checks, a stack frame) cost the i7 about 2-5 ns per read,
+    /// 5-7% of attention against the engine's own store.
     bases: Vec<*mut u8>,
+    /// Bytes from a block's piece of one layer to its piece of the next (the pool's superblock
+    /// layout: `run x tokens_per_block x row_stride`).
+    layer_stride: usize,
+    /// Bytes from one position's slot to the next in a piece: `slot_bytes`, plus the pool's row
+    /// pad when it has one (`PagedKvPool::set_row_pad`).
+    row_stride: usize,
     tokens_per_block: usize,
     /// log2 of `tokens_per_block` when it is a power of two (airtd's 16): a slot's block and
     /// place in it by shift and mask. Attention reads one slot per query head and position,
@@ -117,6 +129,9 @@ struct PoolKv<'a> {
     block_shift: Option<u32>,
     n_layer: usize,
     slot_bytes: usize,
+    /// The chain's blocks (for the tests' reference reads).
+    #[cfg(test)]
+    block_ids: Vec<BlockId>,
 }
 
 // SAFETY: `bases` points into the pool's block buffers, which `PoolKv` borrows mutably for its
@@ -126,18 +141,44 @@ unsafe impl Sync for PoolKv<'_> {}
 impl<'a> PoolKv<'a> {
     fn new(pool: &'a mut PagedKvPool, blocks: &[BlockId], n_layer: usize, slot_bytes: usize) -> Self {
         let ram_slots: Vec<usize> = blocks.iter().map(|&id| pool.ram_slot_of(id).expect("a pinned cache block left RAM")).collect();
+        #[cfg(test)]
+        let block_ids = blocks.to_vec();
         let tokens_per_block = pool.config().tokens_per_block;
-        let block_bytes = tokens_per_block * n_layer * slot_bytes;
+        let (_, pieces) = pool.superblock_shape();
+        assert!(
+            pieces == n_layer && pool.config().block_bytes == tokens_per_block * n_layer * slot_bytes,
+            "the cache pool's blocks are not {n_layer} pieces of {tokens_per_block} slots of {slot_bytes} bytes"
+        );
+        let row_stride = match pool.row_shape() {
+            (_, 0) => slot_bytes,
+            (rows, pad) => {
+                assert_eq!(rows, tokens_per_block, "the cache pool's rows are not one position each");
+                slot_bytes + pad
+            }
+        };
+        let mut layer_stride = 0;
         let bases = ram_slots
             .iter()
             .map(|&slot| {
-                let bytes = pool.ram_slot_bytes_mut(slot);
-                assert!(bytes.len() >= block_bytes, "a cache block holds {} bytes, {block_bytes} needed", bytes.len());
-                bytes.as_mut_ptr()
+                let (ptr, stride) = pool.ram_slot_ptr(slot);
+                layer_stride = stride;
+                ptr
             })
             .collect();
         let block_shift = tokens_per_block.is_power_of_two().then(|| tokens_per_block.trailing_zeros());
-        Self { tokens_per_block, block_shift, pool, ram_slots, bases, n_layer, slot_bytes }
+        Self {
+            tokens_per_block,
+            block_shift,
+            pool,
+            ram_slots,
+            bases,
+            layer_stride,
+            row_stride,
+            n_layer,
+            slot_bytes,
+            #[cfg(test)]
+            block_ids,
+        }
     }
 
     /// The block of position `pos` and its place in that block.
@@ -149,22 +190,23 @@ impl<'a> PoolKv<'a> {
         }
     }
 
-    /// The RAM slot and byte range of a slot, through the pool (the reference for `slot_ptr`).
+    /// The block and the byte range of a slot in the block's canonical bytes (the pool's
+    /// `block_bytes`; the reference for `slot_ptr`).
     #[cfg(test)]
-    fn place(&self, layer: usize, pos: usize) -> (usize, std::ops::Range<usize>) {
+    fn place(&self, layer: usize, pos: usize) -> (BlockId, std::ops::Range<usize>) {
         let (block, in_block) = self.block_of(pos);
         let start = (layer * self.tokens_per_block + in_block) * self.slot_bytes;
-        (self.ram_slots[block], start..start + self.slot_bytes)
+        (self.block_ids[block], start..start + self.slot_bytes)
     }
 
-    /// Where a slot's bytes start: within its block's buffer (`new` checked the buffers' size,
-    /// `block_of` keeps the place below `tokens_per_block`, and the layer is checked here).
+    /// Where a slot's bytes start: in its block's piece for `layer` (`new` checked the pool's
+    /// shape, `block_of` keeps the place below `tokens_per_block`, and the layer is checked here).
     #[inline]
     fn slot_ptr(&self, layer: usize, pos: usize) -> *mut u8 {
         assert!(layer < self.n_layer, "a cache layer out of range");
         let (block, in_block) = self.block_of(pos);
-        // SAFETY: the offset ends within the block's buffer (see above).
-        unsafe { self.bases[block].add((layer * self.tokens_per_block + in_block) * self.slot_bytes) }
+        // SAFETY: piece `layer` of the block, `tokens_per_block` slots long (see above).
+        unsafe { self.bases[block].add(layer * self.layer_stride + in_block * self.row_stride) }
     }
 }
 
@@ -180,6 +222,12 @@ impl KvStore for PoolKv<'_> {
         // SAFETY: as in `slot`, and `&mut self` makes this the only access.
         unsafe { std::slice::from_raw_parts_mut(self.slot_ptr(layer, pos), self.slot_bytes) }
     }
+}
+
+/// Where the chain's next block goes in the pool: after its last block, or at a superblock's
+/// start for its first.
+fn next_place(chain: &Chain) -> Place {
+    chain.blocks.last().map_or(Place::ChainStart, |&id| Place::After(id))
 }
 
 /// The default system prompt a ChatML template carries, if it spells one out.
@@ -221,7 +269,7 @@ impl Llm {
         if std::env::var("AIRT_PROFILE").is_ok_and(|v| !v.is_empty() && v != "0") {
             engine.profile = Some(PhaseTimes::default());
         }
-        Ok(Self { model, tok, engine, stop, format, default_system, table: None, sim: None, sim_seconds: 0.0 })
+        Ok(Self { model, tok, engine, stop, format, default_system, table: None, sim: None, sim_seconds: 0.0, evict_to_place: false })
     }
 
     /// With AIRT_PROFILE: the passes since the last call, as "tokens=N phase=ms ..." (milliseconds
@@ -308,11 +356,25 @@ impl Llm {
         text
     }
 
-    /// Bring every block of `chain` into RAM and keep it there until `unpin`.
+    /// Before a turn that adds `adding` tokens to `chain`: whether its new blocks will need more
+    /// slots than the pool has free (see `evict_to_place`).
+    pub fn plan(&mut self, kv: &PagedKvPool, chain: &Chain, adding: usize) {
+        let tpb = kv.config().tokens_per_block;
+        let new_blocks = (chain.tokens.len() + adding).div_ceil(tpb).saturating_sub(chain.blocks.len());
+        self.evict_to_place = new_blocks > kv.free_slots();
+    }
+
+    /// Bring every block of `chain` into RAM and keep it there until `unpin`. A block paged back
+    /// in goes after the chain's block before it, so a reloaded chain stays contiguous (evicting
+    /// to keep it so when more of its blocks are out than slots are free).
     pub fn pin(kv: &mut PagedKvPool, chain: &Chain) -> Result<(), String> {
+        let out = chain.blocks.iter().filter(|&&id| kv.ram_slot_of(id).is_none()).count();
+        let evict = out > kv.free_slots();
+        let mut place = Place::ChainStart;
         for &id in &chain.blocks {
-            kv.ensure_in_ram(id).map_err(|e| e.to_string())?;
+            kv.ensure_in_ram_at(id, place, evict).map_err(|e| e.to_string())?;
             kv.set_pinned(id, true);
+            place = Place::After(id);
         }
         Ok(())
     }
@@ -369,7 +431,7 @@ impl Llm {
                 if left >= tpb && !(want_logits && left == tpb) {
                     let hash = PagedKvPool::hash_prefix(chain.rolling_hash, &new[i..i + tpb]);
                     if let Some(id) = kv.lookup_or_reuse_prefix(hash) {
-                        kv.ensure_in_ram(id).map_err(|e| e.to_string())?;
+                        kv.ensure_in_ram_at(id, next_place(chain), self.evict_to_place).map_err(|e| e.to_string())?;
                         kv.set_pinned(id, true);
                         chain.blocks.push(id);
                         chain.tokens.extend_from_slice(&new[i..i + tpb]);
@@ -379,7 +441,8 @@ impl Llm {
                         continue;
                     }
                 }
-                let id = kv.alloc_block(None).map_err(|e| e.to_string())?;
+                // After the chain's last block, so its positions stay contiguous in the pool.
+                let id = kv.alloc_block_at(next_place(chain), self.evict_to_place, None).map_err(|e| e.to_string())?;
                 kv.set_pinned(id, true);
                 chain.blocks.push(id);
                 tail_is_ours = true;
@@ -411,7 +474,8 @@ impl Llm {
     /// Make block `index` of the chain private to it (copying it if it is shared).
     fn own_block(&mut self, kv: &mut PagedKvPool, chain: &mut Chain, index: usize) -> Result<(), String> {
         let old = chain.blocks[index];
-        let new = kv.ensure_writable(old).map_err(|e| e.to_string())?;
+        let before = index.checked_sub(1).map(|i| chain.blocks[i]);
+        let new = kv.ensure_writable_after(old, before).map_err(|e| e.to_string())?;
         if new != old {
             kv.set_pinned(old, false);
             kv.set_pinned(new, true);
@@ -512,40 +576,50 @@ mod tests {
     #[test]
     fn a_slots_place_is_the_same_by_shift_or_by_division_and_reads_match_the_pool() {
         use airt_kv::KvConfig;
-        for (tpb, colour) in [16usize, 12, 1, 8, 5].into_iter().flat_map(|t| [(t, false), (t, true)]) {
-            let swap = std::env::temp_dir().join(format!("airtd-place-{tpb}-{colour}-{}", std::process::id()));
+        let cases = [16usize, 12, 1, 8, 5].into_iter().flat_map(|t| [(t, false, 1, 0), (t, true, 1, 0), (t, false, 4, 0), (t, true, 3, 0), (t, false, 4, 128), (t, true, 3, 24), (t, false, 1, 8)]);
+        for (tpb, colour, run, pad) in cases {
+            let swap = std::env::temp_dir().join(format!("airtd-place-{tpb}-{colour}-{run}-{pad}-{}", std::process::id()));
             let mut pool = PagedKvPool::new(KvConfig { tokens_per_block: tpb, block_bytes: tpb * 3 * 8, max_ram_blocks: 8, swap_path: swap }).unwrap();
+            pool.set_superblocks(3, run);
             pool.set_colouring(colour);
-            let blocks: Vec<BlockId> = (0..5).map(|_| pool.alloc_block(None).unwrap()).collect();
+            pool.set_row_pad(tpb, pad);
+            // A chain of five blocks, each after the last (consecutive slots within a superblock).
+            let mut blocks: Vec<BlockId> = vec![pool.alloc_block(None).unwrap()];
+            for _ in 1..5 {
+                let after = blocks.last().copied();
+                blocks.push(pool.alloc_block_after(after, None).unwrap());
+            }
             // Every byte of every block different, so a read from the wrong place shows.
             for (b, &id) in blocks.iter().enumerate() {
-                let slot = pool.ram_slot_of(id).unwrap();
-                for (i, v) in pool.ram_slot_bytes_mut(slot).iter_mut().enumerate() {
-                    *v = (b * 131 + i * 7) as u8;
-                }
+                let bytes: Vec<u8> = (0..tpb * 3 * 8).map(|i| (b * 131 + i * 7) as u8).collect();
+                pool.write_block(id, &bytes).unwrap();
             }
             let mut kv = PoolKv::new(&mut pool, &blocks, 3, 8);
             assert_eq!(kv.block_shift.is_some(), tpb.is_power_of_two());
             for pos in 0..5 * tpb {
                 for layer in 0..3 {
-                    let (slot, range) = kv.place(layer, pos);
-                    let want = kv.pool.ram_slot_bytes(slot)[range.clone()].to_vec();
-                    assert_eq!(kv.slot(layer, pos), &want[..], "tpb {tpb} pos {pos} layer {layer}");
-                    assert_eq!(kv.slot_mut(layer, pos), &want[..], "tpb {tpb} pos {pos} layer {layer}");
+                    let (id, range) = kv.place(layer, pos);
+                    let want = kv.pool.block_bytes(id).unwrap()[range.clone()].to_vec();
+                    assert_eq!(kv.slot(layer, pos), &want[..], "tpb {tpb} run {run} pad {pad} pos {pos} layer {layer}");
+                    assert_eq!(kv.slot_mut(layer, pos), &want[..], "tpb {tpb} run {run} pad {pad} pos {pos} layer {layer}");
                 }
             }
             // A write through the store lands where the pool has that slot.
             kv.slot_mut(2, 5 * tpb - 1).copy_from_slice(&[0xee; 8]);
-            let (slot, range) = kv.place(2, 5 * tpb - 1);
-            assert_eq!(&kv.pool.ram_slot_bytes(slot)[range], &[0xee; 8]);
+            let (id, range) = kv.place(2, 5 * tpb - 1);
+            assert_eq!(&kv.pool.block_bytes(id).unwrap()[range], &[0xee; 8]);
+            // No two (layer, position) pairs share bytes; within a superblock a layer's positions are contiguous.
             let mut seen = std::collections::HashSet::new();
             for pos in 0..5 * tpb {
                 for layer in 0..3 {
-                    let (slot, range) = kv.place(layer, pos);
-                    assert_eq!(slot, kv.ram_slots[pos / tpb], "tpb {tpb} pos {pos}");
-                    assert_eq!(range.start, (layer * tpb + pos % tpb) * 8, "tpb {tpb} pos {pos} layer {layer}");
-                    assert!(range.end <= tpb * 3 * 8);
-                    assert!(seen.insert((slot, range.start)), "two slots overlap");
+                    let p = kv.slot_ptr(layer, pos) as usize;
+                    assert!(seen.insert(p), "two slots overlap");
+                    if pos > 0 {
+                        let (here, before) = (kv.ram_slots[pos / tpb], kv.ram_slots[(pos - 1) / tpb]);
+                        if here == before || (here == before + 1 && here / run == before / run) {
+                            assert_eq!(p - kv.slot_ptr(layer, pos - 1) as usize, 8 + pad, "tpb {tpb} run {run} pad {pad} pos {pos} layer {layer}");
+                        }
+                    }
                 }
             }
         }

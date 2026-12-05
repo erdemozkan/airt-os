@@ -17,6 +17,12 @@ use llm::{Chain, Llm, Sim};
 
 /// Tokens in one cache block.
 const TOKENS_PER_BLOCK: usize = 16;
+/// Cache blocks per superblock in the pool (`PagedKvPool::set_superblocks`): a session's blocks
+/// in one superblock keep each layer's positions contiguous, which attention on several threads
+/// needs (16-position runs made it 12-21% slower on the M3 at 4 threads). 16 blocks are 256
+/// positions; a 32-bit build takes 4, so no superblock needs more than a few tens of MiB of
+/// contiguous address space.
+const SUPERBLOCK_RUN: usize = if cfg!(target_pointer_width = "32") { 4 } else { 16 };
 
 struct Session {
     model: String,
@@ -83,6 +89,7 @@ impl RuntimeState {
                 let hits = match self.llm.as_mut() {
                     // With a model loaded the tokens run through it, or share blocks already computed.
                     Some(llm) => {
+                        llm.plan(&self.kv, &chain, system_tokens.len());
                         let grown = llm.extend(&mut self.kv, &mut chain, &system_tokens, false);
                         Llm::unpin(&mut self.kv, &chain);
                         grown.map(|g| g.reused / TOKENS_PER_BLOCK)
@@ -148,8 +155,10 @@ impl RuntimeState {
                     };
                 };
                 if let Some(llm) = self.llm.as_mut() {
-                    let grown = Llm::pin(&mut self.kv, &sess.chain)
-                        .and_then(|()| llm.extend(&mut self.kv, &mut sess.chain, &tokens, false));
+                    let grown = Llm::pin(&mut self.kv, &sess.chain).and_then(|()| {
+                        llm.plan(&self.kv, &sess.chain, tokens.len());
+                        llm.extend(&mut self.kv, &mut sess.chain, &tokens, false)
+                    });
                     Llm::unpin(&mut self.kv, &sess.chain);
                     if let Err(message) = grown {
                         return Response::Error { message };
@@ -212,6 +221,7 @@ impl RuntimeState {
                 // Pinning reloads any evicted blocks; then continue greedily from the session's tokens.
                 let mut sampler = Sampler::new(0.0, 1.0, 0);
                 let result = Llm::pin(&mut self.kv, &sess.chain)
+                    .map(|()| llm.plan(&self.kv, &sess.chain, max_tokens as usize))
                     .and_then(|()| llm.refresh_logits(&mut self.kv, &mut sess.chain))
                     .and_then(|()| llm.generate(&mut self.kv, &mut sess.chain, max_tokens as usize, &mut sampler, &[], None, &mut |_| {}));
                 Llm::unpin(&mut self.kv, &sess.chain);
@@ -232,7 +242,10 @@ impl RuntimeState {
                     Err(message) => return Response::Error { message },
                 };
                 let block_bytes = llm.block_bytes(TOKENS_PER_BLOCK);
-                let max_ram_blocks = self.kv_ram_bytes.map_or(self.ram_blocks, |b| (b / block_bytes).max(4));
+                // AIRT_KV_RAM_MIB counts the pads too: a block takes its bytes plus a pad per position and layer in RAM.
+                let pad = kv_row_pad(llm.model.kv.slot_bytes());
+                let ram_block_bytes = block_bytes + TOKENS_PER_BLOCK * llm.model.cfg.n_layer * pad;
+                let max_ram_blocks = self.kv_ram_bytes.map_or(self.ram_blocks, |b| (b / ram_block_bytes).max(4));
                 self.kv = match PagedKvPool::new(KvConfig {
                     tokens_per_block: TOKENS_PER_BLOCK,
                     block_bytes,
@@ -240,7 +253,9 @@ impl RuntimeState {
                     swap_path: self.swap_path.clone(),
                 }) {
                     Ok(mut kv) => {
+                        kv.set_superblocks(llm.model.cfg.n_layer, SUPERBLOCK_RUN);
                         kv.set_colouring(kv_colouring());
+                        kv.set_row_pad(TOKENS_PER_BLOCK, pad);
                         kv
                     }
                     Err(e) => return Response::Error { message: e.to_string() },
@@ -300,6 +315,7 @@ impl RuntimeState {
                         return Err("the prompt is empty".to_string());
                     }
                     Llm::pin(kv, chain)?;
+                    llm.plan(kv, chain, tokens.len() + max_tokens as usize);
                     let sim_start = llm.sim_seconds;
                     let prefill = Instant::now();
                     let grown = llm.extend(kv, chain, &tokens, true)?;
@@ -321,6 +337,23 @@ impl RuntimeState {
                         );
                         eprintln!("airtd profile prompt: {}", prefill_profile.unwrap_or_default());
                         eprintln!("airtd profile generate: {generate_profile}");
+                        // Where the chain's blocks are: RAM slots, and for layer 0 how many block
+                        // boundaries continue at the next address (a contiguous run) and how many jump.
+                        let slots: Vec<Option<usize>> = chain.blocks.iter().map(|&b| kv.ram_slot_of(b)).collect();
+                        let piece = kv.row_stride() * kv.row_shape().0;
+                        let bases: Vec<Option<usize>> = slots.iter().map(|s| s.map(|s| kv.ram_slot_ptr(s).0 as usize)).collect();
+                        let (mut cont, mut jump) = (0, 0);
+                        for w in bases.windows(2) {
+                            match (w[0], w[1]) {
+                                (Some(a), Some(b)) if b == a + piece => cont += 1,
+                                _ => jump += 1,
+                            }
+                        }
+                        let (_, pad) = kv.row_shape();
+                        eprintln!(
+                            "airtd profile placement: slots {slots:?}; layer-0 block boundaries contiguous {cont}, jumping {jump}; position stride {} bytes (slot {} + pad {pad})",
+                            llm.model.kv.slot_bytes() + pad, llm.model.kv.slot_bytes()
+                        );
                     }
                     let sim = llm.sim.as_ref().map(|s| SimTimes {
                         device: s.dev.name.to_string(),
@@ -528,10 +561,27 @@ fn describe(sim: &Sim) -> String {
     format!("{} ({}, {} threads; {how})", sim.dev.name, sim.dev.about, sim.threads)
 }
 
-/// Whether the cache pool starts each RAM slot's block at a different offset in its buffer
-/// (`PagedKvPool::set_colouring`): on unless `AIRT_KV_COLOUR=0`.
+/// Whether the cache pool starts each superblock at a different offset in its buffer
+/// (`PagedKvPool::set_colouring`): off unless `AIRT_KV_COLOUR=1`. With superblocks the offset
+/// made attention slower on the M3 (Qwen3, 4 threads: 3.35-3.39 ms per token in a superblock
+/// starting 128 bytes in, 3.06-3.19 at offset 0 or with colouring off).
 fn kv_colouring() -> bool {
-    std::env::var("AIRT_KV_COLOUR").map_or(true, |v| v != "0")
+    std::env::var("AIRT_KV_COLOUR").is_ok_and(|v| v == "1")
+}
+
+/// Unused bytes after each position's slot in the cache pool (`PagedKvPool::set_row_pad`), so
+/// that one layer's positions are not a power of two apart. `AIRT_KV_PAD=N` sets it (bytes, 0
+/// for none); by default 128 on x86_64 when a slot is a multiple of 4 KiB, else none. With
+/// such a slot every position of a head falls on the same few L1 sets of the i7-7567U (all 64
+/// sets repeat every 4 KiB): Qwen3's attention took 9.8-10.0 ms per token at 2 threads in the
+/// engine with an 8 KiB stride, 8.1-8.2 with 128 bytes more (truth9). On the M3 the pad costs
+/// instead (COST-MODEL.md), and SmolLM2's 1536-byte slots gain nothing from it.
+fn kv_row_pad(slot_bytes: usize) -> usize {
+    match std::env::var("AIRT_KV_PAD").ok().and_then(|v| v.parse().ok()) {
+        Some(pad) => pad,
+        None if cfg!(target_arch = "x86_64") && slot_bytes.is_multiple_of(4096) => 128,
+        None => 0,
+    }
 }
 
 const NO_MODEL: &str = "no model is loaded; run `airt-cli load /path/to/model.gguf` first";

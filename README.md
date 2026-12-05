@@ -66,7 +66,7 @@ airt-cli help
 | preset | device | status |
 |---|---|---|
 | `m3` | Apple M3 (MacBook Air) | fitted to measurements: generation within 5% for 57 of its 60 measured runs (mean error 2.4%, largest 9.9%) |
-| `i7-7567u` | Intel Core i7-7567U (2017 MacBook Pro) | fitted to measurements: generation within 5% for 38 of its 41 measured runs (mean error 2.4%, largest 7.2%) |
+| `i7-7567u` | Intel Core i7-7567U (2017 MacBook Pro) | fitted to measurements: generation within 5% for 40 of its 43 measured runs (mean error 2.4%, largest 7.2%) |
 | `pi5` | Raspberry Pi 5 | estimate from its specifications, not calibrated |
 | `orin-nano` | Jetson Orin Nano 8 GB | estimate from its specifications, not calibrated |
 

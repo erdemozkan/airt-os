@@ -678,3 +678,24 @@ passes counts); Llama on 2 threads stays 4-7% fast in the model, with its Q6_K `
 the 1- and 4-thread runs imply (3.0-3.3 ms per prompt token against 4.8 on one thread and 1.5 on four), not explained. The
 older m3 prompt values (2026-11-29, the 2026-12-01 sweep) were timed without --warm and hold the weights' first touch
 (Llama's 46-token prompt on 2 threads: 96.5-102 tok/s cold, 109-110 warm); they stay in measurements.txt as they were.
+
+**The i7 with airtd's padded cache (2026-12-05, truth11, dist/calibration-raw/pro-2026-12-05k).** Engine runs in the
+layout airtd uses on x86_64 (Qwen3 and Llama padded by 128 bytes per position, SmolLM2 not): the 448-token chat's
+attention per 32-token window on 1, 2 and 4 threads, warm prompts of 41-508 tokens, and one airtd chat per model. The
+Mac was busy around the first runs; three runs whose gate saw another process at 30% or more of a core, the one LOUD run
+and windows with background spikes are out of the fit (measurements.txt says which). truth7's unpadded Qwen3 and Llama
+attention windows are now "#unpadded". Attention: the padded windows grow more slowly with position than the i7's form
+gives (Qwen3, 2 threads: measured 1.7 ms per token in the window from position 44 and 11.5 in the one from 396, the
+preset 1.3 and 16.2 there); refitted in the same form (attn_mac_cost, attn_pos_cost, attn_cache_pos_cost) the terms
+barely move (1.797 -> 1.984, 230.5 -> 201.3, 21.0 -> 19.4), the windows stay -22% to +36% for Qwen3, and generation
+drops from 38 to 37 of the old 41 runs (40 -> 39 of 43 with the two new whole runs), so the refit is not taken. airtd's
+448-token chats: total within 1.3% for all three (SmolLM2 -1.3%, Qwen3 -0.1%, Llama -0.9%), but the attention share is
+still high for Qwen3 (model 9.05 against 7.48 ms per token, +21%; SmolLM2 -8%, Llama -5%): with the pad, Qwen3's
+attention no longer pays the cache cost per position that the term was fitted to, and that term would have to depend on
+the layout. Prompts: the tile counting with the i7's own batched_core_cost (0.043: the batched AVX2 kernels on both
+cores lose some clock, where the one-input kernels' core_cost fits to 0) and tile_pack_cost (19.9, near the M3's 24) and
+the batched factors refitted (Q8_0 0.392 -> 0.352, Q4/Q5 0.517 -> 0.496) put 16 of the 18 prompt values within 5% (was
+13; the misses: Qwen3's short prompt on 2 and 4 threads, +10.7% and +15.1% too fast, where 4 threads, two of them
+hyper-threads, are hardly faster than 2); attn_mac_floor stays 0 on the i7 (its attention already costs per
+multiply-add, and a floor does not bind). Generation unchanged: 40 of 43 within 5% (38 of the old 41), mean 2.4%,
+largest 7.2%; m3 still 57 of 60.

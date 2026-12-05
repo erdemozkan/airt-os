@@ -202,7 +202,7 @@ pub fn presets() -> Vec<Device> {
             ipc_matrix: 3.0,
             ipc_float: 2.5,
             mac_cost: [1.305, 1.111, 1.027],
-            batched: [0.392, 0.517, 0.570],
+            batched: [0.352, 0.496, 0.570],
             attn_mac_cost: 1.797,
             attn_pos_cost: 230.5,
             attn_cache_cost: 0.0,
@@ -216,8 +216,8 @@ pub fn presets() -> Vec<Device> {
             smt_gain: 0.123,
             smt_serial_cost: 0.335,
             core_cost: 0.0,
-            batched_core_cost: 0.0,
-            tile_pack_cost: 0.0,
+            batched_core_cost: 0.043,
+            tile_pack_cost: 19.9,
             mem_gbs: 21.0,
             peak_gbs: 34.1,
             core_gbs: 20.5,
@@ -236,7 +236,9 @@ pub fn presets() -> Vec<Device> {
                      and position read, adding its time per 32-token window of 448-token generations (truth5, \
                      2026-12-01); attention refitted (same form) to the layer-major cache's windows of 448-token \
                      generations on 1, 2 and 4 threads (truth7, 2026-12-02): generation within 5% for 38 of 41 runs, \
-                     7.2% at worst; airtd chats of 96 and 448 tokens within 3.2%",
+                     7.2% at worst; airtd chats of 96 and 448 tokens within 3.2%; prompts with airtd's padded cache \
+                     (truth11, 2026-12-05, warm prompts of 41-508 tokens on 1, 2 and 4 threads): batched, \
+                     batched_core_cost and tile_pack_cost fitted, within 5% for 16 of 18 (was 13), generation unchanged",
             calibrated: true,
         },
         Device {

@@ -12,7 +12,9 @@
 //! threads' hand-off cost, the hyper-thread gain) to minimize the squared
 //! log error, generation weighted 1 and prompts 0.5, and prints them.
 //! `--only=a,b`: fit only these numbers (names as `--fit` prints them), the
-//! others staying as the preset has them.
+//! others staying as the preset has them. `--set=name=value,name=value`: start
+//! from these values instead of the preset's (the fit steps multiplicatively, so a
+//! number the preset has at 0 needs a start here to be fitted).
 //! `--holdout`: for each model, fit on the other models' runs and check on its
 //! own, which the fit has not seen. `phase` lines (one phase's milliseconds per
 //! generated token) and `pphase` lines (one phase's milliseconds per prompt
@@ -119,6 +121,9 @@ fn params(d: &mut Device, formats: &[bool; 3]) -> Vec<(&'static str, *mut f64)> 
     v.push(("attn_cache_pos_cost", &mut d.attn_cache_pos_cost));
     v.push(("attn_kv_cost", &mut d.attn_kv_cost));
     v.push(("attn_thread_cost", &mut d.attn_thread_cost));
+    v.push(("attn_mac_floor", &mut d.attn_mac_floor));
+    v.push(("batched_core_cost", &mut d.batched_core_cost));
+    v.push(("tile_pack_cost", &mut d.tile_pack_cost));
     v.push(("rope_cost", &mut d.rope_cost));
     v.push(("norm_cost", &mut d.norm_cost));
     v.push(("silu_cost", &mut d.silu_cost));
@@ -206,8 +211,8 @@ fn report(models: &HashMap<String, Model>, dev: &Device, runs: &[&Run], label: &
 fn print_device(d: &Device) {
     let costs: Vec<String> = d.mac_cost.iter().zip(FORMATS).map(|(c, f)| format!("{f} {c:.3}")).collect();
     println!(
-        "  fitted: mac_cost [{}] (at ipc_matrix {}), batched {:.3?}, attn_mac_cost {:.3}, attn_pos_cost {:.2}, attn_cache_cost {:.4}, attn_cache_pos_cost {:.3}, attn_kv_cost {:.3}, attn_thread_cost {:.3}, rope_cost {:.2}, norm_cost {:.2}, silu_cost {:.2} (at ipc_float {}), core_gbs {:.2}, mem_gbs {:.2}, sync_us {:.2}, split_us {:.2}, smt_gain {:.3}, smt_serial_cost {:.3}, core_cost {:.3}",
-        costs.join(", "), d.ipc_matrix, d.batched, d.attn_mac_cost, d.attn_pos_cost, d.attn_cache_cost, d.attn_cache_pos_cost, d.attn_kv_cost, d.attn_thread_cost, d.rope_cost, d.norm_cost, d.silu_cost, d.ipc_float, d.core_gbs, d.mem_gbs, d.sync_us, d.split_us, d.smt_gain, d.smt_serial_cost, d.core_cost
+        "  fitted: mac_cost [{}] (at ipc_matrix {}), batched {:.3?}, attn_mac_cost {:.3}, attn_pos_cost {:.2}, attn_cache_cost {:.4}, attn_cache_pos_cost {:.3}, attn_kv_cost {:.3}, attn_thread_cost {:.3}, rope_cost {:.2}, norm_cost {:.2}, silu_cost {:.2} (at ipc_float {}), core_gbs {:.2}, mem_gbs {:.2}, sync_us {:.2}, split_us {:.2}, smt_gain {:.3}, smt_serial_cost {:.3}, core_cost {:.3}, attn_mac_floor {:.3}, batched_core_cost {:.3}, tile_pack_cost {:.2}",
+        costs.join(", "), d.ipc_matrix, d.batched, d.attn_mac_cost, d.attn_pos_cost, d.attn_cache_cost, d.attn_cache_pos_cost, d.attn_kv_cost, d.attn_thread_cost, d.rope_cost, d.norm_cost, d.silu_cost, d.ipc_float, d.core_gbs, d.mem_gbs, d.sync_us, d.split_us, d.smt_gain, d.smt_serial_cost, d.core_cost, d.attn_mac_floor, d.batched_core_cost, d.tile_pack_cost
     );
 }
 
@@ -224,11 +229,19 @@ fn main() {
     let has = |name: &str| args.iter().any(|a| a == name);
     let data = flag("--data=").unwrap_or("crates/airt-engine/calibration/measurements.txt");
     let dir = flag("--models=").unwrap_or("dist/cache/models");
-    let Some(dev) = flag("--device=").and_then(device::preset) else {
+    let Some(mut dev) = flag("--device=").and_then(device::preset) else {
         let names: Vec<_> = device::presets().iter().map(|d| d.name).collect();
         eprintln!("usage: calibrate --device=NAME [--fit] [--holdout] [--all-kernels]; presets: {}", names.join(", "));
         std::process::exit(2);
     };
+
+    for kv in flag("--set=").map(|v| v.split(',').collect::<Vec<_>>()).unwrap_or_default() {
+        let (name, value) = kv.split_once('=').unwrap_or_else(|| panic!("--set takes name=value, not {kv}"));
+        let value: f64 = value.parse().unwrap_or_else(|_| panic!("--set {name}: {value} is not a number"));
+        let p = params(&mut dev, &[true; 3]).into_iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("--set: no number {name}"));
+        // SAFETY: the pointer is into `dev`, which lives here and is not borrowed elsewhere.
+        unsafe { *p.1 = value };
+    }
 
     let text = std::fs::read_to_string(data).unwrap_or_else(|e| panic!("cannot read {data}: {e}"));
     let runs: Vec<Run> = text

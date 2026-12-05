@@ -272,7 +272,7 @@ impl RuntimeState {
                     block_bytes,
                     load_ms: started.elapsed().as_millis() as u64,
                 };
-                llm.sim = self.sim.clone();
+                llm.sim = with_pool_layout(self.sim.clone(), &self.kv);
                 self.llm = Some(llm);
                 resp
             }
@@ -526,10 +526,18 @@ impl RuntimeState {
 impl RuntimeState {
     fn set_sim(&mut self, sim: Option<Sim>) {
         if let Some(llm) = self.llm.as_mut() {
-            llm.sim = sim.clone();
+            llm.sim = with_pool_layout(sim.clone(), &self.kv);
         }
         self.sim = sim;
     }
+}
+
+/// The simulated device predicting for the pool's cache layout (its pad after each position's slot).
+fn with_pool_layout(sim: Option<Sim>, kv: &PagedKvPool) -> Option<Sim> {
+    sim.map(|mut s| {
+        s.dev.kv_row_pad = kv.row_shape().1;
+        s
+    })
 }
 
 /// Threads `dev` is simulated with: `wanted` (at most its hardware threads), else all its cores.
@@ -856,7 +864,8 @@ mod tests {
         // The same passes predicted directly: the prompt up to each block's end, the
         // last batch with scores; then each generated token, the last one without.
         let llm = s.llm.as_ref().unwrap();
-        let dev = device::preset("pi5").unwrap();
+        let mut dev = device::preset("pi5").unwrap();
+        dev.kv_row_pad = s.kv.row_shape().1;
         let mut prefill = 0.0;
         let mut pos = 0;
         while pos < prompt {

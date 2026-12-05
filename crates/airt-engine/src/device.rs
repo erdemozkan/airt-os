@@ -77,6 +77,15 @@ pub struct Device {
     /// form (attention per window of 448-token generations, COST-MODEL.md); the M3 keeps the per
     /// multiply-add form, where a per-position form did not fit better.
     pub attn_cache_pos_cost: f64,
+    /// `attn_cache_pos_cost` for a cache whose rows spread over the caches' sets: the distance from
+    /// one position to the next falls at 16 or more places modulo 4 KiB (a slot with airtd's
+    /// 128-byte pad: 32), so a long context costs less per position read. `attn_cache_pos_cost`
+    /// holds for fewer places (a stride that is a multiple of 4 KiB, Qwen3's 8192-byte and
+    /// Llama's 4096-byte slots in the engine's own layer cache: 1; SmolLM2's 1536 bytes: 8).
+    pub attn_cache_pos_cost_unaliased: f64,
+    /// `attn_pos_cost` for the same spread-out rows: measured, a padded cache's attention starts
+    /// higher at short contexts and grows more slowly (truth10, truth11; COST-MODEL.md).
+    pub attn_pos_cost_unaliased: f64,
     /// Instructions at `ipc_float` per cached key or value number read, counted once per
     /// key/value head (the query heads that share it find its rows in the caches): with a
     /// layer-major cache the M3's attention follows this, not the multiply-adds (COST-MODEL.md).
@@ -131,6 +140,10 @@ pub struct Device {
     /// M3 a streamed matrix region of 0.3-2 MiB takes about 2 us more on 2 threads and 1 us on 4
     /// than its bytes at full bandwidth (regionbench, 2026-12-02); large regions do not show it.
     pub split_us: f64,
+    /// The cache layout the prediction is for, not a property of the device: bytes after each
+    /// position's slot (airtd's pad, `PagedKvPool::set_row_pad`); 0 for the engine's own layer
+    /// cache. Every preset has 0; airtd sets it from its pool, calibrate from a line's `pad=N`.
+    pub kv_row_pad: usize,
     /// Where the numbers come from.
     pub source: &'static str,
     /// Fitted to measured runs on the real device (else an estimate from its specification).
@@ -155,6 +168,8 @@ pub fn presets() -> Vec<Device> {
             attn_pos_cost: 0.0,
             attn_cache_cost: 0.0,
             attn_cache_pos_cost: 0.0,
+            attn_cache_pos_cost_unaliased: 0.0,
+            attn_pos_cost_unaliased: 0.0,
             attn_kv_cost: 10.286,
             attn_mac_floor: 2.28,
             attn_thread_cost: 0.035,
@@ -171,6 +186,7 @@ pub fn presets() -> Vec<Device> {
             core_gbs: 61.2,
             sync_us: 0.0,
             split_us: 4.0,
+            kv_row_pad: 0,
             source: "ipc_matrix from SmolLM2 Q8_0 neon on one thread (27 G instructions/s, 1 per multiply-add counted \
                      by kwemu); mac_cost, memory and sync fitted to the 6 dotprod runs of 2026-11-29 and Llama's \
                      phase times; batched, attention and rotary fitted, the rest held, to 54 runs at 16-601 \
@@ -207,6 +223,8 @@ pub fn presets() -> Vec<Device> {
             attn_pos_cost: 230.5,
             attn_cache_cost: 0.0,
             attn_cache_pos_cost: 21.04,
+            attn_cache_pos_cost_unaliased: 14.09,
+            attn_pos_cost_unaliased: 288.7,
             attn_kv_cost: 0.0,
             attn_mac_floor: 0.0,
             attn_thread_cost: 0.0,
@@ -223,6 +241,7 @@ pub fn presets() -> Vec<Device> {
             core_gbs: 20.5,
             sync_us: 5.8,
             split_us: 0.0,
+            kv_row_pad: 0,
             source: "mac_cost, memory, sync and smt_gain fitted to the 9 avx2 runs and 45 phase times of 2026-11-29 \
                      (after the subnormal-scale fix; mac_cost in instructions at the assumed ipc_matrix 3); batched, \
                      attention and rotary fitted, the rest held, to 54 runs at 16-601 positions on 1, 2 and 4 threads \
@@ -238,7 +257,9 @@ pub fn presets() -> Vec<Device> {
                      generations on 1, 2 and 4 threads (truth7, 2026-12-02): generation within 5% for 38 of 41 runs, \
                      7.2% at worst; airtd chats of 96 and 448 tokens within 3.2%; prompts with airtd's padded cache \
                      (truth11, 2026-12-05, warm prompts of 41-508 tokens on 1, 2 and 4 threads): batched, \
-                     batched_core_cost and tile_pack_cost fitted, within 5% for 16 of 18 (was 13), generation unchanged",
+                     batched_core_cost and tile_pack_cost fitted, within 5% for 16 of 18 (was 13), generation unchanged; \
+                     attention per position and its cache cost for rows spread over the cache sets (the padded \
+                     cache) fitted apart to truth11's and truth10's padded windows, the rest held",
             calibrated: true,
         },
         Device {
@@ -256,6 +277,8 @@ pub fn presets() -> Vec<Device> {
             attn_pos_cost: 0.0,
             attn_cache_cost: 0.0,
             attn_cache_pos_cost: 0.0,
+            attn_cache_pos_cost_unaliased: 0.0,
+            attn_pos_cost_unaliased: 0.0,
             attn_kv_cost: 10.286,
             attn_mac_floor: 0.0,
             attn_thread_cost: 0.0,
@@ -272,6 +295,7 @@ pub fn presets() -> Vec<Device> {
             core_gbs: 6.0,
             sync_us: 5.0,
             split_us: 0.0,
+            kv_row_pad: 0,
             source: "the dotprod kernel's costs, rotary and SwiGLU fitted on the M3, attention as on the M3 with the layer-major \
                      cache (one cost per key or value number read, no growth per MB of cache; a small last-level \
                      cache may still need one, as the i7 does), norms between the M3 and the i7 (2.2 and 2.0); no \
@@ -294,6 +318,8 @@ pub fn presets() -> Vec<Device> {
             attn_pos_cost: 0.0,
             attn_cache_cost: 0.0,
             attn_cache_pos_cost: 0.0,
+            attn_cache_pos_cost_unaliased: 0.0,
+            attn_pos_cost_unaliased: 0.0,
             attn_kv_cost: 10.286,
             attn_mac_floor: 0.0,
             attn_thread_cost: 0.0,
@@ -310,6 +336,7 @@ pub fn presets() -> Vec<Device> {
             core_gbs: 12.0,
             sync_us: 6.0,
             split_us: 0.0,
+            kv_row_pad: 0,
             source: "the dotprod kernel's costs, rotary and SwiGLU fitted on the M3, attention as on the M3 with the layer-major \
                      cache (one cost per key or value number read, no growth per MB of cache; a small last-level \
                      cache may still need one, as the i7 does), norms between the M3 and the i7 (2.2 and 2.0); no \
@@ -452,13 +479,23 @@ pub fn predict(model: &Model, dev: &Device, threads: usize, pos: usize, n: usize
     let cache_mb = (model.kv_bytes_per_token() * (pos + n)) as f64 / 1e6;
     let macs = w[work::ATTENTION].macs as f64;
     let pass_kv_positions = (model.layers.len() * model.cfg.n_kv_head * (pos + n)) as f64;
+    // The positions' rows fall at 4096 / gcd(stride, 4096) different places modulo 4 KiB (the span of the L1's sets): one for
+    // a stride that is a multiple of 4 KiB, 8 for SmolLM2's 1536 bytes, 32 for a slot padded by 128. Fewer than 16 leaves a
+    // head's rows on a few sets (aliased).
+    let stride = model.kv.slot_bytes() + dev.kv_row_pad;
+    let mut g = (stride, 4096usize);
+    while g.1 != 0 {
+        g = (g.1, g.0 % g.1);
+    }
+    let aliased = stride > 0 && 4096 / g.0 < 16;
+    let (cache_pos_cost, pos_cost) = if aliased { (dev.attn_cache_pos_cost, dev.attn_pos_cost) } else { (dev.attn_cache_pos_cost_unaliased, dev.attn_pos_cost_unaliased) };
     // Keys and values read, once per key/value head: 2 x head_dim numbers per head and position attended,
     // and with `attn_mac_floor` once per pass (the batch's later tokens find them in the caches).
     let kv_per_position = (model.layers.len() * model.cfg.n_kv_head * 2 * model.cfg.head_dim) as f64;
     let kv_values = kv_per_position * if dev.attn_mac_floor > 0.0 { (pos + n) as f64 } else { attended };
     let attn = macs * dev.attn_mac_cost
-        + (macs / n as f64 * dev.attn_cache_cost + pass_kv_positions * dev.attn_cache_pos_cost) * cache_mb
-        + head_positions * dev.attn_pos_cost
+        + (macs / n as f64 * dev.attn_cache_cost + pass_kv_positions * cache_pos_cost) * cache_mb
+        + head_positions * pos_cost
         + kv_values * dev.attn_kv_cost;
     // Bound by its multiply-adds, attention does not share out reads among the threads (`attn_thread_cost`).
     let attn_mac_bound = macs * dev.attn_mac_floor > attn;

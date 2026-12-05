@@ -22,6 +22,8 @@
 //! cannot, such as Q4_K's from Q6_K's in a Q4_K_M model, or attention's and the
 //! rotary positions' from the matrices' at each context length. When there are
 //! more phase lines than runs, the phase lines together weigh half the runs.
+//! Any of these lines may end in `pad=N`: measured with N bytes after each
+//! position's cache slot (airtd's padded pool) instead of the engine's layer cache.
 
 use airt_engine::device::{self, Device, FORMATS};
 use airt_engine::infer::{Logits, PHASE_NAMES};
@@ -39,6 +41,8 @@ struct Phase {
     generated: usize,
     phase: usize,
     ms: f64,
+    /// Bytes after each position's cache slot (`pad=N`; 0: the engine's layer cache).
+    pad: usize,
 }
 
 struct Run {
@@ -49,6 +53,8 @@ struct Run {
     prompt_tok_s: f64,
     generated: usize,
     gen_tok_s: f64,
+    /// As `Phase::pad`.
+    pad: usize,
 }
 
 /// (prompt, generation) tokens/s predicted for `r`, timed as `examples/infer`
@@ -56,7 +62,8 @@ struct Run {
 /// first token comes from the prompt's last pass).
 fn predict(models: &HashMap<String, Model>, dev: &Device, r: &Run) -> (f64, f64) {
     let m = &models[&r.model];
-    let dev = dev.clone().with_kernel(r.kernel);
+    let mut dev = dev.clone().with_kernel(r.kernel);
+    dev.kv_row_pad = r.pad;
     let p = device::prompt_tok_s(m, &dev, r.threads, r.prompt_tokens, 16);
     if r.generated == 0 {
         return (p, 0.0);
@@ -69,7 +76,8 @@ fn predict(models: &HashMap<String, Model>, dev: &Device, r: &Run) -> (f64, f64)
 /// the prompt in batches of 16), averaged as `examples/infer` averages it.
 fn predict_phase(models: &HashMap<String, Model>, dev: &Device, ph: &Phase) -> f64 {
     let m = &models[&ph.model];
-    let dev = dev.clone().with_kernel(ph.kernel);
+    let mut dev = dev.clone().with_kernel(ph.kernel);
+    dev.kv_row_pad = ph.pad;
     if ph.generated == 0 {
         let (mut secs, mut pos) = (0.0, 0);
         while pos < ph.prompt_tokens {
@@ -119,6 +127,8 @@ fn params(d: &mut Device, formats: &[bool; 3]) -> Vec<(&'static str, *mut f64)> 
     v.push(("attn_pos_cost", &mut d.attn_pos_cost));
     v.push(("attn_cache_cost", &mut d.attn_cache_cost));
     v.push(("attn_cache_pos_cost", &mut d.attn_cache_pos_cost));
+    v.push(("attn_cache_pos_cost_unaliased", &mut d.attn_cache_pos_cost_unaliased));
+    v.push(("attn_pos_cost_unaliased", &mut d.attn_pos_cost_unaliased));
     v.push(("attn_kv_cost", &mut d.attn_kv_cost));
     v.push(("attn_thread_cost", &mut d.attn_thread_cost));
     v.push(("attn_mac_floor", &mut d.attn_mac_floor));
@@ -211,8 +221,8 @@ fn report(models: &HashMap<String, Model>, dev: &Device, runs: &[&Run], label: &
 fn print_device(d: &Device) {
     let costs: Vec<String> = d.mac_cost.iter().zip(FORMATS).map(|(c, f)| format!("{f} {c:.3}")).collect();
     println!(
-        "  fitted: mac_cost [{}] (at ipc_matrix {}), batched {:.3?}, attn_mac_cost {:.3}, attn_pos_cost {:.2}, attn_cache_cost {:.4}, attn_cache_pos_cost {:.3}, attn_kv_cost {:.3}, attn_thread_cost {:.3}, rope_cost {:.2}, norm_cost {:.2}, silu_cost {:.2} (at ipc_float {}), core_gbs {:.2}, mem_gbs {:.2}, sync_us {:.2}, split_us {:.2}, smt_gain {:.3}, smt_serial_cost {:.3}, core_cost {:.3}, attn_mac_floor {:.3}, batched_core_cost {:.3}, tile_pack_cost {:.2}",
-        costs.join(", "), d.ipc_matrix, d.batched, d.attn_mac_cost, d.attn_pos_cost, d.attn_cache_cost, d.attn_cache_pos_cost, d.attn_kv_cost, d.attn_thread_cost, d.rope_cost, d.norm_cost, d.silu_cost, d.ipc_float, d.core_gbs, d.mem_gbs, d.sync_us, d.split_us, d.smt_gain, d.smt_serial_cost, d.core_cost, d.attn_mac_floor, d.batched_core_cost, d.tile_pack_cost
+        "  fitted: mac_cost [{}] (at ipc_matrix {}), batched {:.3?}, attn_mac_cost {:.3}, attn_pos_cost {:.2}, attn_cache_cost {:.4}, attn_cache_pos_cost {:.3} (unaliased {:.3}, attn_pos_cost unaliased {:.2}), attn_kv_cost {:.3}, attn_thread_cost {:.3}, rope_cost {:.2}, norm_cost {:.2}, silu_cost {:.2} (at ipc_float {}), core_gbs {:.2}, mem_gbs {:.2}, sync_us {:.2}, split_us {:.2}, smt_gain {:.3}, smt_serial_cost {:.3}, core_cost {:.3}, attn_mac_floor {:.3}, batched_core_cost {:.3}, tile_pack_cost {:.2}",
+        costs.join(", "), d.ipc_matrix, d.batched, d.attn_mac_cost, d.attn_pos_cost, d.attn_cache_cost, d.attn_cache_pos_cost, d.attn_cache_pos_cost_unaliased, d.attn_pos_cost_unaliased, d.attn_kv_cost, d.attn_thread_cost, d.rope_cost, d.norm_cost, d.silu_cost, d.ipc_float, d.core_gbs, d.mem_gbs, d.sync_us, d.split_us, d.smt_gain, d.smt_serial_cost, d.core_cost, d.attn_mac_floor, d.batched_core_cost, d.tile_pack_cost
     );
 }
 
@@ -244,11 +254,22 @@ fn main() {
     }
 
     let text = std::fs::read_to_string(data).unwrap_or_else(|e| panic!("cannot read {data}: {e}"));
+    // A line's fields, and its `pad=N` (0 without one).
+    let fields = |l: &str| -> (Vec<String>, usize) {
+        let mut f: Vec<String> = l.split_whitespace().map(String::from).collect();
+        let pad = match f.last().and_then(|x| x.strip_prefix("pad=")) {
+            Some(v) => v.parse().unwrap_or_else(|_| panic!("bad {v} in pad=")),
+            None => return (f, 0),
+        };
+        f.pop();
+        (f, pad)
+    };
     let runs: Vec<Run> = text
         .lines()
         .filter(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty())
         .filter_map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
+            let (f, pad) = fields(l);
+            let f: Vec<&str> = f.iter().map(String::as_str).collect();
             // DEVICE MODEL KERNEL THREADS PROMPT_TOKENS PROMPT_TOK_S|- GENERATED GEN_TOK_S, or
             // prompt DEVICE MODEL KERNEL THREADS PROMPT_TOKENS PROMPT_TOK_S (a prompt-only run)
             if f.len() == 7 && f[0] == "prompt" && f[1] == dev.name {
@@ -260,6 +281,7 @@ fn main() {
                     prompt_tok_s: f[6].parse().unwrap(),
                     generated: 0,
                     gen_tok_s: 0.0,
+                    pad,
                 });
             }
             (f.len() == 8 && f[0] == dev.name).then(|| Run {
@@ -270,6 +292,7 @@ fn main() {
                 prompt_tok_s: if f[5] == "-" { 0.0 } else { f[5].parse().unwrap() },
                 generated: f[6].parse().unwrap(),
                 gen_tok_s: f[7].parse().unwrap(),
+                pad,
             })
         })
         .collect();
@@ -280,7 +303,8 @@ fn main() {
     let phases: Vec<Phase> = text
         .lines()
         .filter_map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
+            let (f, pad) = fields(l);
+            let f: Vec<&str> = f.iter().map(String::as_str).collect();
             let prompt = f.len() == 8 && f[0] == "pphase";
             ((f.len() == 9 && f[0] == "phase" || prompt) && f[1] == dev.name).then(|| Phase {
                 model: f[2].to_string(),
@@ -290,6 +314,7 @@ fn main() {
                 generated: if prompt { 0 } else { f[6].parse().unwrap() },
                 phase: phase_index(if prompt { f[6] } else { f[7] }),
                 ms: f[f.len() - 1].parse().unwrap(),
+                pad,
             })
         })
         .collect();

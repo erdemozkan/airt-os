@@ -10,6 +10,8 @@
 //! `--batch=N` prompt batch (default 16), `--detail`: one generated token,
 //! phase by phase; `--prompt-detail`: the prompt's passes, phase by phase, in
 //! milliseconds per prompt token (as `infer --profile` prints the prompt);
+//! `--kv-pad=N`: the cache with N bytes after each position's slot (airtd's
+//! padded pool; default 0, the engine's layer cache).
 //! `--from=N`: the prompt's tokens come after N positions already in the
 //! cache (a shared prefix), batches ending at multiples of `--batch` as airtd's.
 
@@ -54,6 +56,7 @@ fn main() {
         if let Some(k) = kernel {
             dev = dev.with_kernel(k);
         }
+        dev.kv_row_pad = num("--kv-pad=", 0);
         let threads = flag("--threads=").map_or(dev.cores, |v| v.parse().expect("--threads takes a number")).clamp(1, dev.cores * dev.smt);
         let p = device::prompt_tok_s(&model, &dev, threads, prompt, batch);
         let g = device::generation_tok_s(&model, &dev, threads, pos, tokens);

@@ -1368,19 +1368,19 @@ phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 32 attention 0.529
 i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 489 - 32 74.10
 phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 489 32 attention 4.818
 i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 - 448 22.20
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 33 attention 1.349
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 76 33 attention 2.146
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 108 33 attention 2.963
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 140 33 attention 3.940
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 172 33 attention 4.933
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 204 33 attention 6.282
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 236 33 attention 7.451
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 268 33 attention 8.660
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 300 33 attention 10.220
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 332 33 attention 11.352
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 364 33 attention 13.713
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 396 33 attention 15.104
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 428 33 attention 15.564
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 33 attention 1.349
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 76 33 attention 2.146
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 108 33 attention 2.963
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 140 33 attention 3.940
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 172 33 attention 4.933
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 204 33 attention 6.282
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 236 33 attention 7.451
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 268 33 attention 8.660
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 300 33 attention 10.220
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 332 33 attention 11.352
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 364 33 attention 13.713
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 396 33 attention 15.104
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 428 33 attention 15.564
 #token i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 - 448 21.80
 #token phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 33 attention 1.534
 #token phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 76 33 attention 2.202
@@ -1396,53 +1396,53 @@ i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 - 448 22.20
 #token phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 396 33 attention 15.692
 #token phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 428 33 attention 18.074
 i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 - 448 25.50
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 33 attention 1.317
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 76 33 attention 2.092
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 108 33 attention 3.054
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 140 33 attention 3.965
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 172 33 attention 4.516
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 204 33 attention 5.375
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 236 33 attention 6.670
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 268 33 attention 7.309
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 300 33 attention 8.242
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 332 33 attention 9.225
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 364 33 attention 10.487
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 396 33 attention 11.857
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 428 33 attention 13.118
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 33 attention 1.317
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 76 33 attention 2.092
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 108 33 attention 3.054
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 140 33 attention 3.965
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 172 33 attention 4.516
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 204 33 attention 5.375
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 236 33 attention 6.670
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 268 33 attention 7.309
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 300 33 attention 8.242
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 332 33 attention 9.225
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 364 33 attention 10.487
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 396 33 attention 11.857
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 428 33 attention 13.118
 i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 - 448 11.70
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 33 attention 2.444
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 76 33 attention 4.715
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 108 33 attention 6.990
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 140 33 attention 9.771
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 172 33 attention 12.809
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 204 33 attention 15.466
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 236 33 attention 16.729
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 268 33 attention 18.322
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 300 33 attention 20.639
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 332 33 attention 23.542
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 364 33 attention 26.099
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 396 33 attention 28.808
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 428 33 attention 31.900
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 2 attention 18.046
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 2 attention 1.015
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 33 attention 2.444
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 76 33 attention 4.715
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 108 33 attention 6.990
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 140 33 attention 9.771
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 172 33 attention 12.809
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 204 33 attention 15.466
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 236 33 attention 16.729
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 268 33 attention 18.322
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 300 33 attention 20.639
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 332 33 attention 23.542
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 364 33 attention 26.099
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 396 33 attention 28.808
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 428 33 attention 31.900
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 2 attention 18.046
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 2 attention 1.015
 i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 - 32 27.60
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 32 attention 1.342
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 32 attention 1.342
 i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 - 32 17.20
-#unpadded phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 32 attention 23.086
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 32 attention 23.086
 i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 - 448 15.70
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 33 attention 1.101
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 92 33 attention 1.603
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 124 33 attention 2.061
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 156 33 attention 2.571
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 188 33 attention 3.206
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 220 33 attention 3.724
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 252 33 attention 4.176
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 284 33 attention 5.043
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 316 33 attention 5.330
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 348 33 attention 5.915
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 380 33 attention 6.470
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 412 33 attention 7.018
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 444 33 attention 8.126
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 33 attention 1.101
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 92 33 attention 1.603
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 124 33 attention 2.061
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 156 33 attention 2.571
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 188 33 attention 3.206
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 220 33 attention 3.724
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 252 33 attention 4.176
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 284 33 attention 5.043
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 316 33 attention 5.330
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 348 33 attention 5.915
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 380 33 attention 6.470
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 412 33 attention 7.018
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 444 33 attention 8.126
 #token i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 - 448 15.70
 #token phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 33 attention 1.143
 #token phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 92 33 attention 1.615
@@ -1458,39 +1458,39 @@ i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 - 448 15.70
 #token phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 412 33 attention 7.173
 #token phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 444 33 attention 7.815
 i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 - 448 18.00
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 33 attention 1.075
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 92 33 attention 1.382
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 124 33 attention 1.777
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 156 33 attention 2.477
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 188 33 attention 2.926
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 220 33 attention 3.332
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 252 33 attention 3.410
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 284 33 attention 3.798
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 316 33 attention 4.511
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 348 33 attention 4.866
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 380 33 attention 5.337
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 412 33 attention 5.868
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 444 33 attention 6.300
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 33 attention 1.075
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 92 33 attention 1.382
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 124 33 attention 1.777
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 156 33 attention 2.477
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 188 33 attention 2.926
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 220 33 attention 3.332
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 252 33 attention 3.410
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 284 33 attention 3.798
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 316 33 attention 4.511
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 348 33 attention 4.866
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 380 33 attention 5.337
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 412 33 attention 5.868
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 444 33 attention 6.300
 i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 - 448 8.20
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 33 attention 1.933
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 92 33 attention 2.901
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 124 33 attention 3.945
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 156 33 attention 5.375
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 188 33 attention 6.953
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 220 33 attention 8.729
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 252 33 attention 10.144
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 284 33 attention 12.300
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 316 33 attention 14.106
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 348 33 attention 15.956
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 380 33 attention 17.745
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 412 33 attention 19.361
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 444 33 attention 21.097
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 2 attention 8.541
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 2 attention 0.871
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 33 attention 1.933
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 92 33 attention 2.901
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 124 33 attention 3.945
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 156 33 attention 5.375
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 188 33 attention 6.953
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 220 33 attention 8.729
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 252 33 attention 10.144
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 284 33 attention 12.300
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 316 33 attention 14.106
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 348 33 attention 15.956
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 380 33 attention 17.745
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 412 33 attention 19.361
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 444 33 attention 21.097
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 2 attention 8.541
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 2 attention 0.871
 i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 - 32 17.20
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 32 attention 1.121
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 32 attention 1.121
 i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 - 32 14.50
-#unpadded phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 32 attention 9.243
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 32 attention 9.243
 #
 # m3, the layer-major cache: `examples/infer --profile --warm --window=32 --kv-layout=layer` (the default), dotprod, 448
 # tokens after the chat prompt (L, 4 threads) and all at the end of a 509-token prompt (P, --fixed-pos, 2 and 4 threads),
@@ -2349,19 +2349,20 @@ pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 509 attention 0.767
 # neighbours' mean is "#disturbed", and so is the whole-run line of a run with such a window. Prompts: a short chat prompt
 # (41-60 tokens) and a long one (489-508), 8 generated, 2 rounds in opposite orders, the faster round's prompt speed and
 # its prompt phases (the rounds differ by up to 30% on 4 threads, where the 2-core machine shares its cores with the
-# background).
+# background). The Qwen3 and Llama lines end in pad=128 (calibrate predicts them for that layout); truth7's unpadded
+# windows of the same models above count again, for the engine's own layer cache.
 #disturbed i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 - 448 60.8
 #disturbed i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 41 - 448 50.9
 #disturbed i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 41 - 448 86.9
 #loud i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 - 448 68.6
-#disturbed i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 - 448 17.4
-#disturbed i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 - 448 11.7
-#disturbed i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 - 448 23.1
-#disturbed i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 - 448 22.5
-i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 - 448 15.7
-i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 - 448 8.3
-#disturbed i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 - 448 17.0
-#disturbed i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 - 448 15.5
+#disturbed i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 - 448 17.4 pad=128
+#disturbed i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 - 448 11.7 pad=128
+#disturbed i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 - 448 23.1 pad=128
+#disturbed i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 - 448 22.5 pad=128
+i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 - 448 15.7 pad=128
+i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 - 448 8.3 pad=128
+#disturbed i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 - 448 17.0 pad=128
+#disturbed i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 - 448 15.5 pad=128
 #disturbed phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 33 attention 0.705
 #disturbed phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 73 33 attention 0.846
 #disturbed phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 105 33 attention 1.597
@@ -2414,128 +2415,128 @@ phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 425 33 attention 4.072
 #loud phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 361 33 attention 4.267
 #loud phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 393 33 attention 4.696
 #loud phase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 425 33 attention 5.287
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 33 attention 2.029
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 76 33 attention 3.282
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 108 33 attention 3.922
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 140 33 attention 4.968
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 172 33 attention 6.109
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 204 33 attention 7.075
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 236 33 attention 7.958
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 268 33 attention 10.363
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 300 33 attention 10.559
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 332 33 attention 11.853
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 364 33 attention 13.966
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 396 33 attention 15.798
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 428 33 attention 17.609
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 33 attention 2.765
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 76 33 attention 4.167
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 108 33 attention 5.278
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 140 33 attention 6.952
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 172 33 attention 8.366
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 204 33 attention 10.293
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 236 33 attention 11.997
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 268 33 attention 14.547
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 300 33 attention 16.478
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 332 33 attention 19.568
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 364 33 attention 19.705
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 396 33 attention 22.165
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 428 33 attention 24.420
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 33 attention 1.583
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 76 33 attention 2.322
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 108 33 attention 3.549
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 140 33 attention 5.000
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 172 33 attention 4.934
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 204 33 attention 7.038
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 236 33 attention 9.971
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 268 33 attention 7.443
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 300 33 attention 8.597
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 332 33 attention 9.558
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 364 33 attention 11.896
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 396 33 attention 11.613
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 428 33 attention 18.018
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 33 attention 1.715
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 76 33 attention 2.683
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 108 33 attention 3.189
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 140 33 attention 3.956
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 172 33 attention 4.841
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 204 33 attention 5.693
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 236 33 attention 6.953
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 268 33 attention 7.560
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 300 33 attention 8.532
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 332 33 attention 10.097
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 364 33 attention 10.716
-phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 396 33 attention 11.458
-#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 428 33 attention 14.163
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 33 attention 1.175
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 92 33 attention 1.681
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 124 33 attention 2.149
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 156 33 attention 2.593
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 188 33 attention 3.082
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 220 33 attention 3.523
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 252 33 attention 4.719
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 284 33 attention 4.569
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 316 33 attention 5.100
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 348 33 attention 5.691
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 380 33 attention 6.174
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 412 33 attention 6.676
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 444 33 attention 7.512
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 33 attention 1.881
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 92 33 attention 2.757
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 124 33 attention 3.608
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 156 33 attention 5.024
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 188 33 attention 5.286
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 220 33 attention 6.130
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 252 33 attention 7.335
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 284 33 attention 7.970
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 316 33 attention 9.280
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 348 33 attention 10.006
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 380 33 attention 11.466
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 412 33 attention 12.092
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 444 33 attention 13.127
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 33 attention 1.249
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 92 33 attention 1.689
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 124 33 attention 2.047
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 156 33 attention 2.773
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 188 33 attention 3.096
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 220 33 attention 3.412
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 252 33 attention 3.737
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 284 33 attention 4.932
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 316 33 attention 5.156
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 348 33 attention 7.110
-#disturbed phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 380 33 attention 8.562
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 412 33 attention 6.259
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 444 33 attention 7.721
-#disturbed phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 33 attention 1.240
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 92 33 attention 1.650
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 124 33 attention 2.095
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 156 33 attention 2.557
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 188 33 attention 3.088
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 220 33 attention 3.557
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 252 33 attention 4.129
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 284 33 attention 4.532
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 316 33 attention 5.461
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 348 33 attention 6.192
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 380 33 attention 6.171
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 412 33 attention 6.897
-phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 444 33 attention 7.152
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 33 attention 2.029 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 76 33 attention 3.282 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 108 33 attention 3.922 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 140 33 attention 4.968 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 172 33 attention 6.109 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 204 33 attention 7.075 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 236 33 attention 7.958 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 268 33 attention 10.363 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 300 33 attention 10.559 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 332 33 attention 11.853 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 364 33 attention 13.966 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 396 33 attention 15.798 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 428 33 attention 17.609 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 33 attention 2.765 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 76 33 attention 4.167 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 108 33 attention 5.278 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 140 33 attention 6.952 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 172 33 attention 8.366 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 204 33 attention 10.293 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 236 33 attention 11.997 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 268 33 attention 14.547 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 300 33 attention 16.478 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 332 33 attention 19.568 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 364 33 attention 19.705 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 396 33 attention 22.165 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 428 33 attention 24.420 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 33 attention 1.583 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 76 33 attention 2.322 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 108 33 attention 3.549 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 140 33 attention 5.000 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 172 33 attention 4.934 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 204 33 attention 7.038 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 236 33 attention 9.971 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 268 33 attention 7.443 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 300 33 attention 8.597 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 332 33 attention 9.558 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 364 33 attention 11.896 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 396 33 attention 11.613 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 428 33 attention 18.018 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 33 attention 1.715 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 76 33 attention 2.683 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 108 33 attention 3.189 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 140 33 attention 3.956 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 172 33 attention 4.841 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 204 33 attention 5.693 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 236 33 attention 6.953 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 268 33 attention 7.560 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 300 33 attention 8.532 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 332 33 attention 10.097 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 364 33 attention 10.716 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 396 33 attention 11.458 pad=128
+#disturbed phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 428 33 attention 14.163 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 33 attention 1.175 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 92 33 attention 1.681 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 124 33 attention 2.149 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 156 33 attention 2.593 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 188 33 attention 3.082 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 220 33 attention 3.523 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 252 33 attention 4.719 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 284 33 attention 4.569 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 316 33 attention 5.100 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 348 33 attention 5.691 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 380 33 attention 6.174 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 412 33 attention 6.676 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 444 33 attention 7.512 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 33 attention 1.881 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 92 33 attention 2.757 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 124 33 attention 3.608 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 156 33 attention 5.024 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 188 33 attention 5.286 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 220 33 attention 6.130 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 252 33 attention 7.335 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 284 33 attention 7.970 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 316 33 attention 9.280 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 348 33 attention 10.006 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 380 33 attention 11.466 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 412 33 attention 12.092 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 444 33 attention 13.127 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 33 attention 1.249 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 92 33 attention 1.689 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 124 33 attention 2.047 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 156 33 attention 2.773 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 188 33 attention 3.096 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 220 33 attention 3.412 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 252 33 attention 3.737 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 284 33 attention 4.932 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 316 33 attention 5.156 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 348 33 attention 7.110 pad=128
+#disturbed phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 380 33 attention 8.562 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 412 33 attention 6.259 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 444 33 attention 7.721 pad=128
+#disturbed phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 33 attention 1.240 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 92 33 attention 1.650 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 124 33 attention 2.095 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 156 33 attention 2.557 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 188 33 attention 3.088 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 220 33 attention 3.557 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 252 33 attention 4.129 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 284 33 attention 4.532 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 316 33 attention 5.461 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 348 33 attention 6.192 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 380 33 attention 6.171 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 412 33 attention 6.897 pad=128
+phase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 444 33 attention 7.152 pad=128
 prompt i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 41 194.1
 prompt i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 489 130.6
 prompt i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 41 333.3
 prompt i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 2 489 232.4
 prompt i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 41 328.4
 prompt i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 489 236.6
-prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 48.2
-prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 1 492 36.1
-prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 81.6
-prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 68.2
-prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 83.8
-prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 4 492 70.8
-prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 20.4
-prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 508 18.1
-prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 37.7
-prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 34.5
-prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 41.8
-prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 508 39.0
+prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 48.2 pad=128
+prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 1 492 36.1 pad=128
+prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 81.6 pad=128
+prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 68.2 pad=128
+prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 83.8 pad=128
+prompt i7-7567u Qwen3-0.6B-Q8_0 avx2 4 492 70.8 pad=128
+prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 20.4 pad=128
+prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 508 18.1 pad=128
+prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 37.7 pad=128
+prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 34.5 pad=128
+prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 41.8 pad=128
+prompt i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 508 39.0 pad=128
 pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 41 qkv_projections 0.712
 pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 41 qk-norm_rope_cache_write 0.132
 pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 1 41 attention 0.214
@@ -2578,87 +2579,103 @@ pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 489 attention_output 0.268
 pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 489 ffn_gate_+_up 1.042
 pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 489 ffn_down 0.628
 pphase i7-7567u SmolLM2-135M-Instruct-Q8_0 avx2 4 489 norms_residuals_swiglu 0.390
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 qkv_projections 4.689
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 qk-norm_rope_cache_write 1.721
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 attention 0.676
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 attention_output 2.321
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 ffn_gate_+_up 6.997
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 ffn_down 3.445
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 norms_residuals_swiglu 0.472
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 492 qkv_projections 4.798
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 492 qk-norm_rope_cache_write 0.510
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 492 attention 8.713
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 492 attention_output 2.347
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 492 ffn_gate_+_up 7.149
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 492 ffn_down 3.620
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 492 norms_residuals_swiglu 0.487
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 qkv_projections 2.514
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 qk-norm_rope_cache_write 1.692
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 attention 0.375
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 attention_output 1.284
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 ffn_gate_+_up 3.756
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 ffn_down 1.910
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 norms_residuals_swiglu 0.488
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 qkv_projections 2.462
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 qk-norm_rope_cache_write 0.510
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 attention 4.330
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 attention_output 1.263
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 ffn_gate_+_up 3.712
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 ffn_down 1.872
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 norms_residuals_swiglu 0.485
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 qkv_projections 2.261
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 qk-norm_rope_cache_write 1.784
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 attention 0.623
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 attention_output 1.208
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 ffn_gate_+_up 3.366
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 ffn_down 1.789
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 norms_residuals_swiglu 0.727
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 492 qkv_projections 2.313
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 492 qk-norm_rope_cache_write 0.620
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 492 attention 4.044
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 492 attention_output 1.225
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 492 ffn_gate_+_up 3.395
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 492 ffn_down 1.780
-pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 492 norms_residuals_swiglu 0.731
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 qkv_projections 4.888
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 qk-norm_rope_cache_write 0.671
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 attention 0.616
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 attention_output 3.263
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 ffn_gate_+_up 25.618
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 ffn_down 12.978
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 norms_residuals_swiglu 0.693
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 508 qkv_projections 4.963
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 508 qk-norm_rope_cache_write 0.202
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 508 attention 6.111
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 508 attention_output 3.369
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 508 ffn_gate_+_up 26.506
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 508 ffn_down 13.215
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 508 norms_residuals_swiglu 0.724
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 qkv_projections 2.567
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 qk-norm_rope_cache_write 0.650
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 attention 0.354
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 attention_output 1.785
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 ffn_gate_+_up 13.454
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 ffn_down 6.802
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 norms_residuals_swiglu 0.687
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 qkv_projections 2.580
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 qk-norm_rope_cache_write 0.259
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 attention 3.233
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 attention_output 1.786
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 ffn_gate_+_up 13.469
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 ffn_down 6.940
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 norms_residuals_swiglu 0.712
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 qkv_projections 2.349
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 qk-norm_rope_cache_write 0.715
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 attention 0.474
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 attention_output 1.528
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 ffn_gate_+_up 11.567
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 ffn_down 6.057
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 norms_residuals_swiglu 1.043
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 508 qkv_projections 2.306
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 508 qk-norm_rope_cache_write 0.263
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 508 attention 2.752
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 508 attention_output 1.543
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 508 ffn_gate_+_up 11.711
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 508 ffn_down 6.045
-pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 508 norms_residuals_swiglu 1.032
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 qkv_projections 4.689 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 qk-norm_rope_cache_write 1.721 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 attention 0.676 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 attention_output 2.321 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 ffn_gate_+_up 6.997 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 ffn_down 3.445 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 44 norms_residuals_swiglu 0.472 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 492 qkv_projections 4.798 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 492 qk-norm_rope_cache_write 0.510 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 492 attention 8.713 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 492 attention_output 2.347 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 492 ffn_gate_+_up 7.149 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 492 ffn_down 3.620 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 1 492 norms_residuals_swiglu 0.487 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 qkv_projections 2.514 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 qk-norm_rope_cache_write 1.692 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 attention 0.375 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 attention_output 1.284 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 ffn_gate_+_up 3.756 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 ffn_down 1.910 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 norms_residuals_swiglu 0.488 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 qkv_projections 2.462 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 qk-norm_rope_cache_write 0.510 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 attention 4.330 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 attention_output 1.263 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 ffn_gate_+_up 3.712 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 ffn_down 1.872 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 492 norms_residuals_swiglu 0.485 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 qkv_projections 2.261 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 qk-norm_rope_cache_write 1.784 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 attention 0.623 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 attention_output 1.208 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 ffn_gate_+_up 3.366 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 ffn_down 1.789 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 44 norms_residuals_swiglu 0.727 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 492 qkv_projections 2.313 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 492 qk-norm_rope_cache_write 0.620 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 492 attention 4.044 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 492 attention_output 1.225 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 492 ffn_gate_+_up 3.395 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 492 ffn_down 1.780 pad=128
+pphase i7-7567u Qwen3-0.6B-Q8_0 avx2 4 492 norms_residuals_swiglu 0.731 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 qkv_projections 4.888 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 qk-norm_rope_cache_write 0.671 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 attention 0.616 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 attention_output 3.263 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 ffn_gate_+_up 25.618 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 ffn_down 12.978 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 60 norms_residuals_swiglu 0.693 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 508 qkv_projections 4.963 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 508 qk-norm_rope_cache_write 0.202 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 508 attention 6.111 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 508 attention_output 3.369 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 508 ffn_gate_+_up 26.506 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 508 ffn_down 13.215 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 1 508 norms_residuals_swiglu 0.724 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 qkv_projections 2.567 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 qk-norm_rope_cache_write 0.650 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 attention 0.354 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 attention_output 1.785 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 ffn_gate_+_up 13.454 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 ffn_down 6.802 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 60 norms_residuals_swiglu 0.687 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 qkv_projections 2.580 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 qk-norm_rope_cache_write 0.259 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 attention 3.233 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 attention_output 1.786 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 ffn_gate_+_up 13.469 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 ffn_down 6.940 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 2 508 norms_residuals_swiglu 0.712 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 qkv_projections 2.349 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 qk-norm_rope_cache_write 0.715 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 attention 0.474 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 attention_output 1.528 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 ffn_gate_+_up 11.567 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 ffn_down 6.057 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 60 norms_residuals_swiglu 1.043 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 508 qkv_projections 2.306 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 508 qk-norm_rope_cache_write 0.263 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 508 attention 2.752 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 508 attention_output 1.543 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 508 ffn_gate_+_up 11.711 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 508 ffn_down 6.045 pad=128
+pphase i7-7567u Llama-3.2-1B-Instruct-Q4_K_M avx2 4 508 norms_residuals_swiglu 1.032 pad=128
+#
+# i7-7567u, the same Qwen3 chat in both layouts on one day, 2026-12-04 (truth10's engine check, raw output in
+# dist/calibration-raw/pro-2026-12-04j/infer.txt): `examples/infer --profile --warm --window=64`, 2 threads, the layer cache
+# and the padded one (pad=128); attention per 64-token window (prompt column: the window's first position, 65 generated).
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 65 attention 1.816
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 108 65 attention 3.467
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 172 65 attention 5.516
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 236 65 attention 8.108
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 300 65 attention 11.028
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 364 65 attention 14.573
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 44 65 attention 2.092 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 108 65 attention 3.581 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 172 65 attention 5.283 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 236 65 attention 7.028 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 300 65 attention 9.403 pad=128
+phase i7-7567u Qwen3-0.6B-Q8_0 avx2 2 364 65 attention 11.000 pad=128

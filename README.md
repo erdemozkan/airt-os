@@ -65,12 +65,12 @@ airt-cli help
 
 | preset | device | status |
 |---|---|---|
-| `m3` | Apple M3 (MacBook Air) | fitted to measurements: 39 of the 41 runs in its fit predicted within 5% |
-| `i7-7567u` | Intel Core i7-7567U (2017 MacBook Pro) | fitted to measurements: generation within 5% for 38 of the 41 runs in its fit |
+| `m3` | Apple M3 (MacBook Air) | fitted to measurements: generation within 5% for 57 of its 60 measured runs (mean error 2.4%, largest 9.9%) |
+| `i7-7567u` | Intel Core i7-7567U (2017 MacBook Pro) | fitted to measurements: generation within 5% for 38 of its 41 measured runs (mean error 2.4%, largest 7.2%) |
 | `pi5` | Raspberry Pi 5 | estimate from its specifications, not calibrated |
 | `orin-nano` | Jetson Orin Nano 8 GB | estimate from its specifications, not calibrated |
 
-The counts are from the latest fits recorded in COST-MODEL.md (the goal is ±5%). The prediction covers the forward passes only, not tokenizing, sampling or grammar masks.
+The counts are what `cargo run --release --no-default-features -p airt-engine --example calibrate -- --device=NAME` prints for the measurements in the repository (the goal is ±5%). The prediction covers the forward passes only, not tokenizing, sampling or grammar masks.
 
 ## Speed
 
@@ -78,9 +78,9 @@ Tokens per second while generating, from [`os-image/README.md`](os-image/README.
 
 | model | M3, native, 4 threads | engine as WebAssembly, one M-series core | unkernel (Node or a browser tab), 4 guest CPUs, once warm |
 |---|---|---|---|
-| SmolLM2-135M Q8_0 | 360 | about 160 | 22-23 |
-| Qwen3-0.6B Q8_0 | 94 | about 40 | 6-6.6 |
-| Llama 3.2 1B Q4_K_M | 76 | | 2.5 |
+| SmolLM2-135M Q8_0 | 360 | about 140 | 23-24 |
+| Qwen3-0.6B Q8_0 | 94 | about 33 | 6.5-6.9 |
+| Llama 3.2 1B Q4_K_M | 76 | | 3.4-3.5 |
 
 On the 2017 MacBook Pro (i7-7567U) in UTM with 4 virtual CPUs, the x86_64 image's self-test chat with SmolLM2-135M writes 27 tokens/s. SmolLM2-135M is small enough to get simple facts and arithmetic wrong; Qwen3-0.6B and Llama 3.2 1B answer them.
 
@@ -109,4 +109,4 @@ An early project (version 0.1.0). What is checked and what is not, as `os-image/
 
 ## License
 
-MIT, as declared in the workspace's [`Cargo.toml`](Cargo.toml). The models are not part of the repository; `os-image/fetch-model.sh` lists each one's license.
+MIT, see [`LICENSE`](LICENSE). The models are not part of the repository; `os-image/fetch-model.sh` lists each one's license.

@@ -36,9 +36,9 @@ them. Speed when generating (4 threads or guest CPUs; on unkernel, after the fir
 
 | model | M3, native | unkernel (Node or a browser tab) |
 |---|---|---|
-| SmolLM2-135M Q8_0 | 360 tok/s | 22-23 tok/s |
-| Qwen3-0.6B Q8_0 | 94 tok/s | 6-6.6 tok/s (`?mem=2048`) |
-| Llama 3.2 1B Q4_K_M | 76 tok/s | 2.5 tok/s (`?mem=2048`) |
+| SmolLM2-135M Q8_0 | 360 tok/s | 23-24 tok/s |
+| Qwen3-0.6B Q8_0 | 94 tok/s | 6.5-6.9 tok/s (`?mem=2048`) |
+| Llama 3.2 1B Q4_K_M | 76 tok/s | 3.4-3.5 tok/s (3072 MiB under Node) |
 
 In the OS (the packed model is loaded at boot; give the machine 1 GiB or more):
 
@@ -107,8 +107,8 @@ Builds `crates/airt-wasm` (airt-engine compiled to `wasm32-unknown-unknown` with
 serves `os-image/web-direct/` (a chat page, the module wrapper `airt.mjs`, a static server) with
 `dist/cache/models/` at `/models/`. The page fetches a GGUF file straight into WebAssembly memory (4 GiB at
 most) and runs it on the tab's thread. Page parameters: `?model=/models/Qwen3-0.6B-Q8_0.gguf` (default
-SmolLM2-135M-Instruct-Q8_0), `?kernel=scalar`. SmolLM2-135M Q8_0 writes about 160 tokens/s on one M-series core
-(native: about 170 with the neon kernel, 225-260 with dotprod), Qwen3-0.6B Q8_0 about 40. Greedy output is the
+SmolLM2-135M-Instruct-Q8_0), `?kernel=scalar`. SmolLM2-135M Q8_0 writes about 140 tokens/s on one M-series core
+(native: about 170 with the neon kernel, 225-260 with dotprod), Qwen3-0.6B Q8_0 about 33 (128-token replies, 2026-12-05). Greedy output is the
 native scalar/neon kernels' token for token, except where the transcendental functions (exp, sin, cos) of
 Rust's WebAssembly math library round differently from the host's.
 

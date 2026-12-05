@@ -1,5 +1,8 @@
-# The quiet gate for measurements: the 1-minute load average at most MAX_LOAD and no other
-# process above MAX_CPU percent of a core. Used by sweep.py and truth.py before every run.
+# The quiet gate for measurements: the machine on AC power (and for SETTLE_S since it last was
+# not), the 1-minute load average at most MAX_LOAD and no other process above MAX_CPU percent
+# of a core. Used by sweep.py, truth.py, longrun.py and heat.py before every run. On battery a
+# MacBook runs several times slower; state() reports it in the same place as a loud process
+# ("on battery"), so a run that loses AC midway is marked after the run as a loud one is.
 #
 #   python3 crates/airt-engine/calibration/quiet.py        # print the state now; exit 0 if quiet
 #
@@ -21,6 +24,32 @@ except OSError:
     _listed = ""
 _names = (os.environ.get("AIRT_QUIET_IGNORE", "") + "," + _listed).replace("\n", ",").split(",")
 MINE = tuple(n.strip() for n in _names if n.strip())
+# After AC power returns, wait this long before passing (the machine settles); the last time
+# the gate saw it off AC is kept in a file, so the wait holds across processes.
+SETTLE_S = 300
+BATTERY_SEEN = os.path.join(os.environ.get("TMPDIR", "/tmp"), "airt-quiet-battery-seen")
+
+
+def power():
+    """(on AC power, seconds since the gate last saw it off AC or None). One pmset call."""
+    try:
+        out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return True, None
+    on_ac = "Battery Power" not in out
+    now = time.time()
+    if not on_ac:
+        try:
+            with open(BATTERY_SEEN, "w") as f:
+                f.write(str(now))
+        except OSError:
+            pass
+        return False, 0.0
+    try:
+        with open(BATTERY_SEEN) as f:
+            return True, now - float(f.read().strip())
+    except (OSError, ValueError):
+        return True, None
 
 
 def state():
@@ -45,12 +74,18 @@ def state():
     procs.sort(key=lambda p: -p[2])
     top = [(p[2], os.path.basename(p[3])) for p in procs[:3]]
     loud = next((p for p in procs if p[2] > MAX_CPU and not ours(p[0]) and os.path.basename(p[3]) not in ("ps",) + MINE), None)
+    on_ac, since = power()
+    if not on_ac:
+        return load, top, (0.0, "on battery")
+    if since is not None and since < SETTLE_S:
+        return load, top, (0.0, f"settling after AC returned ({since:.0f} of {SETTLE_S} s)")
     return load, top, (loud[2], os.path.basename(loud[3])) if loud else None
 
 
 def describe(s):
     load, top, loud = s
-    return f"load {load:.2f}; top: " + ", ".join(f"{name} {cpu:.0f}%" for cpu, name in top) + (f"; LOUD: {loud[1]} {loud[0]:.0f}%" if loud else "")
+    why = "" if not loud else (f"; LOUD: {loud[1]}" if loud[0] == 0.0 else f"; LOUD: {loud[1]} {loud[0]:.0f}%")
+    return f"load {load:.2f}; top: " + ", ".join(f"{name} {cpu:.0f}%" for cpu, name in top) + why
 
 
 def is_quiet(s):

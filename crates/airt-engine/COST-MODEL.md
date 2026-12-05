@@ -552,3 +552,97 @@ round: SmolLM2 2 threads +9.7% -> +3.4% (and the new chats +7.0% -> +0.9%), 4 th
 +0.2%), Qwen3 -1.8% -> -0.3% / -2.3% -> -1.9%, Llama +5.0% -> +5.7% (4 threads, still outside) / +1.9% -> +1.1%.
 The i7 keeps `split_us` 0 (its regionbench shows a 2-6% rate loss on 2 threads, not a fixed cost per region, and it
 has `sync_us`), and so do the Pi 5 and Jetson estimates (their `sync_us` guesses stand for the per-region costs).
+
+**The M3 Air under sustained load (2026-12-03).** Llama on 4 threads looked 5.7% too fast in the model against an airtd
+chat of 2026-12-02 (65.2 tok/s); that chat ran in a back-to-back sequence. `calibration/heat.py` (one quiet gate and 60 s
+of rest, then 5 runs of the 448-token chat back to back, phase times per 32-token window) shows the machine slowing
+under seconds of continuous load, and the slowdown falls on the compute-bound work only. Llama 4 threads, against the
+rested first run: matrices (Q4_K/Q6_K, compute-bound) +4.7% after 8 s of load, +6.9% at 16 s, +8.7% at 23 s, +10.6% at
+31 s, attention and the norms and rotary phases by about the same, the memory-bound logits by 1-3%; not levelling off
+within 38 s. Qwen3 4 threads: its memory-bound matrices +0-2% in 33 s, its attention +3-16%. Llama 2 threads: flat for
+38 s, then about +3%. That is the pattern of a clock that drops with accumulated load on the fanless M3 Air, which slows
+everything compute-bound by one factor; pmset reports no thermal level here, so it stays an inference without frequency
+data. The preset describes the rested machine: the rested runs are within 5% (engine, first run of each block: Llama 4
+threads -2.8%, Qwen3 4 threads -5.0%, Llama 2 threads -0.5%; airtd Llama 4 threads with a rest before every chat, sim
+68.9 against 70.4 best / 69.2 median: -2.1% / -0.4%), so no term was added; the 65.2 of 2026-12-02 was a hot number.
+Truth checks on the M3 must rest between chats: `truth.py --rest` (default 60 s, the rest heat.py used before each
+block, after which the first run was back at the rested speed); the later back-to-back runs are in measurements.txt as
+"#hot" lines, out of the fit.
+
+**Qwen3 on the M3, rested (2026-12-03).** Rested engine runs (60 s of rest and the quiet gate before each) and rested airtd
+chats (truth.py --rest 60) of the same day. Two findings. (1) Level: Qwen3's matrices are memory-bound and ran 5-8%
+faster than the model at every position on 2 and 4 threads (gate+up 65-67 GB/s, logits about 68, against the model's
+64.0); the airtd chats' matrices are the same as the engine's. (2) Attention on 4 threads: in the engine, Qwen3's
+attention is 8-17% below the model, growing with position (+14% to +17% at 493 positions in both rested P runs; on 2
+threads within -7% to +8%; Llama within 0 to +6%); but airtd's attention on 4 threads is 16-21% above the engine's for
+Qwen3 (3.61 ms against 2.98-3.10 per token over the 448-token chat) and 12-18% for Llama (1.15-1.19 against 1.01-1.03),
+in proportion to the keys and values read, while on 2 threads airtd's is no higher (Qwen3 5.37 against 5.58-5.89). So on
+4 threads the model's attention matches airtd, not the engine, and stays as it is; the cause of airtd's extra attention
+time on 4 threads is not identified (same kernel; the store differs: 16-position blocks in separate buffers against
+one buffer per layer). `mem_gbs` is now 65.0, chosen against the rested airtd chats, which the simulated speed is
+compared with: sim against the best rested chat SmolLM2 +1.2% / +1.8% (4 / 2 threads), Qwen3 +0.7% / -0.4%, Llama -1.7%
+/ -1.1% (64.0: within -2.1% to +0.9%; 65.9, the fit to all engine lines: up to +2.6%; 66.3: up to +2.9%). calibrate m3:
+51 of 54 runs within 5%, mean 2.8% -> 2.5%. Prompts (not fitted): Qwen3 -8.2% / -8.8%, Llama -2.1% / +9.8%.
+
+**airtd's pool: superblocks, no colouring (2026-12-04).** airtd's cache blocks (16 tokens, still the unit of sharing,
+copy-on-write, eviction and the swap file) now sit in superblocks of 16 blocks, each layer's part of all 16 one after
+another, so a session's positions are contiguous per layer for up to 256 tokens. With 16-token blocks in separate
+buffers, attention on the M3 at 4 threads took 16-21% longer than the engine's; the engine with the same block layout
+reproduced it, and placing each layer's runs contiguously removed it. Block colouring (each superblock starting 128 bytes
+further into its buffer) is now off by default (`AIRT_KV_COLOUR=1` turns it on): with superblocks it cost Qwen3 on 4
+threads 0.25 ms per token in every superblock but the first (3.35-3.39 against 3.06-3.13 ms of attention), which is why a
+daemon's second chat looked slower than its first. airtd now matches the engine: Qwen3 4 threads 3.06-3.21 ms of attention
+per token against 3.60-3.79 for the old pool. Re-measured on the M3 with the preset unchanged (3 rested chats of 448 tokens
+per model and thread count, no eviction): generation within 2.8% everywhere (sim against the best chat: SmolLM2 +2.8% /
++2.2% on 4 / 2 threads, Qwen3 -2.6% / +1.4%, Llama -1.9% / -0.6%), so no M3 term was refitted; the attention terms had been
+fitted to engine runs, which airtd now follows. Prompts, reported and not fitted: SmolLM2 +7.1% / +3.6%, Qwen3 -8.7% /
+-10.5%, Llama -5.5% / +1.6%. Not yet re-measured: the i7 with the new pool (its colouring gain was measured with 16-token
+blocks).
+
+**The i7 and a power-of-two distance between positions (2026-12-04, truth8-9).** On the i7 the superblock pool made
+attention slower, not faster (truth8, 2 threads, ms per token, truth7's blocks / superblocks: Qwen3 8.03 / 9.23, Llama
+4.60 / 4.95, SmolLM2 2.61 / 2.68; no other phase moved). The cause is the distance between one layer's positions: a slot
+(a position's keys and values for one layer) is 8192 bytes for Qwen3 and 4096 for Llama, so every position of a head
+falls on the same 8 (Qwen3) or 4 (Llama) of the i7's 64 L1 sets, which repeat every 4 KiB; truth7's colouring of each
+16-position block had spread them. truth9 (engine and a separate attention-only benchmark, 2 threads) changed one address
+property at a time: 64 or 128 bytes more between positions took Qwen3's attention from 9.8-10.0 to 8.1-8.3 ms per token
+(benchmark 9.1-9.2 to 7.8), better than truth7's coloured blocks (8.8); 128 bytes more after every 16 positions did nearly
+as well (8.4-8.5). Not the cause: 4 KiB aliasing between the attention's output stores and the value loads (outputs
+placed at the values' address mod 4 KiB or 2 KiB away: 9.00 / 8.92 ms, no difference), L2 sets (4 KiB more between
+positions, same low 12 bits: no change), the prefetcher's 2 KiB stride limit (SmolLM2's 1536 bytes made 2048, 2560 and 4096:
++1%, +2.5%, +4.5%, a gradual rise with no step past 2 KiB) and separate buffers (truth7's uncoloured blocks =
+superblocks). Llama gains only 2-4% from the pad in the engine and the benchmark, less than airtd's 7% between truth7's
+blocks and superblocks; the rest is not explained. The
+engine's test stores `padded` and `blocks` were 0.7-1.9 ms per token slower than `layer` at the same addresses: they
+divided by a run-time number on every slot read (now gone from `padded`). airtd's pool now puts `AIRT_KV_PAD` bytes
+after each position's slot (default 128 on x86_64 when a slot is a multiple of 4 KiB, else none); the swap file and every
+block copy stay without the pad. The M3 gets none: there the pad costs (gated runs, 32 of 72 done so far, engine attention
+in ms per token without / with 128 bytes: Qwen3 4 threads 3.05-3.29 / 3.67-3.68, Llama 4 threads 1.02 / 1.51, Llama 2
+threads 1.68 / 2.27; Qwen3 2 threads 5.63 / 5.62, no cost). Memory: 128 bytes per position and layer, +1.6% of
+Qwen3's cache, +3.1% of Llama's.
+
+**The pad on the i7, confirmed (2026-12-04, truth10, dist/calibration-raw/pro-2026-12-04j).** airtd 448-token chats, 2
+threads, medians of 3 rounds, O (truth7's 16-position blocks) / N (superblocks) / P (superblocks with the default pad):
+Qwen3 22.25 / 21.77 / 22.49 tok/s, attention 8.07 / 9.28 / 7.63 ms per token (P's stride 8320 = 8192 + 128); Llama 15.59 /
+15.49 / 15.65 tok/s, attention 4.53 / 4.86 / 4.58 (stride 4224); SmolLM2 87.79 / 84.39 / 86.02 tok/s, attention 2.65 / 2.74
+/ 2.75 (no pad, as intended). Confirmed: P's attention is at or below O's for Qwen3 and Llama (Llama within 1%), and
+SmolLM2's P is unchanged from N. Acceptance with P, sim against the measured median: SmolLM2 +1.7% (96 tokens) and +3.8%
+(448), Qwen3 +5.3% (+2.9% against the best round) and -0.4%, Llama +1.9% and +3.5%. The engine check (Qwen3 attention):
+layer 9.108, padded without a pad 9.098, padded with 128 bytes 7.411, so padded and layer are equal now that padded no
+longer divides. Not explained: SmolLM2's attention in N and P is still 3-4% above O's, and the example's super16 store
+(11.012) is slower than airtd's N (9.28) at the same addresses; its 2-3 run-time divisions per read are the likely part
+of that, not measured apart.
+
+**airtd's pool when it is full: a new chat in place of the least recently used one (2026-12-04, M3).** With the default
+64 RAM blocks a 448-token chat takes 31 blocks, so a daemon's third chat must evict. It used to start in the one free slot
+each earlier chat leaves at the end of its superblocks, then continue in evicted slots: 2-4 jumps between blocks against
+1, and Qwen3's attention (4 threads, gated and rested runs, ms per token) 3.55-3.67 for chats 3-5 against 3.46-3.54 for
+chats 1-2 and 3.45-3.51 with 1024 blocks and no eviction (dist/calibration-raw/m3-airtd-chat3-2026-12-04). The pool now
+places a block in the slot of the least recently used block, evicting it, when that slot is where the block belongs
+(right after the chain's previous block, or else a superblock's first slot) and the turn needs more new blocks than are
+free (airtd's `Llm::plan`), so it would evict anyway; it still evicts one block at a time, only the one plain LRU would
+take next, never a pinned one. After: chats 3-5 lie exactly where chats 1-2 lay (1 jump each) with attention 3.43-3.50
+against 3.43-3.52 for chats 1-2 in the same daemons (3 runs); Llama 1.050-1.054 against 1.053 for chat 1 (before
+1.068-1.087); SmolLM2 0.961-0.964 against 0.978. The cost is the stray slots no longer used: 31 evictions per chat instead
+of 29. Three sessions taking turns (9 turns of 32 tokens, each reloading its session): the same replies, 340 evictions
+against 342 and 312 reloads as before, 0.72-0.73 s per turn against 0.79.

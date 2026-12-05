@@ -8,7 +8,10 @@
 //! `--pos=N` context positions before generating (default 21), `--tokens=N`
 //! generated (default 64), `--prompt=N` prompt tokens (default 21),
 //! `--batch=N` prompt batch (default 16), `--detail`: one generated token,
-//! phase by phase.
+//! phase by phase; `--prompt-detail`: the prompt's passes, phase by phase, in
+//! milliseconds per prompt token (as `infer --profile` prints the prompt);
+//! `--from=N`: the prompt's tokens come after N positions already in the
+//! cache (a shared prefix), batches ending at multiples of `--batch` as airtd's.
 
 use airt_engine::device::{self, Device, PhaseCost};
 use airt_engine::infer::{Logits, PHASE_NAMES};
@@ -43,6 +46,7 @@ fn main() {
     });
     let (pos, tokens, prompt, batch) = (num("--pos=", 21), num("--tokens=", 64), num("--prompt=", 21), num("--batch=", 16));
     let detail = args.iter().any(|a| a == "--detail");
+    let prompt_detail = args.iter().any(|a| a == "--prompt-detail");
 
     let c = &model.cfg;
     println!("model: {} ({} layers, width {}, {} MiB); prompt {prompt} tokens in batches of {batch}, then {tokens} generated after position {pos}", c.name, c.n_layer, c.n_embd, model.file_bytes() >> 20);
@@ -68,6 +72,34 @@ fn main() {
                 }
             }
             println!("  numbers: {}", dev.source);
+        }
+        if prompt_detail {
+            // The prompt's passes as infer and airtd run them: batches of `batch`, logits after the last.
+            let mut sums = [PhaseCost::default(); airt_engine::infer::PHASES];
+            let mut secs = [0f64; airt_engine::infer::PHASES];
+            let from = num("--from=", 0);
+            let (prompt, mut at) = (from + prompt, from);
+            while at < prompt {
+                let n = (batch.max(1) - at % batch.max(1)).min(prompt - at);
+                let want = if at + n >= prompt { Logits::Last } else { Logits::None };
+                for ((s, t), ph) in sums.iter_mut().zip(secs.iter_mut()).zip(device::predict(&model, &dev, threads, at, n, want)) {
+                    *t += ph.seconds();
+                    s.instructions += ph.instructions;
+                    s.bytes += ph.bytes;
+                    s.compute_s += ph.compute_s;
+                    s.memory_s += ph.memory_s;
+                    s.sync_s += ph.sync_s;
+                }
+                at += n;
+            }
+            let per = |x: f64| x * 1e3 / (prompt - from) as f64;
+            println!("  {:<28} {:>10} {:>10} {:>10} {:>9}", "phase (prompt, per token)", "ms", "compute", "memory", "sync");
+            for ((name, ph), t) in PHASE_NAMES.iter().zip(&sums).zip(&secs) {
+                if *t > 0.0 {
+                    println!("  {name:<28} {:>10.4} {:>10.4} {:>10.4} {:>9.4}", per(*t), per(ph.compute_s), per(ph.memory_s), per(ph.sync_s));
+                }
+            }
+            println!("  {:<28} {:>10.4}", "total", per(secs.iter().sum()));
         }
     }
 }

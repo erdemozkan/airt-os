@@ -646,3 +646,35 @@ against 3.43-3.52 for chats 1-2 in the same daemons (3 runs); Llama 1.050-1.054 
 1.068-1.087); SmolLM2 0.961-0.964 against 0.978. The cost is the stray slots no longer used: 31 evictions per chat instead
 of 29. Three sessions taking turns (9 turns of 32 tokens, each reloading its session): the same replies, 340 evictions
 against 342 and 312 reloads as before, 0.72-0.73 s per turn against 0.79.
+
+**M3 prompts: attention in a batch, tiles of four (2026-12-05).** Prompts were never fitted, and the model put Qwen3's
+prompts 8-37% too slow, SmolLM2's long ones 14% too slow, Llama's on 4 threads 8% too slow (warm prompt passes, `infer
+--profile --warm`, quiet; dist/calibration-raw/m3-prompt-2026-12-05). Phase by phase (`predict --prompt-detail` against the
+prompt's phase times) the gap was the attention: the model charged a prompt pass's attention, like a generated token's,
+per key and value number each token reads (`attn_kv_cost`), which put Qwen3's attention at 2.4 times the measured one,
+SmolLM2's at 1.5, Llama's at 1.1-1.2. A generated token waits for its keys and values (read-bound); in a batch of 16 the
+batch's later tokens find the same rows in the caches, and the measured prompt attention is a cost per multiply-add, the
+same for all three models: on one thread 0.55-0.61 cycles per multiply-add (Qwen3, head size 128, 2 query heads per
+key/value head; Llama 64 and 4; SmolLM2 64 and 3), which per key or value number is 1.1-2.3 cycles against generation's
+2.6, so generation stays read-bound. The model now takes the larger of the read cost, with the keys and values counted
+once per pass, and `attn_mac_floor` (2.28 instructions per multiply-add at `ipc_float`) times the multiply-adds; when the
+multiply-adds bind, the attention thread term does not apply (measured: on 4 threads the batch's attention is 3.1-3.2
+times faster than on one thread, what `core_cost` alone gives). A pass of one token is unchanged. Three smaller terms for
+the prompt's matrices: the engine's batched kernels take the inputs in tiles of four (a last tile of 2 or 3 costs a whole
+one, a last single input goes to the one-input kernel), which the model now counts; the four-input kernels lose less to
+the other cores than the one-input ones (`batched_core_cost` 0.035 against `core_cost` 0.073, which also holds the cores'
+sharing of the memory bandwidth in generation); and packing a batch's quantized inputs into tiles runs on the calling
+thread before each matrix call (`tile_pack_cost` 24 instructions per input value), which shows in SmolLM2's small
+matrices; with these the Q8_0 and Q4/Q5 `batched` factors are 0.505 and 0.445 (were 0.576 and 0.458). Prompt speed,
+predicted against the best of 2 rounds (1 / 2 / 4 threads, short 42-61 tokens / long 490-509): before SmolLM2 +2.6 /
+-14.0, -0.3 / -14.7, +3.3 / -14.2%, Qwen3 -8.1 / -34.4, -11.6 / -35.9, -12.7 / -37.3%, Llama -2.9 / -4.9, +1.4 / -1.1,
+-7.7 / -7.8%; after SmolLM2 +4.1 / +5.5, -2.1 / +2.7, -3.2 / +1.7%, Qwen3 +2.7 / +0.8, -1.7 / -1.3, -4.2 / -2.4%, Llama
+-4.7 / -3.5, +1.1 / +2.1, -5.1 / -1.9% (Llama 4 threads short -4.2% against the median round). Generation: calibrate m3 still
+57 of 60 within 5%, the i7 38 of 41 (its own numbers unchanged; the tile counting applies to every device, and moves 32
+instead of 28 of the i7's 45 prompt values within 5%). airtd's prompts (quiet rounds of truth.py, 2026-12-05, client time to
+the first token, against the model over the same passes): Qwen3 within 4% everywhere (was -8 to -31%), Llama 4 threads
+within 4% (was -3 to -9%), SmolLM2 within 6% except its 19-token prompts (+13%: 16-24 ms, where time outside the forward
+passes counts); Llama on 2 threads stays 4-7% fast in the model, with its Q6_K `ffn down` on 2 threads 20-30% slower than
+the 1- and 4-thread runs imply (3.0-3.3 ms per prompt token against 4.8 on one thread and 1.5 on four), not explained. The
+older m3 prompt values (2026-11-29, the 2026-12-01 sweep) were timed without --warm and hold the weights' first touch
+(Llama's 46-token prompt on 2 threads: 96.5-102 tok/s cold, 109-110 warm); they stay in measurements.txt as they were.

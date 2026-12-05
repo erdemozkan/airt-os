@@ -81,6 +81,14 @@ pub struct Device {
     /// key/value head (the query heads that share it find its rows in the caches): with a
     /// layer-major cache the M3's attention follows this, not the multiply-adds (COST-MODEL.md).
     pub attn_kv_cost: f64,
+    /// Instructions at `ipc_float` per attention multiply-add when the keys and values come
+    /// from the processor's caches: a pass's attention takes at least this. A prompt batch's
+    /// tokens read the same positions one after another, so after the first token of the batch
+    /// the rows are in the caches and the pass is bound by its multiply-adds, while one token
+    /// at a time is bound by reading the keys and values (`attn_kv_cost`, then counted once per
+    /// pass). On the M3 a prompt's attention costs about 0.57 cycles per multiply-add for all
+    /// three models (COST-MODEL.md); 0 leaves a device's attention as the terms above give it.
+    pub attn_mac_floor: f64,
     /// Attention on several threads: each thread's share takes this much longer for
     /// every other thread working with it (0.2 = 20%): they share the caches and the
     /// memory the keys and values come from.
@@ -101,6 +109,14 @@ pub struct Device {
     /// Each core computes this much slower for every other core in use (0.05 = 5%): the clock
     /// with several cores busy is lower than one core's boost, and they share caches.
     pub core_cost: f64,
+    /// `core_cost` for the matrix phases of a batched pass (a prompt's four-input kernels, which
+    /// compute without waiting on memory; the cores then lose less to each other than in
+    /// one-input passes, whose `core_cost` also holds their sharing of the memory bandwidth).
+    pub batched_core_cost: f64,
+    /// Instructions at `ipc_float` per matrix input value that a batched pass packs into tiles of
+    /// four quantized inputs (`Q8Batch`) on the calling thread before each matrix call, while
+    /// the other threads wait.
+    pub tile_pack_cost: f64,
     /// Memory bandwidth all threads reach together (GB/s, 1e9 bytes).
     pub mem_gbs: f64,
     /// The memory's specified peak bandwidth (GB/s): an upper bound for `mem_gbs`.
@@ -134,12 +150,13 @@ pub fn presets() -> Vec<Device> {
             ipc_matrix: 6.6,
             ipc_float: 4.0,
             mac_cost: [0.670, 0.842, 1.084],
-            batched: [0.576, 0.458, 0.585],
+            batched: [0.505, 0.445, 0.585],
             attn_mac_cost: 0.0,
             attn_pos_cost: 0.0,
             attn_cache_cost: 0.0,
             attn_cache_pos_cost: 0.0,
             attn_kv_cost: 10.286,
+            attn_mac_floor: 2.28,
             attn_thread_cost: 0.035,
             rope_cost: 7.37,
             norm_cost: 2.20,
@@ -147,6 +164,8 @@ pub fn presets() -> Vec<Device> {
             smt_gain: 0.0,
             smt_serial_cost: 0.0,
             core_cost: 0.073,
+            batched_core_cost: 0.035,
+            tile_pack_cost: 24.0,
             mem_gbs: 65.0,
             peak_gbs: 100.0,
             core_gbs: 61.2,
@@ -167,7 +186,10 @@ pub fn presets() -> Vec<Device> {
                      the weights streamed, 2026-12-02) for SmolLM2's small matrices on 2 threads: generation \
                      within 5% for 39 of 41 runs, 9.9% at worst (one thread, 2026-12-01); mem_gbs 65.0 \
                      chosen against rested airtd chats of all three models on 2 and 4 threads (2026-12-03): \
-                     within 2.1% of the best rested chat each",
+                     within 2.1% of the best rested chat each; prompts (2026-12-05, warm prompt passes of 42-509 \
+                     tokens on 1, 2 and 4 threads, quiet): attention bound by its multiply-adds in a batch \
+                     (attn_mac_floor, from the attention phase), batched_core_cost, tile_pack_cost and the Q8_0 and Q4/Q5 \
+                     batched factors fitted to the prompt totals, generation unchanged",
             calibrated: true,
         },
         Device {
@@ -186,6 +208,7 @@ pub fn presets() -> Vec<Device> {
             attn_cache_cost: 0.0,
             attn_cache_pos_cost: 21.04,
             attn_kv_cost: 0.0,
+            attn_mac_floor: 0.0,
             attn_thread_cost: 0.0,
             rope_cost: 13.53,
             norm_cost: 2.01,
@@ -193,6 +216,8 @@ pub fn presets() -> Vec<Device> {
             smt_gain: 0.123,
             smt_serial_cost: 0.335,
             core_cost: 0.0,
+            batched_core_cost: 0.0,
+            tile_pack_cost: 0.0,
             mem_gbs: 21.0,
             peak_gbs: 34.1,
             core_gbs: 20.5,
@@ -230,6 +255,7 @@ pub fn presets() -> Vec<Device> {
             attn_cache_cost: 0.0,
             attn_cache_pos_cost: 0.0,
             attn_kv_cost: 10.286,
+            attn_mac_floor: 0.0,
             attn_thread_cost: 0.0,
             rope_cost: 7.37,
             norm_cost: 2.1,
@@ -237,6 +263,8 @@ pub fn presets() -> Vec<Device> {
             smt_gain: 0.0,
             smt_serial_cost: 0.0,
             core_cost: 0.0,
+            batched_core_cost: 0.0,
+            tile_pack_cost: 0.0,
             mem_gbs: 10.0,
             peak_gbs: 17.1,
             core_gbs: 6.0,
@@ -265,6 +293,7 @@ pub fn presets() -> Vec<Device> {
             attn_cache_cost: 0.0,
             attn_cache_pos_cost: 0.0,
             attn_kv_cost: 10.286,
+            attn_mac_floor: 0.0,
             attn_thread_cost: 0.0,
             rope_cost: 7.37,
             norm_cost: 2.1,
@@ -272,6 +301,8 @@ pub fn presets() -> Vec<Device> {
             smt_gain: 0.0,
             smt_serial_cost: 0.0,
             core_cost: 0.0,
+            batched_core_cost: 0.0,
+            tile_pack_cost: 0.0,
             mem_gbs: 45.0,
             peak_gbs: 68.0,
             core_gbs: 12.0,
@@ -381,11 +412,20 @@ pub fn predict(model: &Model, dev: &Device, threads: usize, pos: usize, n: usize
         return out;
     }
     let w = pass_work(model, pos, n, want);
-    let batched = n >= 4;
+    // The engine's batched kernels (`Q8Batch`) take the inputs in tiles of four, a last tile of
+    // two or three costing as much as a full one, and leave a last single input to the
+    // one-input kernel.
+    let batched = n > 1;
 
     // Instructions: the matrix products by format, the rest by kind.
     let mut add_mat = |phase: usize, m: &Mat, inputs: usize| {
-        out[phase].instructions += (m.rows * m.cols * inputs) as f64 * dev.mac_cost_of(m.dtype, batched);
+        let (lanes, singles) = if inputs > 1 {
+            let tiled = if inputs % 4 == 1 { inputs - 1 } else { inputs };
+            (4 * tiled.div_ceil(4), inputs - tiled)
+        } else {
+            (0, inputs)
+        };
+        out[phase].instructions += (m.rows * m.cols) as f64 * (lanes as f64 * dev.mac_cost_of(m.dtype, true) + singles as f64 * dev.mac_cost_of(m.dtype, false));
     };
     for l in &model.layers {
         for m in [&l.wq, &l.wk, &l.wv] {
@@ -410,12 +450,17 @@ pub fn predict(model: &Model, dev: &Device, threads: usize, pos: usize, n: usize
     let cache_mb = (model.kv_bytes_per_token() * (pos + n)) as f64 / 1e6;
     let macs = w[work::ATTENTION].macs as f64;
     let pass_kv_positions = (model.layers.len() * model.cfg.n_kv_head * (pos + n)) as f64;
-    // Keys and values read, once per key/value head: 2 x head_dim numbers per head and position attended.
-    let kv_values = (model.layers.len() * model.cfg.n_kv_head * 2 * model.cfg.head_dim) as f64 * attended;
-    out[work::ATTENTION].instructions += macs * dev.attn_mac_cost
+    // Keys and values read, once per key/value head: 2 x head_dim numbers per head and position attended,
+    // and with `attn_mac_floor` once per pass (the batch's later tokens find them in the caches).
+    let kv_per_position = (model.layers.len() * model.cfg.n_kv_head * 2 * model.cfg.head_dim) as f64;
+    let kv_values = kv_per_position * if dev.attn_mac_floor > 0.0 { (pos + n) as f64 } else { attended };
+    let attn = macs * dev.attn_mac_cost
         + (macs / n as f64 * dev.attn_cache_cost + pass_kv_positions * dev.attn_cache_pos_cost) * cache_mb
         + head_positions * dev.attn_pos_cost
         + kv_values * dev.attn_kv_cost;
+    // Bound by its multiply-adds, attention does not share out reads among the threads (`attn_thread_cost`).
+    let attn_mac_bound = macs * dev.attn_mac_floor > attn;
+    out[work::ATTENTION].instructions += attn.max(macs * dev.attn_mac_floor);
     // The rotary phase also holds a model's query/key norms (3 operations per value, `work::pass_work`): norms' cost.
     let qk_norm_ops: f64 = model.layers.iter().filter(|l| l.q_norm.is_some()).map(|_| (3 * n * (model.cfg.n_head + model.cfg.n_kv_head) * model.cfg.head_dim) as f64).sum();
     let rope_ops = w[work::ROPE_CACHE].other as f64 - qk_norm_ops;
@@ -440,7 +485,9 @@ pub fn predict(model: &Model, dev: &Device, threads: usize, pos: usize, n: usize
         let tp = if matches!(p, work::EMBED | work::NORMS | work::ROPE_CACHE) { 1 } else { threads.max(1) };
         let ipc = if matches!(p, work::QKV | work::ATTN_OUT | work::FFN_GATE_UP | work::FFN_DOWN | work::LOGITS) { dev.ipc_matrix } else { dev.ipc_float };
         c.bytes = (w[p].weight_bytes + w[p].kv_read + w[p].kv_write) as f64;
-        c.compute_s = c.instructions / (ipc * hz * dev.compute_parallel(tp)) * (1.0 + dev.core_cost * (tp.min(dev.cores) - 1) as f64);
+        let matrix = matches!(p, work::QKV | work::ATTN_OUT | work::FFN_GATE_UP | work::FFN_DOWN | work::LOGITS);
+        let core_cost = if matrix && batched { dev.batched_core_cost } else { dev.core_cost };
+        c.compute_s = c.instructions / (ipc * hz * dev.compute_parallel(tp)) * (1.0 + core_cost * (tp.min(dev.cores) - 1) as f64);
         if tp == 1 && threads > dev.cores {
             c.compute_s *= 1.0 + dev.smt_serial_cost;
         }
@@ -448,10 +495,21 @@ pub fn predict(model: &Model, dev: &Device, threads: usize, pos: usize, n: usize
         // the same size: the threads finish with the busiest one.
         if p == work::ATTENTION && tp > 1 {
             let jobs = n * model.cfg.n_head;
-            c.compute_s *= (jobs.div_ceil(tp) * tp) as f64 / jobs as f64 * (1.0 + dev.attn_thread_cost * (tp - 1) as f64);
+            let thread_cost = if attn_mac_bound { 0.0 } else { dev.attn_thread_cost };
+            c.compute_s *= (jobs.div_ceil(tp) * tp) as f64 / jobs as f64 * (1.0 + thread_cost * (tp - 1) as f64);
         }
         c.memory_s = c.bytes / dev.bandwidth(tp);
         c.sync_s = if threads > 1 { regions(p) * (dev.sync_us + dev.split_us / tp as f64) * 1e-6 } else { 0.0 };
+        // A batched pass packs each matrix call's inputs on the calling thread first.
+        if batched {
+            let cols = match p {
+                work::QKV | work::FFN_GATE_UP => model.cfg.n_embd,
+                work::ATTN_OUT => model.cfg.n_head * model.cfg.head_dim,
+                work::FFN_DOWN => model.cfg.n_ff,
+                _ => 0,
+            };
+            c.sync_s += layers * (n * cols) as f64 * dev.tile_pack_cost / (dev.ipc_float * hz);
+        }
     }
     out
 }

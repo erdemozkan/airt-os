@@ -2292,3 +2292,48 @@ m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 61 - 448 70.69
 m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 40 - 448 256.32
 m3 Qwen3-0.6B-Q8_0 dotprod 2 43 - 448 62.61
 m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 61 - 448 40.34
+#
+# m3 prompts without the first-pass page faults, 2026-12-05 (raw output in dist/calibration-raw/m3-prompt-2026-12-05/):
+# `examples/infer --profile --warm` (dotprod, batches of 16, 8 generated), chat-format prompts as airtd builds them: short
+# (the system prompt and one question, 42-61 tokens) and long (the question with 21 sentences of text, 490-509 tokens), on 1,
+# 2 and 4 threads, 2 rounds in opposite orders, each run behind the quiet gate after 20 s of rest; the faster round's prompt
+# speed (the rounds differ by 0-4%), and the prompt's attention phase (ms per prompt token). The earlier m3 prompt values
+# (2026-11-29 and the 2026-12-01 sweep) were timed without --warm, so they hold the first touch of the mapped weights: Llama's
+# 46-token sweep prompt on 2 threads ran at 96.5-102.0 tok/s that way and at 109.2-109.8 warm, on 4 threads 191-197 against
+# 206-215 (sweep46-*.txt in the same folder).
+prompt m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 530.5
+prompt m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 490 335.5
+prompt m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 930.5
+prompt m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 490 593.8
+prompt m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 1427.4
+prompt m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 490 956.6
+prompt m3 Qwen3-0.6B-Q8_0 dotprod 1 45 142.9
+prompt m3 Qwen3-0.6B-Q8_0 dotprod 1 493 96.9
+prompt m3 Qwen3-0.6B-Q8_0 dotprod 2 45 262.1
+prompt m3 Qwen3-0.6B-Q8_0 dotprod 2 493 177.4
+prompt m3 Qwen3-0.6B-Q8_0 dotprod 4 45 432.5
+prompt m3 Qwen3-0.6B-Q8_0 dotprod 4 493 298.6
+prompt m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 61 63.9
+prompt m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 509 57.3
+prompt m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 61 111.9
+prompt m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 509 100.6
+prompt m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 61 209.3
+prompt m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 509 183.6
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 42 attention 0.104
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 1 490 attention 1.272
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 42 attention 0.058
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 2 490 attention 0.706
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 42 attention 0.033
+pphase m3 SmolLM2-135M-Instruct-Q8_0 dotprod 4 490 attention 0.396
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 45 attention 0.336
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 1 493 attention 3.831
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 45 attention 0.198
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 2 493 attention 2.114
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 45 attention 0.108
+pphase m3 Qwen3-0.6B-Q8_0 dotprod 4 493 attention 1.174
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 61 attention 0.292
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 1 509 attention 2.366
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 61 attention 0.177
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 2 509 attention 1.296
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 61 attention 0.092
+pphase m3 Llama-3.2-1B-Instruct-Q4_K_M dotprod 4 509 attention 0.767

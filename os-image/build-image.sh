@@ -96,16 +96,36 @@ RUSTFLAGS="-C linker=rust-lld -C link-self-contained=yes" \
 RUSTFLAGS="-C linker=rust-lld -C link-self-contained=yes" \
   cargo build --release --target "$RUST_TARGET" -p airt-engine --no-default-features --example quality
 
+# verify_sha256 FILE SHA256: stop the build when FILE does not have that SHA-256.
+verify_sha256() {
+  echo "$2  $1" | shasum -a 256 -c - >/dev/null 2>&1 && return 0
+  echo "error: $1 does not match its pinned SHA-256 ($2)." >&2
+  echo "       Delete it to download it again; if a fresh download fails too, do not use it." >&2
+  exit 1
+}
+
 # 2. Download & cache minimal Alpine virt ISO (~50 MB) for kernel + signed UEFI GRUB + busybox and its musl loader
+# (SHA-256 values from Alpine's published .sha256 files for these releases).
 ISO_NAME="alpine-virt-${ALPINE_VER}-${ALPINE_ARCH}.iso"
+case "$ALPINE_ARCH" in
+  aarch64) ISO_SHA256="693b5d99d00b27688617d3c64a12848d8961a9b4240d1472c3fe66a327c31c0b" ;;
+  x86_64)  ISO_SHA256="f28171c35bbf623aa3cbaec4b8b29297f13095b892c1a283b15970f7eb490f2d" ;;
+esac
 ISO_PATH="$CACHE_DIR/$ISO_NAME"
 if [ ! -f "$ISO_PATH" ]; then
   echo "[2/4] Downloading Alpine kernel & UEFI bootloader ($ISO_NAME)..."
   curl -fL "https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/releases/${ALPINE_ARCH}/${ISO_NAME}" \
-    -o "$ISO_PATH"
+    -o "$ISO_PATH.part"
+  if ! echo "$ISO_SHA256  $ISO_PATH.part" | shasum -a 256 -c - >/dev/null 2>&1; then
+    rm -f "$ISO_PATH.part"
+    echo "error: the downloaded $ISO_NAME does not match its pinned SHA-256 ($ISO_SHA256); nothing was kept" >&2
+    exit 1
+  fi
+  mv "$ISO_PATH.part" "$ISO_PATH"
 else
   echo "[2/4] Using cached $ISO_NAME"
 fi
+verify_sha256 "$ISO_PATH" "$ISO_SHA256"
 
 # Keyboard layouts for the console (busybox loadkmap's binary keymaps, from
 # Alpine's kbd-bkeymaps package; the same files serve every architecture).
@@ -187,7 +207,9 @@ for model in $AIRT_MODELS; do
   echo "      + model $(basename "$model") ($(du -m "$model" | cut -f1) MiB)"
 done
 
-(cd "$WORK_DIR/initramfs" && find . | cpio -o -H newc --quiet 2>/dev/null || find . | cpio -o -H newc) \
+# Every file in the image belongs to root (uid 0, gid 0), not to the user who builds it
+# (-R 0:0 sets the owner in the archive; macOS's bsdcpio and GNU cpio both take it).
+(cd "$WORK_DIR/initramfs" && find . | cpio -o -H newc -R 0:0 --quiet) \
   | gzip -9 > "$WORK_DIR/esp/boot/initramfs.cpio.gz"
 
 # 4. Assemble UEFI FAT32 bootable disk image using macOS built-in hdiutil

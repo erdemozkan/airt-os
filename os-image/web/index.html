@@ -76,6 +76,19 @@ class Term {
 		this.state = 0; this.args = "";
 		this.decoder = new TextDecoder("utf-8");
 		this.dirty = false;
+		// Lines above the screen (before `top`) never change again: they are
+		// appended to `history` once, as text nodes. `dropped` counts lines cut
+		// from the front of `lines`, so `dropped + i` numbers line i for good;
+		// `shown` is the number of the first line not yet in `history`.
+		this.history = document.createElement("span");
+		this.live = document.createElement("span");
+		this.cursor = document.createElement("span");
+		this.cursor.className = "cur";
+		this.chunks = [];   // [text node, its line count], oldest first
+		this.historyLines = 0;
+		this.dropped = 0;
+		this.shown = 0;
+		this.pre.replaceChildren(this.history, this.live);
 	}
 	write(bytes) {
 		for (const ch of this.decoder.decode(bytes, { stream: true })) this.feed(ch);
@@ -85,7 +98,7 @@ class Term {
 		while (this.lines.length <= r) this.lines.push([]);
 		if (r - this.top >= this.rows) this.top = r - this.rows + 1;
 		const extra = this.lines.length - 5000;
-		if (extra > 0) { this.lines.splice(0, extra); this.top = Math.max(0, this.top - extra); this.r -= extra; r -= extra; }
+		if (extra > 0) { this.lines.splice(0, extra); this.dropped += extra; this.top = Math.max(0, this.top - extra); this.r -= extra; r -= extra; }
 		return this.lines[r];
 	}
 	feed(ch) {
@@ -134,17 +147,31 @@ class Term {
 			else l.length = Math.min(l.length, this.c);
 		} else if (final === "n" && p[0] === 6) this.send(`\x1b[${this.r - this.top + 1};${this.c + 1}R`);
 	}
+	/** Once per frame: append lines that left the screen, redraw the screen rows. */
 	render() {
 		this.dirty = false;
 		const atBottom = this.scroller.scrollHeight - this.scroller.scrollTop - this.scroller.clientHeight < 40;
 		const text = (from, to) => this.lines.slice(from, to).map((l) => l.join("")).join("\n");
 		const cur = this.line(this.r);
-		const cursor = document.createElement("span");
-		cursor.className = "cur";
-		cursor.textContent = cur[this.c] ?? " ";
-		const head = text(0, this.r) + (this.r > 0 ? "\n" : "") + cur.slice(0, this.c).join("").padEnd(this.c, " ");
+		// Lines that scrolled off since the last frame (some may already have been cut).
+		const from = Math.max(this.shown, this.dropped) - this.dropped;
+		if (from < this.top) {
+			const node = document.createTextNode(text(from, this.top) + "\n");
+			this.history.append(node);
+			this.chunks.push([node, this.top - from]);
+			this.historyLines += this.top - from;
+			while (this.historyLines > 5000 && this.chunks.length > 1) {
+				const [old, n] = this.chunks.shift();
+				old.remove();
+				this.historyLines -= n;
+			}
+		}
+		this.shown = this.dropped + this.top;
+		// The screen: rows from `top` on, with the cursor.
+		this.cursor.textContent = cur[this.c] ?? " ";
+		const head = text(this.top, this.r) + (this.r > this.top ? "\n" : "") + cur.slice(0, this.c).join("").padEnd(this.c, " ");
 		const rest = this.lines.length > this.r + 1 ? "\n" + text(this.r + 1) : "";
-		this.pre.replaceChildren(head, cursor, cur.slice(this.c + 1).join("") + rest);
+		this.live.replaceChildren(head, this.cursor, cur.slice(this.c + 1).join("") + rest);
 		if (atBottom) this.scroller.scrollTop = this.scroller.scrollHeight;
 	}
 	/** Fit to the scroller; returns true if the size changed. */

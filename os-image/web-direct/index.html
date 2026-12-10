@@ -101,10 +101,23 @@ async function send(user) {
 	airt.setSampler(settings);
 	addMessage("user", user);
 	const reply = addMessage("assistant", "");
-	const body = document.createTextNode("");
 	const stats = document.createElement("span");
 	stats.className = "stats";
-	reply.append(body, stats);
+	reply.append(stats);
+	// Tokens are collected and shown once per frame: each frame adds one text
+	// node with the new text (the reply so far is never copied) and reads the
+	// layout once, for the scroll position.
+	let pending = "", statsText = "", frame = 0;
+	const show = () => {
+		frame = 0;
+		const chat = $("chat");
+		const atBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
+		if (pending) { stats.before(pending); pending = ""; }
+		stats.textContent = statsText;
+		if (atBottom) chat.scrollTop = chat.scrollHeight;
+	};
+	const later = () => { if (!frame) frame = requestAnimationFrame(show); };
+	const showNow = () => { if (frame) cancelAnimationFrame(frame); show(); };
 	const controller = new AbortController();
 	setBusy(controller);
 	setState("Reading the prompt…");
@@ -112,25 +125,26 @@ async function send(user) {
 	let prefill = null;
 	try {
 		for await (const ev of airt.generate(prompt, { maxTokens: Math.max(1, Number($("max").value) || 256), signal: controller.signal })) {
-			const chat = $("chat");
-			const atBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
 			if (ev.kind === "prefill") {
 				prefill = ev;
 				setState("Writing…", "ok");
 			} else if (ev.kind === "token") {
-				body.textContent += ev.text;
-				stats.textContent = `${ev.n} tokens · ${(ev.n / ev.ms * 1000).toFixed(1)} tok/s`;
+				pending += ev.text;
+				statsText = `${ev.n} tokens · ${(ev.n / ev.ms * 1000).toFixed(1)} tok/s`;
+				later();
 			} else if (ev.kind === "done") {
 				turns++;
 				ended = ev.stopped === "stop";
 				const how = ev.stopped === "stop" ? "" : ev.stopped === "abort" ? " · stopped" : " · max tokens";
-				stats.textContent = `prompt ${prefill.tokens} tokens in ${(prefill.ms / 1000).toFixed(2)} s (${(prefill.tokens / prefill.ms * 1000).toFixed(1)} tok/s) · `
+				statsText = `prompt ${prefill.tokens} tokens in ${(prefill.ms / 1000).toFixed(2)} s (${(prefill.tokens / prefill.ms * 1000).toFixed(1)} tok/s) · `
 					+ `reply ${ev.tokens} tokens in ${(ev.ms / 1000).toFixed(2)} s (${(ev.tokens / Math.max(ev.ms, 1e-3) * 1000).toFixed(1)} tok/s)${how} · context ${airt.pos}/${airt.info.n_ctx}`;
+				showNow();
 			}
-			if (atBottom) chat.scrollTop = chat.scrollHeight;
 		}
+		showNow();
 		setState("Ready", "ok");
 	} catch (e) {
+		showNow();
 		if (airt.dead) {
 			stats.textContent = String(e.message ?? e);
 			setState("The engine stopped (reload the page)", "bad");

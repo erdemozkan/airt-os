@@ -25,11 +25,21 @@ command -v hdiutil >/dev/null || { echo "error: hdiutil not found (this script i
 
 # 1. Take the initramfs out of the image (read-only mount of its FAT partition).
 MNT="$(mktemp -d "${TMPDIR:-/tmp}/airt-web.XXXXXX")"
+MOUNTED=0
+cleanup() {
+  [ "$MOUNTED" = 1 ] && hdiutil detach "$MNT" >/dev/null 2>&1 || true
+  rmdir "$MNT" 2>/dev/null || true
+}
+# Detach on any exit, Ctrl-C included (exec below replaces the trap once the copy is done).
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+MOUNTED=1   # set first: an interrupt during attach may still leave it mounted
 hdiutil attach -readonly -nobrowse -imagekey diskimage-class=CRawDiskImage \
   -mountpoint "$MNT" "$IMG" >/dev/null
-cp "$MNT/boot/initramfs.cpio.gz" "$OUT" || { hdiutil detach "$MNT" >/dev/null; exit 2; }
+cp "$MNT/boot/initramfs.cpio.gz" "$OUT" || exit 2
 hdiutil detach "$MNT" >/dev/null
-rmdir "$MNT" 2>/dev/null || true
+MOUNTED=0
+cleanup
 
 # 2. Install unkernel once (no install scripts run; it has no dependencies).
 UNK_DIR="$ROOT_DIR/dist/cache/unkernel"

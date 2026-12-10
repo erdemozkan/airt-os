@@ -109,7 +109,7 @@ exec /usr/bin/airt-infer "$M" "$P" "$1" --profile
 EOF
 chmod +x "$WORK/extra/usr/bin/"*
 # A second archive after the first: the kernel unpacks both into the same root.
-(cd "$WORK/extra" && find . | cpio -o -H newc --quiet) | gzip -1 >"$WORK/extra.cpio.gz"
+(cd "$WORK/extra" && find . | cpio -o -H newc -R 0:0 --quiet) | gzip -1 >"$WORK/extra.cpio.gz"
 cat "$WORK/base.cpio.gz" "$WORK/extra.cpio.gz" >"$WORK/profile.cpio.gz"
 
 UNK_DIR="$ROOT_DIR/dist/cache/unkernel"

@@ -1,17 +1,20 @@
-//! Capability gate, audit log and headless Chromium launch settings for agent sessions.
+//! Capability gate, audit log and headless Chromium fetches for agent sessions.
 //!
 //! What this crate does:
 //! 1. Default-deny session capabilities (explicit domain and path allowlists).
 //! 2. A strict check of every navigation URL: `https://` only, the host parsed on its own
 //!    (no user info, no percent-encoding, no IP addresses in any notation, no local names)
 //!    and matched against the session's allowlist.
-//! 3. Chromium flags: `--headless=new`, control over `--remote-debugging-pipe` (no TCP debug
-//!    port), an ephemeral profile, Chromium's own sandbox left on, and no direct network
-//!    egress: traffic goes to the configured egress proxy, or nowhere when there is none.
-//!    The URL check sees names, not the addresses they resolve to, and not redirects; the
-//!    egress proxy is where those must be checked.
-//! 4. OS confinement profiles (a macOS Seatbelt profile, a Linux `bwrap` prefix) are
-//!    generated, but `fetch_ephemeral_dom` does not apply them yet:
+//! 3. A checking egress proxy ([`EgressProxy`], one per fetch on 127.0.0.1): `CONNECT` to
+//!    port 443 of allowed names only, resolved by the proxy, refused when any address is
+//!    not public, connected to the checked address. Redirects and sub-resources pass the
+//!    same check; every decision is recorded.
+//! 4. Chromium flags: `--headless=new`, no TCP debug port, an ephemeral profile, Chromium's
+//!    own sandbox left on, and no direct network egress: all traffic (loopback included)
+//!    goes to the egress proxy, or nowhere when there is none.
+//!    [`HardenedBrowserSpec::fetch_page`] runs the whole path: URL check, proxy, browser.
+//! 5. No OS confinement is applied: on macOS `sandbox-exec` breaks Chromium's own sandbox,
+//!    and the Linux `bwrap` prefix is generated but not used or tested.
 //!    [`HardenedBrowserSpec::sandbox_mode`] says what is actually applied.
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +28,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+
+mod egress;
+pub use egress::{EgressProxy, ProxyDecision, ProxyLimits};
 
 #[derive(Debug, Error)]
 pub enum SandboxError {
@@ -90,21 +96,28 @@ impl SessionPolicy {
     /// Returns the host in normal form (lower case, no trailing dot, no port).
     ///
     /// This checks the name only. What it resolves to and where redirects lead are not seen
-    /// here: the browser's egress proxy has to enforce those (see `chromium_args`).
+    /// here: the egress proxy ([`EgressProxy`]) checks those.
     pub fn check_browser_url(&self, url: &str) -> Result<String, SandboxError> {
         let host = parse_https_host(url)?;
+        self.check_host(&host)?;
+        Ok(host)
+    }
+
+    /// A host in normal form (from `parse_authority`): not a local name, and on the
+    /// allowlist. The URL check and the egress proxy's CONNECT check both end here.
+    pub(crate) fn check_host(&self, host: &str) -> Result<(), SandboxError> {
         if LOCAL_NAMES.iter().any(|n| host == *n || host.ends_with(&format!(".{n}"))) {
             return Err(SandboxError::BlockedUrl(format!("SSRF blocked host: {host}")));
         }
         let allowed = self.allowed_domains.iter().any(|d| {
-            host == *d || host.strip_suffix(d.as_str()).is_some_and(|p| p.ends_with('.'))
+            host == d || host.strip_suffix(d.as_str()).is_some_and(|p| p.ends_with('.'))
         });
         if !allowed {
             return Err(SandboxError::Denied(format!(
                 "domain '{host}' is not in session allowlist"
             )));
         }
-        Ok(host)
+        Ok(())
     }
 }
 
@@ -132,8 +145,7 @@ fn parse_port(p: &str) -> Result<u16, SandboxError> {
     }
 }
 
-/// The host of an `https://` URL, in lower case without a trailing dot. Refuses anything a
-/// browser could read differently from this parser, and every IP address host.
+/// The host of an `https://` URL, in lower case without a trailing dot (see `parse_authority`).
 fn parse_https_host(url: &str) -> Result<String, SandboxError> {
     if url.len() > MAX_URL_LEN {
         return Err(blocked("URL too long"));
@@ -147,6 +159,23 @@ fn parse_https_host(url: &str) -> Result<String, SandboxError> {
         _ => return Err(blocked("only https:// URLs are permitted")),
     };
     let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let (host, port) = parse_authority(authority)?;
+    // The egress proxy opens tunnels to port 443 only: say so here, before anything starts.
+    if port.is_some_and(|p| p != 443) {
+        return Err(blocked("only port 443 is permitted"));
+    }
+    Ok(host)
+}
+
+/// The host (lower case, no trailing dot) and port of a `host[:port]` authority. Refuses
+/// anything a browser could read differently from this parser, and every IP address host.
+pub(crate) fn parse_authority(authority: &str) -> Result<(String, Option<u16>), SandboxError> {
+    if authority.len() > MAX_URL_LEN {
+        return Err(blocked("authority too long"));
+    }
+    if authority.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+        return Err(blocked("host contains whitespace, control characters or a backslash"));
+    }
     if authority.is_empty() {
         return Err(blocked("empty host"));
     }
@@ -170,12 +199,9 @@ fn parse_https_host(url: &str) -> Result<String, SandboxError> {
         return Err(ip_host_error(IpAddr::V6(ip)));
     }
 
-    let host = match authority.split_once(':') {
-        Some((h, p)) => {
-            parse_port(p)?;
-            h
-        }
-        None => authority,
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(parse_port(p)?)),
+        None => (authority, None),
     };
     let mut host = host.to_ascii_lowercase();
     if host.ends_with('.') {
@@ -212,7 +238,7 @@ fn parse_https_host(url: &str) -> Result<String, SandboxError> {
             Err(_) => blocked(format!("numeric host '{host}' (an IPv4 address) is not permitted")),
         });
     }
-    Ok(host)
+    Ok((host, port))
 }
 
 /// Whether `ip` is anything other than a public unicast address: loopback, private,
@@ -263,15 +289,26 @@ pub const NO_EGRESS_PROXY: &str = "http://no-egress.invalid:1";
 /// Default time limit for one `fetch_ephemeral_dom` run.
 pub const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The result of [`HardenedBrowserSpec::fetch_page`].
+#[derive(Debug)]
+pub struct PageFetch {
+    /// The URL's host, as the URL check returned it.
+    pub host: String,
+    pub sandbox_mode: String,
+    /// The page's DOM (at most the byte limit), or why there is none.
+    pub dom: Result<String, SandboxError>,
+    /// Every decision of the egress proxy, in order.
+    pub decisions: Vec<ProxyDecision>,
+}
+
 /// Hardened headless Chromium launch specification for a single agent session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardenedBrowserSpec {
     pub chromium_bin: PathBuf,
     pub session_profile_dir: PathBuf,
     pub max_memory_mb: u32,
-    /// The only way out to the network. It must be given as an IP address and port (for
-    /// example `http://127.0.0.1:18080`), and it must refuse non-public addresses and
-    /// re-check redirects. `None`: the browser has no network at all.
+    /// The only way out to the network, as `http://127.0.0.1:PORT` (an [`EgressProxy`];
+    /// `fetch_page` starts one and sets this). `None`: the browser has no network at all.
     pub egress_proxy: Option<String>,
 }
 
@@ -298,12 +335,16 @@ impl HardenedBrowserSpec {
             Some(p) => format!("egress only through proxy {p}"),
             None => "no network egress (no proxy configured)".to_string(),
         };
-        format!("chromium own sandbox + pipe control, {egress}; no OS confinement profile applied")
+        // On macOS `sandbox-exec` around Chromium stops Chromium's own sandbox from starting
+        // (see `macos_seatbelt_profile`); `bwrap` is not applied either.
+        format!("chromium own sandbox, no debug port, {egress}; no OS confinement profile applied")
     }
 
     /// One headless fetch (`--headless=new --dump-dom`) with the flags of `chromium_args`,
     /// killed after `DEFAULT_FETCH_TIMEOUT`. Returns at most `max_bytes` of the page (cut at
-    /// a character boundary) and removes the temporary profile directory afterwards.
+    /// a character boundary), or an error when Chromium reports that the page did not load,
+    /// and removes the temporary profile directory afterwards. No URL check and no proxy of
+    /// its own: `fetch_page` adds those.
     pub fn fetch_ephemeral_dom(
         &self,
         url: &str,
@@ -318,6 +359,51 @@ impl HardenedBrowserSpec {
         url: &str,
         max_bytes: usize,
         timeout: Duration,
+    ) -> Result<String, SandboxError> {
+        self.dump_dom(url, max_bytes, timeout, &[])
+    }
+
+    /// The whole fetch path for one URL: the URL check, a checking egress proxy for
+    /// `policy` (see [`EgressProxy`]), the browser pointed at it, the proxy stopped.
+    /// `egress_proxy` of `self` is replaced by that proxy. A URL that fails the check is
+    /// refused before anything starts; after that the result carries the proxy's decisions
+    /// whether the page loaded or not.
+    pub fn fetch_page(
+        &self,
+        policy: &SessionPolicy,
+        url: &str,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<PageFetch, SandboxError> {
+        let host = policy.check_browser_url(url)?;
+        let proxy = EgressProxy::start(policy)?;
+        Ok(self.fetch_through(proxy, host, url, max_bytes, timeout, &[]))
+    }
+
+    /// `fetch_page` with a proxy already started and extra browser flags (tests).
+    pub(crate) fn fetch_through(
+        &self,
+        proxy: EgressProxy,
+        host: String,
+        url: &str,
+        max_bytes: usize,
+        timeout: Duration,
+        extra: &[String],
+    ) -> PageFetch {
+        let mut spec = self.clone();
+        spec.egress_proxy = Some(proxy.proxy_url());
+        let sandbox_mode = spec.sandbox_mode();
+        let dom = spec.dump_dom(url, max_bytes, timeout, extra);
+        let decisions = proxy.stop();
+        PageFetch { host, sandbox_mode, dom, decisions }
+    }
+
+    fn dump_dom(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        timeout: Duration,
+        extra: &[String],
     ) -> Result<String, SandboxError> {
         if !self.chromium_bin.exists() {
             return Err(SandboxError::BrowserNotFound);
@@ -334,6 +420,7 @@ impl HardenedBrowserSpec {
         let mut args = self.chromium_args();
         // One-shot `--dump-dom` instead of pipe control.
         args.retain(|a| a != "--remote-debugging-pipe");
+        args.extend(extra.iter().cloned());
         args.push("--dump-dom".into());
         args.push(url.to_string());
 
@@ -347,23 +434,33 @@ impl HardenedBrowserSpec {
                 timeout.as_secs_f32()
             )));
         }
+        let err = String::from_utf8_lossy(&run.stderr);
+        // Chromium exits with 0 when the page does not load, and says so on stderr.
+        if let Some(line) = err.lines().find(|l| l.contains("Page load failed")) {
+            let what = line.rsplit("] ").next().unwrap_or(line);
+            return Err(SandboxError::BrowserFailed(what.chars().take(240).collect()));
+        }
         if !run.success {
-            let err = String::from_utf8_lossy(&run.stderr);
-            return Err(SandboxError::BrowserFailed(err.chars().take(240).collect()));
+            let tail: Vec<char> = err.chars().rev().take(240).collect();
+            return Err(SandboxError::BrowserFailed(tail.into_iter().rev().collect()));
         }
         let mut dom = String::from_utf8_lossy(&run.stdout).into_owned();
         truncate_at_char_boundary(&mut dom, max_bytes);
         Ok(dom)
     }
 
-    /// Chromium flags:
+    /// Chromium flags (each checked against Chrome 159 with `fetch_page`, a NetLog and the
+    /// proxy's decisions):
     /// - `--headless=new` + `--remote-debugging-pipe` (no TCP debug port)
-    /// - an ephemeral `--user-data-dir`
-    /// - extensions, sync, background networking and new windows disabled
+    /// - an ephemeral `--user-data-dir`, no access to the macOS Keychain
+    /// - extensions, sync, background networking, pings, network time queries and new
+    ///   windows disabled. Chrome still tries some Google hosts (accounts, search, gstatic):
+    ///   those reach the proxy as CONNECTs and are refused there.
     /// - Chromium's own sandbox left on: no flag here turns any sandbox off
     /// - no direct egress: all traffic, loopback included, goes to `egress_proxy`, and
-    ///   every local name lookup fails. Without a proxy, the proxy is `NO_EGRESS_PROXY`,
-    ///   which never resolves, so the browser reaches nothing.
+    ///   every name lookup in the browser fails (the local proxy's address is excluded).
+    ///   Without a proxy, the proxy is `NO_EGRESS_PROXY`, which never resolves, so the
+    ///   browser reaches nothing. QUIC is off, and WebRTC gets no UDP sockets.
     pub fn chromium_args(&self) -> Vec<String> {
         let mut args: Vec<String> = vec![
             "--headless=new".into(),
@@ -371,21 +468,28 @@ impl HardenedBrowserSpec {
             format!("--user-data-dir={}", self.session_profile_dir.display()),
             "--incognito".into(),
             "--no-first-run".into(),
+            "--use-mock-keychain".into(),
             "--disable-extensions".into(),
             "--disable-sync".into(),
             "--disable-background-networking".into(),
             "--disable-component-update".into(),
             "--disable-default-apps".into(),
             "--disable-translate".into(),
+            "--disable-domain-reliability".into(),
+            "--disable-client-side-phishing-detection".into(),
+            "--disable-features=NetworkTimeServiceQuerying".into(),
+            "--no-pings".into(),
             "--block-new-web-contents".into(),
             "--mute-audio".into(),
             "--metrics-recording-only".into(),
             "--safebrowsing-disable-auto-update".into(),
         ];
+        // Every name lookup fails: without this Chrome still starts lookups of the names it
+        // sends to the proxy. The rules apply to the proxy's own address too, so a local
+        // proxy's 127.0.0.1 is excluded (without that, Chrome cannot reach the proxy).
         match &self.egress_proxy {
             Some(proxy) => {
                 args.push(format!("--proxy-server={proxy}"));
-                // Names are resolved by the proxy only; the proxy itself is an IP address.
                 args.push("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".into());
             }
             None => {
@@ -395,6 +499,7 @@ impl HardenedBrowserSpec {
         }
         // Loopback goes to the proxy too (Chromium bypasses the proxy for it by default).
         args.push("--proxy-bypass-list=<-loopback>".into());
+        args.push("--disable-quic".into());
         // WebRTC may not send UDP around the proxy.
         args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
         args
@@ -416,8 +521,12 @@ impl HardenedBrowserSpec {
     /// `*` or `localhost`), so private and other non-public ranges are kept out by allowing
     /// nothing but that one local port. A remote proxy, or none, means no network at all.
     ///
-    /// `mach-lookup` is left open: which services Chromium needs has not been worked out.
-    /// The profile is generated only; `fetch_ephemeral_dom` does not apply it.
+    /// Not usable for Chromium, and not applied by any fetch: tried with Chrome 159 on macOS
+    /// 15, every helper (GPU, network, renderers) fails its own `sandbox_init` under an outer
+    /// profile ("sandbox initialization failed: Operation not permitted"), even under
+    /// `(allow default)`, and the browser crashes. Running it would need Chromium's sandbox
+    /// turned off, which is worth more than this profile. It does confine programs that set
+    /// up no sandbox of their own (the tests run `nc` under it). `mach-lookup` is left open.
     pub fn macos_seatbelt_profile(&self) -> String {
         let mut reads = vec![
             "(literal \"/\")".to_string(),
@@ -546,8 +655,29 @@ fn read_limited(mut r: impl Read, limit: usize) -> Vec<u8> {
     kept
 }
 
+/// Keep the last `limit` bytes of `r`, read to its end.
+fn read_tail(mut r: impl Read, limit: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                kept.extend_from_slice(&buf[..n]);
+                if kept.len() > 2 * limit {
+                    kept.drain(..kept.len() - limit);
+                }
+            }
+        }
+    }
+    if kept.len() > limit {
+        kept.drain(..kept.len() - limit);
+    }
+    kept
+}
+
 /// Run `bin` in a process group of its own, keep at most `out_limit` bytes of its standard
-/// output and `err_limit` of its standard error, and kill the whole group when it is still
+/// output and the last `err_limit` of its standard error, and kill the whole group when it is still
 /// running after `timeout` (and in any case once it has finished, for helpers left behind).
 fn run_limited(
     bin: &Path,
@@ -569,7 +699,7 @@ fn run_limited(
         unsafe { libc::kill(-pgid, libc::SIGKILL) };
     };
     let out = child.stdout.take().map(|o| std::thread::spawn(move || read_limited(o, out_limit)));
-    let err = child.stderr.take().map(|e| std::thread::spawn(move || read_limited(e, err_limit)));
+    let err = child.stderr.take().map(|e| std::thread::spawn(move || read_tail(e, err_limit)));
 
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
@@ -700,6 +830,16 @@ mod tests {
         ] {
             assert_eq!(p.check_browser_url(url).unwrap(), host, "{url}");
         }
+    }
+
+    #[test]
+    fn only_port_443_passes_the_url_check() {
+        let p = policy();
+        for url in ["https://docs.rs:8443/", "https://docs.rs:80/", "https://docs.rs:4430", "https://docs.rs:1/x"] {
+            let err = p.check_browser_url(url).unwrap_err();
+            assert!(matches!(err, SandboxError::BlockedUrl(_)), "{url}: {err}");
+        }
+        assert!(p.check_browser_url("https://docs.rs:443/").is_ok());
     }
 
     #[test]
@@ -871,7 +1011,8 @@ mod tests {
         assert!(args.contains(&format!("--proxy-server={NO_EGRESS_PROXY}")));
         assert!(args.contains(&"--host-resolver-rules=MAP * ~NOTFOUND".to_string()));
         assert!(args.contains(&"--proxy-bypass-list=<-loopback>".to_string()));
-        assert!(!args.iter().any(|a| a.contains("EXCLUDE")));
+        assert!(args.contains(&"--disable-quic".to_string()));
+        assert!(!args.iter().any(|a| a.contains("EXCLUDE") || a.contains("certificate")));
         assert!(!s.linux_bwrap_prefix().contains(&"--share-net".to_string()));
         assert!(!s.macos_seatbelt_profile().contains("network-outbound"));
         assert!(s.sandbox_mode().contains("no network egress"));
@@ -880,7 +1021,9 @@ mod tests {
         let p = spec(Some("http://127.0.0.1:18080"));
         let args = p.chromium_args();
         assert!(args.contains(&"--proxy-server=http://127.0.0.1:18080".to_string()));
+        assert!(args.contains(&"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_string()));
         assert!(args.contains(&"--proxy-bypass-list=<-loopback>".to_string()));
+        assert!(!args.iter().any(|a| a.contains("certificate")));
         assert!(p.linux_bwrap_prefix().contains(&"--share-net".to_string()));
         let prof = p.macos_seatbelt_profile();
         assert!(prof.contains("(allow network-outbound (remote tcp \"localhost:18080\"))"), "{prof}");
@@ -1012,5 +1155,299 @@ mod tests {
         assert!(AuditLog::new(&link).record(3, "t", "z", true, "d").is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Tests with the real browser: `cargo test -- --ignored`. They skip when no browser is
+    /// found. Pages come from `openssl s_server` on a local port with a certificate made
+    /// here; the test proxy resolves the test names itself and sends the one public test
+    /// address to that port, so nothing leaves the machine.
+    mod real_browser {
+        use super::*;
+        use crate::egress::testkit::{self, PUBLIC};
+        use std::net::{SocketAddr, TcpListener, TcpStream};
+        use std::sync::Mutex;
+
+        /// One browser at a time.
+        static ONE: Mutex<()> = Mutex::new(());
+
+        /// For the self-signed test certificate only; never in `chromium_args`.
+        const TEST_ONLY: &str = "--ignore-certificate-errors";
+        const LIMIT: Duration = Duration::from_secs(20);
+
+        fn browser() -> Option<PathBuf> {
+            let b = HardenedBrowserSpec::detect_binary();
+            if b.is_none() {
+                eprintln!("skipped: no Chrome or Chromium found");
+            }
+            b
+        }
+
+        fn spec(bin: PathBuf, name: &str) -> HardenedBrowserSpec {
+            HardenedBrowserSpec {
+                chromium_bin: bin,
+                session_profile_dir: std::env::temp_dir()
+                    .join(format!("airt-sandbox-test-{}-{name}-profile", std::process::id())),
+                max_memory_mb: 512,
+                egress_proxy: None,
+            }
+        }
+
+        fn test_policy() -> SessionPolicy {
+            let mut p = SessionPolicy::default();
+            p.grant(Capability::BrowserNavigate { allowed_domains: vec!["allowed.test".into()] });
+            p
+        }
+
+        /// `openssl s_server -HTTP` in a directory of its own: each file holds a whole
+        /// HTTP response, headers included. Stopped (its process group) when dropped.
+        struct TlsServer {
+            child: std::process::Child,
+            port: u16,
+            dir: PathBuf,
+        }
+
+        impl TlsServer {
+            fn start(name: &str, files: &[(&str, String)]) -> Self {
+                let dir = std::env::temp_dir().join(format!("airt-sandbox-test-{}-{name}-www", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let ok = Command::new("/usr/bin/openssl")
+                    .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "key.pem", "-out", "cert.pem"])
+                    .args(["-days", "1", "-subj", "/CN=allowed.test"])
+                    .current_dir(&dir)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success();
+                assert!(ok, "openssl req failed");
+                for (f, body) in files {
+                    std::fs::write(dir.join(f), body).unwrap();
+                }
+                let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+                let child = Command::new("/usr/bin/openssl")
+                    .args(["s_server", "-accept", &port.to_string(), "-cert", "cert.pem", "-key", "key.pem", "-HTTP", "-quiet"])
+                    .current_dir(&dir)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .process_group(0)
+                    .spawn()
+                    .unwrap();
+                let t = Instant::now();
+                while TcpStream::connect(("127.0.0.1", port)).is_err() {
+                    assert!(t.elapsed() < Duration::from_secs(5), "s_server did not start");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                TlsServer { child, port, dir }
+            }
+        }
+
+        impl Drop for TlsServer {
+            fn drop(&mut self) {
+                // SAFETY: kill(2) on the process group this test started.
+                unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
+                let _ = self.child.wait();
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        fn page(body: &str) -> String {
+            format!("HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body>{body}</body></html>")
+        }
+
+        fn redirect(to: &str) -> String {
+            format!("HTTP/1.0 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n")
+        }
+
+        /// A listener on 127.0.0.1 (and ::1 when the port is free there) that nothing may reach.
+        struct Trap {
+            port: u16,
+            listeners: Vec<TcpListener>,
+        }
+
+        impl Trap {
+            fn new() -> Self {
+                let l4 = TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = l4.local_addr().unwrap().port();
+                let mut listeners = vec![l4];
+                listeners.extend(TcpListener::bind(("::1", port)).ok());
+                for l in &listeners {
+                    l.set_nonblocking(true).unwrap();
+                }
+                Trap { port, listeners }
+            }
+
+            fn hits(&self) -> usize {
+                self.listeners.iter().map(|l| std::iter::from_fn(|| l.accept().ok()).count()).sum()
+            }
+        }
+
+        /// `fetch_page` with the test proxy and the test-only certificate flag.
+        fn fetch(bin: PathBuf, name: &str, server: &TlsServer, url: &str) -> (PageFetch, Vec<SocketAddr>) {
+            let host = test_policy().check_browser_url(url).unwrap();
+            let (proxy, seen) = testkit::proxy(ProxyLimits::default(), server.port);
+            let t = Instant::now();
+            let f = spec(bin, name).fetch_through(proxy, host, url, 1 << 20, LIMIT, &[TEST_ONLY.into()]);
+            eprintln!("{url}: {:.1} s, dom {:?}", t.elapsed().as_secs_f32(), f.dom.as_ref().map(|d| d.len()));
+            for d in &f.decisions {
+                eprintln!("  {} {} {}:{:?} -> {:?} ({})", if d.allowed { "ALLOW" } else { "DENY " }, d.method, d.host, d.port, d.addr, d.reason);
+            }
+            assert!(t.elapsed() < LIMIT + Duration::from_secs(5));
+            let seen = seen.lock().unwrap().clone();
+            // The connector is only ever given the checked public address.
+            assert!(seen.iter().all(|a| *a == SocketAddr::new(PUBLIC, 443)), "{seen:?}");
+            (f, seen)
+        }
+
+        fn denied<'a>(f: &'a PageFetch, host: &str) -> Option<&'a ProxyDecision> {
+            f.decisions.iter().find(|d| d.host == host && !d.allowed)
+        }
+
+        fn allowed(f: &PageFetch, host: &str) -> bool {
+            f.decisions.iter().any(|d| d.host == host && d.allowed && d.addr == Some(SocketAddr::new(PUBLIC, 443)))
+        }
+
+        #[test]
+        #[ignore]
+        fn without_a_proxy_the_browser_reaches_nothing() {
+            let Some(bin) = browser() else { return };
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let trap = Trap::new();
+            let s = spec(bin, "noproxy");
+            assert!(s.egress_proxy.is_none());
+            for url in [format!("https://127.0.0.1:{}/", trap.port), format!("https://localhost:{}/", trap.port), "https://example.com/".into()] {
+                let t = Instant::now();
+                let err = s.dump_dom(&url, 1 << 20, LIMIT, &[TEST_ONLY.into()]).unwrap_err();
+                eprintln!("{url}: {err} ({:.1} s)", t.elapsed().as_secs_f32());
+                assert!(err.to_string().contains("ERR_PROXY_CONNECTION_FAILED"), "{err}");
+                assert!(t.elapsed() < LIMIT);
+            }
+            assert_eq!(trap.hits(), 0);
+            assert!(!s.session_profile_dir.exists());
+        }
+
+        #[test]
+        #[ignore]
+        fn an_allowed_host_loads_through_the_proxy() {
+            let Some(bin) = browser() else { return };
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let srv = TlsServer::start("allowed", &[("index.html", page("<p>MARKER-ALLOWED</p>"))]);
+            let (f, seen) = fetch(bin, "allowed", &srv, "https://allowed.test/index.html");
+            let dom = f.dom.as_ref().unwrap();
+            assert!(dom.contains("MARKER-ALLOWED"), "{dom}");
+            assert!(allowed(&f, "allowed.test"));
+            assert!(!seen.is_empty());
+            assert!(f.sandbox_mode.contains("egress only through"), "{}", f.sandbox_mode);
+        }
+
+        #[test]
+        #[ignore]
+        fn redirects_to_other_hosts_are_refused() {
+            let Some(bin) = browser() else { return };
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let srv = TlsServer::start("redirect", &[
+                ("to-evil.html", redirect("https://evil.test/index.html")),
+                ("to-private.html", redirect("https://private.allowed.test/index.html")),
+                ("index.html", page("<p>MARKER-REDIRECTED</p>")),
+            ]);
+            let (f, _) = fetch(bin.clone(), "redirect", &srv, "https://allowed.test/to-evil.html");
+            assert!(allowed(&f, "allowed.test"));
+            let d = denied(&f, "evil.test").expect("no CONNECT to evil.test");
+            assert!(d.reason.contains("allowlist"), "{d:?}");
+            assert!(!f.dom.as_ref().is_ok_and(|d| d.contains("MARKER-REDIRECTED")));
+
+            let (f, _) = fetch(bin, "redirect", &srv, "https://allowed.test/to-private.html");
+            let d = denied(&f, "private.allowed.test").expect("no CONNECT to private.allowed.test");
+            assert!(d.reason.contains("non-public"), "{d:?}");
+            assert!(!f.dom.as_ref().is_ok_and(|d| d.contains("MARKER-REDIRECTED")));
+        }
+
+        #[test]
+        #[ignore]
+        fn sub_resources_on_other_hosts_are_refused() {
+            let Some(bin) = browser() else { return };
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let body = "<p>MARKER-SUB</p><img src=\"https://evil.test/a.png\">\
+                <script src=\"https://private.allowed.test/s.js\"></script>\
+                <iframe src=\"https://mixed.allowed.test/index.html\"></iframe>\
+                <link rel=\"stylesheet\" href=\"https://cdn.evil.test/x.css\">";
+            let srv = TlsServer::start("sub", &[("index.html", page(body))]);
+            let (f, _) = fetch(bin, "sub", &srv, "https://allowed.test/index.html");
+            assert!(f.dom.as_ref().unwrap().contains("MARKER-SUB"));
+            assert!(allowed(&f, "allowed.test"));
+            assert!(denied(&f, "evil.test").unwrap().reason.contains("allowlist"));
+            assert!(denied(&f, "cdn.evil.test").unwrap().reason.contains("allowlist"));
+            assert!(denied(&f, "private.allowed.test").unwrap().reason.contains("non-public"));
+            assert!(denied(&f, "mixed.allowed.test").unwrap().reason.contains("non-public"));
+        }
+
+        #[test]
+        #[ignore]
+        fn an_allowed_name_with_a_private_address_is_refused() {
+            let Some(bin) = browser() else { return };
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let srv = TlsServer::start("private", &[("index.html", page("<p>MARKER-PRIVATE</p>"))]);
+            let (f, seen) = fetch(bin, "private", &srv, "https://private.allowed.test/index.html");
+            let err = f.dom.as_ref().unwrap_err().to_string();
+            assert!(err.contains("ERR_TUNNEL_CONNECTION_FAILED"), "{err}");
+            let d = denied(&f, "private.allowed.test").unwrap();
+            assert_eq!(d.addr, Some("10.0.0.7:443".parse().unwrap()));
+            assert!(f.decisions.iter().all(|d| !d.allowed || d.host != "private.allowed.test"));
+            assert!(seen.iter().all(|a| *a == SocketAddr::new(PUBLIC, 443)));
+        }
+
+        #[test]
+        #[ignore]
+        fn loopback_from_a_page_never_reaches_a_local_listener() {
+            let Some(bin) = browser() else { return };
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let trap = Trap::new();
+            let t = trap.port;
+            let mut body = String::from("<p>MARKER-LOOP</p>");
+            for u in [
+                format!("https://127.0.0.1:{t}/a.png"),
+                format!("https://localhost:{t}/b.png"),
+                format!("http://127.0.0.1:{t}/c.png"),
+                format!("http://localhost:{t}/d.png"),
+                format!("https://[::1]:{t}/e.png"),
+                "https://loop.allowed.test/f.png".into(),
+            ] {
+                body.push_str(&format!("<img src=\"{u}\">"));
+            }
+            body.push_str(&format!("<iframe src=\"https://127.0.0.1:{t}/\"></iframe>"));
+            let srv = TlsServer::start("loop", &[("index.html", page(&body))]);
+            let (f, _) = fetch(bin, "loop", &srv, "https://allowed.test/index.html");
+            assert_eq!(trap.hits(), 0, "a page reached the local listener");
+            assert!(f.dom.as_ref().unwrap().contains("MARKER-LOOP"));
+            assert!(denied(&f, "loop.allowed.test").unwrap().reason.contains("non-public"));
+        }
+
+        /// By hand, with the network: `AIRT_LIVE_FETCH=1 cargo test -- --ignored live_`.
+        #[test]
+        #[ignore]
+        fn live_example_com() {
+            if std::env::var_os("AIRT_LIVE_FETCH").is_none() {
+                eprintln!("skipped: set AIRT_LIVE_FETCH=1");
+                return;
+            }
+            let Some(bin) = browser() else { return };
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut policy = SessionPolicy::default();
+            policy.grant(Capability::BrowserNavigate { allowed_domains: vec!["example.com".into()] });
+            let s = spec(bin, "live");
+            let f = s.fetch_page(&policy, "https://example.com/", 1 << 20, DEFAULT_FETCH_TIMEOUT).unwrap();
+            for d in &f.decisions {
+                eprintln!("  {} {} {}:{:?} -> {:?} ({})", if d.allowed { "ALLOW" } else { "DENY " }, d.method, d.host, d.port, d.addr, d.reason);
+            }
+            let dom = f.dom.unwrap();
+            eprintln!("{} bytes, title found: {}", dom.len(), dom.contains("Example Domain"));
+            assert!(dom.contains("Example Domain"));
+            assert!(f.decisions.iter().any(|d| d.allowed && d.host == "example.com"));
+            assert!(f.decisions.iter().all(|d| !d.allowed || d.host == "example.com"));
+            let err = s.fetch_page(&policy, "https://example.org/", 1 << 20, DEFAULT_FETCH_TIMEOUT).unwrap_err();
+            eprintln!("example.org: {err}");
+            assert!(matches!(err, SandboxError::Denied(_)), "{err}");
+        }
     }
 }

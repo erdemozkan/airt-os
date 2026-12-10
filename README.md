@@ -98,7 +98,7 @@ On the 2017 MacBook Pro (i7-7567U) in UTM with 4 virtual CPUs, the x86_64 image'
 | [`crates/airt-kv`](crates/airt-kv) | the paged attention cache: fixed-size blocks, copy-on-write forks, shared prefixes, eviction from RAM to a swap file |
 | [`crates/airt-protocol`](crates/airt-protocol) | the messages between `airtd` and its clients |
 | [`crates/airt-wasm`](crates/airt-wasm) | `airt-engine` as a WebAssembly module for the browser chat page |
-| [`crates/airt-sandbox`](crates/airt-sandbox) | per-session capabilities (a domain allowlist with SSRF checks) and an audit log; it builds a hardened headless-Chromium command line, which `airtd` does not launch yet |
+| [`crates/airt-sandbox`](crates/airt-sandbox) | per-session capabilities (a domain allowlist with SSRF checks), an audit log, and one-shot headless-Chromium fetches through a checking egress proxy (allowed names on port 443, public addresses only, redirects and sub-resources included); no OS confinement around the browser. `airtd` returns the launch plan only and does not launch it |
 | [`crates/airt-compute`](crates/airt-compute) | a `wgpu` compute engine (Metal, Vulkan), used for `airt-cli gpu-check`; models run on the CPU engine |
 | [`os-image`](os-image) | the image builder, model fetcher, boot test, and the two browser pages (`web`, `web-direct`) |
 

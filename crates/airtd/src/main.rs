@@ -151,6 +151,8 @@ struct RuntimeState {
     kv_ram_bytes: Option<usize>,
     swap_path: PathBuf,
     audit: AuditLog,
+    /// Where browser profiles would go: `browser/` in the daemon's private runtime directory.
+    browser_dir: PathBuf,
     /// The simulated device (`AIRT_DEVICE`, or the `device` request), also in `llm.sim`.
     sim: Option<Sim>,
     /// `AIRT_DEVICE_THREADS`: the simulated device's threads (default: all its cores).
@@ -685,11 +687,11 @@ impl RuntimeState {
                 };
                 match sess.policy.check_browser_url(&url) {
                     Ok(host) => {
+                        // The launch plan only: nothing is started here.
                         let spec = HardenedBrowserSpec {
-                            chromium_bin: PathBuf::from("/usr/bin/chromium"),
-                            session_profile_dir: PathBuf::from(format!(
-                                "/tmp/airt-browser-{session_id}"
-                            )),
+                            chromium_bin: HardenedBrowserSpec::detect_binary()
+                                .unwrap_or_else(|| PathBuf::from("/usr/bin/chromium")),
+                            session_profile_dir: self.browser_dir.join(format!("session-{session_id}")),
                             max_memory_mb: 512,
                             egress_proxy: None,
                         };
@@ -1134,6 +1136,7 @@ fn main() {
         kv_ram_bytes,
         swap_path: swap_path.clone(),
         audit: AuditLog::new(audit_path),
+        browser_dir: runtime_dir.join("browser"),
         sim,
         sim_threads,
         limits,
@@ -1217,6 +1220,7 @@ mod tests {
             kv_ram_bytes: None,
             swap_path,
             audit: AuditLog::new(dir.join("audit.jsonl")),
+            browser_dir: dir.join("browser"),
             sim: None,
             sim_threads: None,
             limits: Limits::default(),
@@ -1318,6 +1322,28 @@ mod tests {
         assert_eq!(s.sessions[&fork].owner, 0);
         assert!(matches!(s.handle(me(), Request::CloseSession { session_id: id }, &mut |_| true), Response::SessionClosed { .. }));
         assert_consistent(&s);
+    }
+
+    #[test]
+    fn browser_navigate_returns_a_plan_in_the_runtime_directory() {
+        let mut s = state("navigate");
+        let id = match s.handle(me(), Request::CreateSession { model: "m".into(), system_tokens: vec![] }, &mut |_| true) {
+            Response::SessionCreated { session_id, .. } => session_id,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(s.handle(me(), Request::GrantBrowserDomains { session_id: id, domains: vec!["docs.rs".into()] }, &mut |_| true), Response::CapabilityGranted { .. }));
+        match s.handle(me(), Request::BrowserNavigate { session_id: id, url: "https://docs.rs/".into() }, &mut |_| true) {
+            Response::BrowserNavigated { host, sandbox_mode, chromium_flags, .. } => {
+                assert_eq!(host, "docs.rs");
+                assert!(sandbox_mode.contains("no network egress"), "{sandbox_mode}");
+                let dir = format!("--user-data-dir={}", s.browser_dir.join(format!("session-{id}")).display());
+                assert!(chromium_flags.contains(&dir), "{chromium_flags:?}");
+                assert!(!chromium_flags.iter().any(|f| f.contains("/tmp/airt-browser")));
+            }
+            other => panic!("{other:?}"),
+        }
+        // A plan only: nothing was made.
+        assert!(!s.browser_dir.exists());
     }
 
     #[test]

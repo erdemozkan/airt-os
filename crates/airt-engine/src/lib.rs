@@ -38,7 +38,7 @@ pub mod tokenizer;
 pub mod weights;
 pub mod work;
 
-pub use infer::{Engine, KvStore, VecKv};
+pub use infer::{Engine, ForwardError, KvStore, VecKv};
 pub use sample::{Sampler, Sampling};
 pub use model::{Model, ModelError};
 pub use quant::Kernel;

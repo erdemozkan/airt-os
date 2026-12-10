@@ -272,6 +272,7 @@ impl Parser<'_> {
                 self.enter()?;
                 self.i += 1;
                 let mut o: Vec<(String, Json)> = Vec::new();
+                let mut index: Option<std::collections::HashMap<String, usize>> = None;
                 self.ws();
                 if self.s.get(self.i) == Some(&b'}') {
                     self.i += 1;
@@ -289,9 +290,23 @@ impl Parser<'_> {
                         self.i += 1;
                         self.ws();
                         let v = self.value()?;
-                        match o.iter_mut().find(|(x, _)| *x == k) {
-                            Some(slot) => slot.1 = v,
-                            None => o.push((k, v)),
+                        // A repeated key keeps its first place and takes the
+                        // last value. Past a few keys they are found by hash.
+                        let at = match &index {
+                            Some(ix) => ix.get(&k).copied(),
+                            None => o.iter().position(|(x, _)| *x == k),
+                        };
+                        match at {
+                            Some(i) => o[i].1 = v,
+                            None => {
+                                if let Some(ix) = &mut index {
+                                    ix.insert(k.clone(), o.len());
+                                }
+                                o.push((k, v));
+                                if index.is_none() && o.len() >= 16 {
+                                    index = Some(o.iter().enumerate().map(|(i, (x, _))| (x.clone(), i)).collect());
+                                }
+                            }
                         }
                         self.ws();
                         match self.s.get(self.i) {
@@ -486,6 +501,24 @@ mod tests {
         assert_eq!(keys, ["z", "a", "m"]);
         assert_eq!(v.get("a"), Some(&Json::Number(4.0)));
         assert_eq!(v.get("q"), None);
+    }
+
+    #[test]
+    fn many_keys_parse_in_linear_time_and_repeats_keep_their_place() {
+        let n = 200_000;
+        let mut src = String::from("{");
+        for i in 0..n {
+            src.push_str(&format!("\"k{i}\": {i},"));
+        }
+        src.push_str("\"k3\": -1, \"k100000\": -2}");
+        let t = std::time::Instant::now();
+        let v = Json::parse(&src).unwrap();
+        assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
+        let o = v.as_object().unwrap();
+        assert_eq!(o.len(), n);
+        assert_eq!(o[3], ("k3".to_string(), Json::Number(-1.0)));
+        assert_eq!(o[100_000], ("k100000".to_string(), Json::Number(-2.0)));
+        assert_eq!(o[n - 1].0, format!("k{}", n - 1));
     }
 
     #[test]

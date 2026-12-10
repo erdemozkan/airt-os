@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -23,6 +23,8 @@ pub enum KvError {
     BlockNotFound(BlockId),
     #[error("all RAM blocks are pinned; cannot evict")]
     OutOfRam,
+    #[error("the swap file is full ({0} bytes; AIRT_MAX_SWAP_BYTES sets the limit)")]
+    SwapFull(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +44,10 @@ pub struct BlockMeta {
     /// Optional prefix hash if this block is full & immutable (eligible for radix sharing).
     pub prefix_hash: Option<u64>,
     pub token_count: usize,
+    /// For a registered prefix block: the block before it in the chain that registered it
+    /// (None for a chain's first block) and its tokens. A lookup must match both.
+    pub prefix_parent: Option<BlockId>,
+    pub prefix_tokens: Option<Box<[TokenId]>>,
 }
 
 #[derive(Debug, Clone)]
@@ -123,8 +129,10 @@ pub struct PagedKvPool {
     blocks: HashMap<BlockId, BlockMeta>,
     /// Content-addressed prefix table: `prefix_hash -> BlockId`.
     prefix_index: HashMap<u64, BlockId>,
-    /// Backing NVMe/SSD swap file.
+    /// Backing NVMe/SSD swap file (already unlinked: it lives only as this open handle).
     swap_file: File,
+    /// Most bytes the swap file may grow to (`set_swap_limit`).
+    max_swap_bytes: u64,
     next_swap_offset: u64,
     free_swap_offsets: Vec<u64>,
     /// Telemetry counters.
@@ -136,17 +144,7 @@ pub struct PagedKvPool {
 
 impl PagedKvPool {
     pub fn new(cfg: KvConfig) -> Result<Self, KvError> {
-        if let Some(parent) = cfg.swap_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let swap_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(true)
-            .open(&cfg.swap_path)?;
+        let swap_file = open_swap(&cfg.swap_path)?;
 
         let n = cfg.max_ram_blocks;
         Ok(Self {
@@ -164,6 +162,7 @@ impl PagedKvPool {
             blocks: HashMap::new(),
             prefix_index: HashMap::new(),
             swap_file,
+            max_swap_bytes: u64::MAX,
             next_swap_offset: 0,
             free_swap_offsets: Vec::new(),
             prefix_cache_hits: 0,
@@ -302,6 +301,18 @@ impl PagedKvPool {
         (unsafe { buf.as_mut_ptr().add(off) }, stride)
     }
 
+    /// Let the swap file grow to at most `bytes`; an eviction beyond that fails with `SwapFull`.
+    pub fn set_swap_limit(&mut self, bytes: u64) {
+        self.max_swap_bytes = bytes;
+    }
+
+    /// Unpin every block (after a request that failed half way).
+    pub fn unpin_all(&mut self) {
+        for meta in self.blocks.values_mut() {
+            meta.pinned = false;
+        }
+    }
+
     pub fn config(&self) -> &KvConfig {
         &self.cfg
     }
@@ -359,28 +370,40 @@ impl PagedKvPool {
                 tier: BlockTier::Ram(slot),
                 prefix_hash: None,
                 token_count: 0,
+                prefix_parent: None,
+                prefix_tokens: None,
             },
         );
         self.ram_lru.push_back(id);
         Ok(id)
     }
 
-    /// Look up an existing immutable prefix block, incrementing its ref_count on hit.
-    pub fn lookup_or_reuse_prefix(&mut self, prefix_hash: u64) -> Option<BlockId> {
+    /// Look up an existing immutable prefix block, incrementing its ref_count on hit. The hash
+    /// only finds the candidate: it is a hit only if the block was registered after the same
+    /// `parent` block (None: a chain's first block) with the same `tokens`.
+    pub fn lookup_or_reuse_prefix(&mut self, prefix_hash: u64, parent: Option<BlockId>, tokens: &[TokenId]) -> Option<BlockId> {
         let id = *self.prefix_index.get(&prefix_hash)?;
-        if let Some(meta) = self.blocks.get_mut(&id) {
-            meta.ref_count += 1;
-            self.prefix_cache_hits += 1;
-            return Some(id);
+        let meta = self.blocks.get_mut(&id)?;
+        if meta.prefix_parent != parent || meta.prefix_tokens.as_deref() != Some(tokens) {
+            return None;
         }
-        None
+        meta.ref_count += 1;
+        self.prefix_cache_hits += 1;
+        Some(id)
     }
 
-    /// Register a filled block in the content-addressed prefix index for sharing.
-    pub fn register_prefix(&mut self, id: BlockId, prefix_hash: u64, token_count: usize) -> Result<(), KvError> {
+    /// Register a filled block in the content-addressed prefix index for sharing: it holds
+    /// `tokens` and follows `parent` in its chain (None for a chain's first block). A hash that
+    /// is already registered keeps its block.
+    pub fn register_prefix(&mut self, id: BlockId, prefix_hash: u64, parent: Option<BlockId>, tokens: &[TokenId]) -> Result<(), KvError> {
+        if self.prefix_index.contains_key(&prefix_hash) {
+            return Ok(());
+        }
         let meta = self.blocks.get_mut(&id).ok_or(KvError::BlockNotFound(id))?;
         meta.prefix_hash = Some(prefix_hash);
-        meta.token_count = token_count;
+        meta.token_count = tokens.len();
+        meta.prefix_parent = parent;
+        meta.prefix_tokens = Some(tokens.into());
         self.prefix_index.insert(prefix_hash, id);
         Ok(())
     }
@@ -448,7 +471,11 @@ impl PagedKvPool {
             BlockTier::Ssd(offset) => {
                 let slot = self.acquire_ram_slot(place, evict_to_place)?;
                 let mut buf = vec![0u8; self.cfg.block_bytes];
-                self.swap_file.read_exact_at(&mut buf, offset)?;
+                if let Err(e) = self.swap_file.read_exact_at(&mut buf, offset) {
+                    // The block stays in the swap file; the slot goes back.
+                    self.free_slot(slot);
+                    return Err(e.into());
+                }
                 self.scatter(slot, &buf);
                 self.free_swap_offsets.push(offset);
 
@@ -488,8 +515,11 @@ impl PagedKvPool {
             return Ok(false);
         }
 
-        let offset = self.alloc_swap_offset();
-        self.swap_file.write_all_at(&self.gather(slot), offset)?;
+        let offset = self.alloc_swap_offset()?;
+        if let Err(e) = self.swap_file.write_all_at(&self.gather(slot), offset) {
+            self.free_swap_offsets.push(offset);
+            return Err(e.into());
+        }
         self.free_slot(slot);
         self.ram_lru.retain(|&bid| bid != id);
 
@@ -680,20 +710,54 @@ impl PagedKvPool {
         }
     }
 
-    fn alloc_swap_offset(&mut self) -> u64 {
+    fn alloc_swap_offset(&mut self) -> Result<u64, KvError> {
         if let Some(off) = self.free_swap_offsets.pop() {
-            off
-        } else {
-            let off = self.next_swap_offset;
-            self.next_swap_offset += self.cfg.block_bytes as u64;
-            off
+            return Ok(off);
         }
+        let off = self.next_swap_offset;
+        let end = off.saturating_add(self.cfg.block_bytes as u64);
+        if end > self.max_swap_bytes {
+            return Err(KvError::SwapFull(self.max_swap_bytes));
+        }
+        self.next_swap_offset = end;
+        Ok(off)
     }
 
     fn touch_lru(&mut self, id: BlockId) {
+        if self.ram_lru.back() == Some(&id) {
+            return;
+        }
         self.ram_lru.retain(|&bid| bid != id);
         self.ram_lru.push_back(id);
     }
+}
+
+/// Open a new swap file at `path` for reading and writing, mode 0600, without following a
+/// symlink, and unlink it at once: its bytes then live only as long as the open handle. A
+/// regular file of this user already at `path` (left by a crash) is replaced; anything else
+/// there is an error.
+fn open_swap(path: &Path) -> Result<File, KvError> {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let open = || OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path);
+    let file = match open() {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(path)?;
+            // SAFETY: geteuid has no preconditions.
+            if !meta.file_type().is_file() || meta.uid() != unsafe { libc::geteuid() } {
+                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} exists and is not a swap file of this user", path.display())).into());
+            }
+            std::fs::remove_file(path)?;
+            open()?
+        }
+        other => other?,
+    };
+    std::fs::remove_file(path)?;
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -737,10 +801,10 @@ mod tests {
 
         let b1 = pool.alloc_block(Some(&[1u8; 64])).unwrap();
         let ph = PagedKvPool::hash_prefix(0, &[10, 20, 30, 40]);
-        pool.register_prefix(b1, ph, 4).unwrap();
+        pool.register_prefix(b1, ph, None, &[10, 20, 30, 40]).unwrap();
 
         // Second session with identical prefix hits the cache (ref_count = 2).
-        let reused = pool.lookup_or_reuse_prefix(ph).unwrap();
+        let reused = pool.lookup_or_reuse_prefix(ph, None, &[10, 20, 30, 40]).unwrap();
         assert_eq!(reused, b1);
         assert_eq!(pool.block_meta(b1).unwrap().ref_count, 2);
 
@@ -839,8 +903,8 @@ mod tests {
         assert_eq!(pool.ram_slot_of(copy), Some(5));
         // A shared prefix: the second session continues right after it while the slot is free.
         let prefix = pool.alloc_block(Some(&pattern(1))).unwrap();
-        pool.register_prefix(prefix, 77, 4).unwrap();
-        let reused = pool.lookup_or_reuse_prefix(77).unwrap();
+        pool.register_prefix(prefix, 77, None, &[1, 2, 3, 4]).unwrap();
+        let reused = pool.lookup_or_reuse_prefix(77, None, &[1, 2, 3, 4]).unwrap();
         assert_eq!(reused, prefix);
         let after_prefix = pool.alloc_block_after(Some(reused), None).unwrap();
         assert_eq!(pool.ram_slot_of(after_prefix).unwrap(), pool.ram_slot_of(prefix).unwrap() + 1);
@@ -912,7 +976,10 @@ mod tests {
         // Through the swap file and back (to another slot): the same bytes, no pad.
         pool.evict_block_to_ssd(b).unwrap();
         let BlockTier::Ssd(off) = pool.block_meta(b).unwrap().tier else { panic!("b is not in the swap file") };
-        let file = std::fs::read(pool.swap_path()).unwrap();
+        // The swap file has no name any more: read it through the pool's handle.
+        assert!(!pool.swap_path().exists());
+        let mut file = vec![0u8; pool.swap_file.metadata().unwrap().len() as usize];
+        pool.swap_file.read_exact_at(&mut file, 0).unwrap();
         assert_eq!(file.len(), 1000);
         assert_eq!(&file[off as usize..off as usize + 1000], &pattern(2)[..]);
         assert_eq!(pool.read_block(b).unwrap(), pattern(2));
@@ -1023,12 +1090,12 @@ mod tests {
         // a's first block is a shared prefix that b reuses; c then reuses it too while b's next slot is b's.
         let mut pool = shaped_pool("lru_busy", 12, 4, false);
         let a = chain(&mut pool, 3, 0);
-        pool.register_prefix(a[0], 7, 4).unwrap();
+        pool.register_prefix(a[0], 7, None, &[7; 4]).unwrap();
         let _b = chain(&mut pool, 4, 10);
         let _x = chain(&mut pool, 3, 20);
         assert_eq!(pool.free_slots(), 2);
         // c: the shared block (slot 0), then 3 blocks; slot 1 holds a[1], which is in use and not the oldest block.
-        let shared = pool.lookup_or_reuse_prefix(7).unwrap();
+        let shared = pool.lookup_or_reuse_prefix(7, None, &[7; 4]).unwrap();
         pool.ensure_in_ram_at(shared, Place::ChainStart, true).unwrap();
         pool.set_pinned(shared, true);
         pool.ensure_in_ram(a[1]).unwrap();
@@ -1085,10 +1152,10 @@ mod tests {
     fn a_shared_prefix_is_reused_while_its_neighbours_are_evicted() {
         let mut pool = shaped_pool("lru_prefix", 8, 4, false);
         let a = chain(&mut pool, 3, 0);
-        pool.register_prefix(a[0], 501, 4).unwrap();
+        pool.register_prefix(a[0], 501, None, &[5, 0, 1, 0]).unwrap();
         let _b = chain(&mut pool, 4, 10);
         // A new session reuses a's first block; its own blocks follow it while a's others go to the swap file.
-        let shared = pool.lookup_or_reuse_prefix(501).unwrap();
+        let shared = pool.lookup_or_reuse_prefix(501, None, &[5, 0, 1, 0]).unwrap();
         assert_eq!(shared, a[0]);
         pool.ensure_in_ram_at(shared, Place::ChainStart, true).unwrap();
         pool.set_pinned(shared, true);
@@ -1106,6 +1173,83 @@ mod tests {
         let private = pool.ensure_writable_after(shared, None).unwrap();
         assert_ne!(private, shared);
         assert_eq!(pool.read_block(private).unwrap(), pattern(0));
+    }
+
+    #[test]
+    fn a_prefix_hit_needs_the_same_tokens_and_parent_and_a_mismatch_keeps_the_block() {
+        let mut pool = test_pool("prefix_exact", 8);
+        let a = pool.alloc_block(None).unwrap();
+        let b = pool.alloc_block(None).unwrap();
+        let h = PagedKvPool::hash_prefix(0, &[1, 2, 3, 4]);
+        pool.register_prefix(a, h, None, &[1, 2, 3, 4]).unwrap();
+        // The same hash with other tokens, or after another block: a miss, nothing counted.
+        assert_eq!(pool.lookup_or_reuse_prefix(h, None, &[9, 9, 9, 9]), None);
+        assert_eq!(pool.lookup_or_reuse_prefix(h, Some(b), &[1, 2, 3, 4]), None);
+        assert_eq!((pool.block_meta(a).unwrap().ref_count, pool.prefix_cache_hits), (1, 0));
+        // Registering another block under the hash does not replace the first.
+        pool.register_prefix(b, h, None, &[9, 9, 9, 9]).unwrap();
+        assert_eq!(pool.lookup_or_reuse_prefix(h, None, &[9, 9, 9, 9]), None);
+        assert_eq!(pool.lookup_or_reuse_prefix(h, None, &[1, 2, 3, 4]), Some(a));
+        // A second block chained after a.
+        let c = pool.alloc_block(None).unwrap();
+        let h2 = PagedKvPool::hash_prefix(h, &[5, 6, 7, 8]);
+        pool.register_prefix(c, h2, Some(a), &[5, 6, 7, 8]).unwrap();
+        assert_eq!(pool.lookup_or_reuse_prefix(h2, Some(b), &[5, 6, 7, 8]), None);
+        assert_eq!(pool.lookup_or_reuse_prefix(h2, Some(a), &[5, 6, 7, 8]), Some(c));
+    }
+
+    #[test]
+    fn the_swap_file_is_private_unlinked_and_never_follows_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("airt_kv_swapfile_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kv.swap");
+        let cfg = |p: &Path| KvConfig { tokens_per_block: 4, block_bytes: 64, max_ram_blocks: 1, swap_path: p.to_path_buf() };
+        // A file left at the path by an earlier run is replaced.
+        std::fs::write(&path, b"old").unwrap();
+        let mut pool = PagedKvPool::new(cfg(&path)).unwrap();
+        assert!(!path.exists(), "the swap file keeps a name");
+        assert_eq!(pool.swap_file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let a = pool.alloc_block(Some(&[7; 64])).unwrap();
+        pool.alloc_block(None).unwrap();
+        assert_eq!(pool.read_block(a).unwrap(), &[7; 64]);
+        // A symlink at the path is refused, and its target is left alone.
+        let target = dir.join("target");
+        std::fs::write(&target, b"keep").unwrap();
+        let link = dir.join("link.swap");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(PagedKvPool::new(cfg(&link)).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_swap_file_stops_at_its_limit() {
+        let mut pool = test_pool("swap_limit", 1);
+        pool.set_swap_limit(128);
+        pool.alloc_block(None).unwrap();
+        pool.alloc_block(None).unwrap();
+        pool.alloc_block(None).unwrap();
+        // Two blocks of 64 bytes fill the swap file: the third eviction fails.
+        assert!(matches!(pool.alloc_block(None), Err(KvError::SwapFull(128))));
+        assert_eq!(pool.stats().ssd_blocks_swapped, 2);
+        assert_eq!(pool.free_slots(), 0);
+    }
+
+    #[test]
+    fn a_failed_reload_gives_the_ram_slot_back() {
+        let mut pool = test_pool("reload_fail", 2);
+        let a = pool.alloc_block(Some(&[1; 64])).unwrap();
+        pool.evict_block_to_ssd(a).unwrap();
+        assert_eq!(pool.free_slots(), 2);
+        // An empty swap file in its place: the read fails.
+        let empty = std::env::temp_dir().join(format!("airt_kv_test_reload_fail_empty_{}", std::process::id()));
+        pool.swap_file = open_swap(&empty).unwrap();
+        assert!(pool.ensure_in_ram(a).is_err());
+        assert_eq!(pool.free_slots(), 2);
+        assert!(matches!(pool.block_meta(a).unwrap().tier, BlockTier::Ssd(_)));
+        assert!(pool.superblocks.iter().all(Option::is_none));
     }
 
     #[test]

@@ -78,7 +78,7 @@ fn tokenizer_matches_llamacpp_on_the_gate_text() {
 fn float_kernel_matches_llamacpp() {
     let Some(mut model) = model() else { return };
     let (tokens, rows) = reference(BATCHED);
-    model.kernel = Kernel::Float;
+    model.set_kernel(Kernel::Float).unwrap();
     check(FLOAT_GATE, "float vs llama.cpp (batched)", &rows, &quality::score_tokens_with(&model, &tokens, quality::DEFAULT_K, TEST_THREADS));
 }
 
@@ -89,7 +89,7 @@ fn integer_kernels_pass_the_gate() {
     let (_, one_token) = reference(ONE_TOKEN);
     let mut tested = 0;
     for kernel in Kernel::ALL.into_iter().filter(|&k| k != Kernel::Float && k.available()) {
-        model.kernel = kernel;
+        model.set_kernel(kernel).unwrap();
         let rows = quality::score_tokens_with(&model, &tokens, quality::DEFAULT_K, TEST_THREADS);
         check(INTEGER_GATE, &format!("{kernel} vs llama.cpp (batched, float)"), &batched, &rows);
         check(INTEGER_GATE, &format!("{kernel} vs llama.cpp (one token, 8-bit inputs)"), &one_token, &rows);
@@ -109,10 +109,10 @@ fn check_format(file: &str, reference_text: &str, float_gate: Gate) {
     let mut model = Model::open(&path).expect("the test model loads");
     let (tokens, rows) = reference(reference_text);
     let tokens = &tokens[..rows.len() + 1];
-    model.kernel = Kernel::Float;
+    model.set_kernel(Kernel::Float).unwrap();
     check(float_gate, &format!("{file}: float vs llama.cpp (batched)"), &rows, &quality::score_tokens_with(&model, tokens, 16, TEST_THREADS));
     for kernel in Kernel::ALL.into_iter().filter(|&k| k != Kernel::Float && k.available()) {
-        model.kernel = kernel;
+        model.set_kernel(kernel).unwrap();
         check(FORMAT_GATE, &format!("{file}: {kernel} vs llama.cpp (batched)"), &rows, &quality::score_tokens_with(&model, tokens, 16, TEST_THREADS));
     }
 }
@@ -150,7 +150,7 @@ fn thread_count_does_not_change_the_logits() {
         let mut kv = VecKv::new(&model);
         let mut all = Vec::new();
         for (pos, &t) in tokens[..48].iter().enumerate() {
-            engine.forward(&model, &mut kv, t, pos, true);
+            engine.forward(&model, &mut kv, t, pos, true).expect("forward pass");
             all.extend(engine.logits.iter().map(|v| v.to_bits()));
         }
         all
@@ -185,12 +185,12 @@ fn a_batch_matches_one_token_at_a_time() {
     let tokens = &tokens[..40];
     let v = model.cfg.n_vocab;
     for kernel in Kernel::ALL.into_iter().filter(|k| k.available()) {
-        model.kernel = kernel;
+        model.set_kernel(kernel).unwrap();
         let mut one = Engine::with_threads(&model, TEST_THREADS);
         let mut kv1 = VecKv::new(&model);
         let mut want = Vec::new();
         for (pos, &t) in tokens.iter().enumerate() {
-            one.forward(&model, &mut kv1, t, pos, true);
+            one.forward(&model, &mut kv1, t, pos, true).expect("forward pass");
             want.extend_from_slice(&one.logits);
         }
         // A prompt in batches of uneven size (whole tiles of four inputs and
@@ -200,7 +200,7 @@ fn a_batch_matches_one_token_at_a_time() {
         let mut got = Vec::new();
         let mut pos = 0;
         for len in [1, 5, 6, 9, 19] {
-            batch.forward_batch(&model, &mut kv2, &tokens[pos..pos + len], pos, Logits::All);
+            batch.forward_batch(&model, &mut kv2, &tokens[pos..pos + len], pos, Logits::All).expect("forward pass");
             got.extend_from_slice(&batch.logits_all);
             pos += len;
         }
@@ -214,5 +214,27 @@ fn a_batch_matches_one_token_at_a_time() {
             assert!(differ == 0, "{kernel}: {differ} of {} logits differ between the batch and one token at a time", got.len());
         }
         assert_eq!(batch.logits, want[(tokens.len() - 1) * v..], "{kernel}");
+    }
+}
+
+/// A token outside the vocabulary, or positions past the context, are an
+/// error before anything runs; a kernel the CPU lacks cannot be chosen.
+#[test]
+fn bad_tokens_positions_and_kernels_are_errors() {
+    let Some(mut model) = model() else { return };
+    let (v, ctx) = (model.cfg.n_vocab, model.cfg.n_ctx);
+    let mut engine = Engine::with_threads(&model, TEST_THREADS);
+    let mut kv = VecKv::new(&model);
+    assert!(engine.forward(&model, &mut kv, v as u32, 0, true).is_err());
+    assert!(engine.forward_batch(&model, &mut kv, &[1, u32::MAX, 2], 0, Logits::Last).is_err());
+    assert!(engine.forward(&model, &mut kv, 1, ctx, true).is_err());
+    assert!(engine.forward_batch(&model, &mut kv, &[1, 2], ctx - 1, Logits::Last).is_err());
+    assert!(engine.forward_batch(&model, &mut kv, &[1], usize::MAX, Logits::Last).is_err());
+    assert!(engine.forward_batch(&model, &mut kv, &[], 0, Logits::Last).is_ok());
+    assert!(engine.forward(&model, &mut kv, 1, 0, true).is_ok());
+    for k in Kernel::ALL {
+        let before = model.kernel();
+        assert_eq!(model.set_kernel(k).is_ok(), k.available(), "{k}");
+        assert_eq!(model.kernel(), if k.available() { k } else { before });
     }
 }

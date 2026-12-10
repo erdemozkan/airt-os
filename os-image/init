@@ -43,8 +43,12 @@ fi
 
 # Start the AI Runtime Daemon (airtd)
 export AIRT_SOCKET=/run/airtd.sock
+# The image has no disk: /tmp is tmpfs, so cache blocks evicted to this "swap" file
+# stay in memory (airtd says so when it starts). It only lets sessions outgrow
+# AIRT_RAM_BLOCKS; it frees no memory.
 export AIRT_SWAP=/tmp/airtd_kv.swap
 export AIRT_RAM_BLOCKS=128
+echo "[init] Swap   : none (no disk); evicted cache blocks stay in memory"
 
 # The device airtd reports each chat's speed for (airt-cli device): AIRT_DEVICE
 # from this script's environment (the browser terminal sets it), or
@@ -100,7 +104,7 @@ else
     echo "  airt-cli create qwen3-4b 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16"
     echo "  airt-cli fork 1"
     echo "  airt-cli evict 1"
-    echo "  airt-cli load /path/to/model.gguf    (no model is packed into this image)"
+    echo "  airt-cli load model.gguf    (a file in /models; no model is packed into this image)"
 fi
 echo ""
 

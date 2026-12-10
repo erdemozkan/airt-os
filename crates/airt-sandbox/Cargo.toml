@@ -7,3 +7,5 @@ edition.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# O_NOFOLLOW for the audit log, and kill(2) for the browser's process group.
+libc = "0.2"

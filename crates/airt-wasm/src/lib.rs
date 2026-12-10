@@ -36,13 +36,19 @@ use airt_engine::{Engine, Kernel, KvStore, Model, Sampler, Tokenizer};
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
 
-/// A key/value cache laid out as the engine's `VecKv` (layer-major: one buffer per layer, its
-/// positions one after another, each a slot in the model's cache format), grown before each
-/// forward pass with fallible reservations, so that a conversation too long for the module's
-/// memory (4 GiB at most in wasm32) ends with an error instead of an abort.
+/// Positions per cache chunk. A power of two, so finding a slot is a shift and a mask.
+const KV_CHUNK: usize = 256;
+
+/// A key/value cache in the engine's layer-major order (each layer's positions one after
+/// another, each a slot in the model's cache format), held in chunks of `KV_CHUNK` positions.
+/// The cache grows one chunk per layer at a time with fallible allocations, so a conversation
+/// too long for the module's memory (4 GiB at most in wasm32) ends with an error instead of an
+/// abort. Chunks are never moved or copied and all have one size, so the memory fills up
+/// evenly instead of with the holes that growing one buffer per layer leaves behind.
 struct FlatKv {
     slot_bytes: usize,
-    layers: Vec<Vec<u8>>,
+    /// Per layer, its chunks in position order.
+    layers: Vec<Vec<Vec<u8>>>,
 }
 
 impl FlatKv {
@@ -53,41 +59,39 @@ impl FlatKv {
 
     /// Room for positions `0..=pos`.
     fn reserve_through(&mut self, pos: usize) -> Result<(), String> {
-        let need = (pos + 1) * self.slot_bytes;
-        let total = need * self.layers.len();
-        for buf in &mut self.layers {
-            if need > buf.len() {
-                let more = need - buf.len();
-                // Doubling first (few copies), then just enough when doubling does not fit.
-                if buf.try_reserve(more).is_err() {
-                    buf.try_reserve_exact(more).map_err(|_| format!("out of memory for the cache at {} tokens ({} MiB)", pos + 1, total >> 20))?;
-                }
-                buf.resize(need, 0);
+        let chunks = pos / KV_CHUNK + 1;
+        let chunk_bytes = KV_CHUNK * self.slot_bytes;
+        let n_layer = self.layers.len();
+        for layer in &mut self.layers {
+            while layer.len() < chunks {
+                let mut c = Vec::new();
+                c.try_reserve_exact(chunk_bytes).map_err(|_| {
+                    let total = chunks * chunk_bytes * n_layer;
+                    format!("out of memory for the cache at {} tokens ({} MiB)", pos + 1, total >> 20)
+                })?;
+                c.resize(chunk_bytes, 0);
+                layer.push(c);
             }
         }
         Ok(())
     }
 
     fn range(&self, pos: usize) -> std::ops::Range<usize> {
-        let start = pos * self.slot_bytes;
+        let start = (pos % KV_CHUNK) * self.slot_bytes;
         start..start + self.slot_bytes
     }
 
-    /// Forget every position (the memory is kept).
-    fn clear(&mut self) {
-        for buf in &mut self.layers {
-            buf.clear();
-        }
-    }
+    /// Forget every position. The chunks are kept and written again by the next conversation.
+    fn clear(&mut self) {}
 }
 
 impl KvStore for FlatKv {
     fn slot(&self, layer: usize, pos: usize) -> &[u8] {
-        &self.layers[layer][self.range(pos)]
+        &self.layers[layer][pos / KV_CHUNK][self.range(pos)]
     }
     fn slot_mut(&mut self, layer: usize, pos: usize) -> &mut [u8] {
         let r = self.range(pos);
-        &mut self.layers[layer][r]
+        &mut self.layers[layer][pos / KV_CHUNK][r]
     }
 }
 
@@ -264,7 +268,7 @@ pub extern "C" fn airt_info() -> i32 {
         let id = |v: Option<u32>| v.map_or("null".to_string(), |v| v.to_string());
         field("name", string(&c.name));
         field("arch", string(&c.arch));
-        field("kernel", string(s.model.kernel.name()));
+        field("kernel", string(s.model.kernel().name()));
         field("n_layer", c.n_layer.to_string());
         field("n_embd", c.n_embd.to_string());
         field("n_head", c.n_head.to_string());
@@ -295,7 +299,7 @@ pub unsafe extern "C" fn airt_set_kernel(ptr: *const u8, len: usize) -> i32 {
         let name = name?;
         match Kernel::parse(name) {
             Some(k) if k.available() => {
-                s.model.kernel = k;
+                s.model.set_kernel(k).map_err(|e| e.to_string())?;
                 Ok(0)
             }
             _ => Err(format!("kernel `{name}` is not available in this module")),
@@ -384,7 +388,7 @@ pub extern "C" fn airt_forward(id: u32, want_logits: i32) -> i32 {
             return Err(format!("the context is full ({} tokens)", s.model.cfg.n_ctx));
         }
         s.kv.reserve_through(pos)?;
-        s.engine.forward(&s.model, &mut s.kv, id, pos, want_logits != 0);
+        s.engine.forward(&s.model, &mut s.kv, id, pos, want_logits != 0).map_err(|e| e.to_string())?;
         s.history.push(id);
         s.have_logits = want_logits != 0;
         Ok(s.history.len() as i32)
@@ -505,12 +509,22 @@ mod tests {
     fn the_cache_grows_to_the_position_asked_for() {
         let mut kv = FlatKv { slot_bytes: 16, layers: vec![Vec::new(); 2] };
         kv.reserve_through(3).unwrap();
-        assert!(kv.layers.iter().all(|l| l.len() == 4 * 16));
+        assert!(kv.layers.iter().all(|l| l.len() == 1 && l[0].len() == KV_CHUNK * 16));
         kv.slot_mut(1, 3).fill(9);
         assert_eq!(kv.slot(1, 3), &[9; 16]);
         assert_eq!(kv.slot(0, 3), &[0; 16]);
         assert_eq!(kv.range(3), 48..64);
+        // The next chunk starts at KV_CHUNK; earlier chunks stay where they are.
+        let first = kv.layers[1][0].as_ptr();
+        kv.reserve_through(KV_CHUNK).unwrap();
+        assert!(kv.layers.iter().all(|l| l.len() == 2));
+        assert_eq!(kv.layers[1][0].as_ptr(), first);
+        kv.slot_mut(0, KV_CHUNK + 1).fill(5);
+        assert_eq!(kv.slot(0, KV_CHUNK + 1), &[5; 16]);
+        assert_eq!(kv.range(KV_CHUNK + 1), 16..32);
+        assert_eq!(kv.slot(1, 3), &[9; 16]);
         kv.clear();
-        assert!(kv.layers.iter().all(Vec::is_empty));
+        kv.reserve_through(0).unwrap();
+        assert!(kv.layers.iter().all(|l| l.len() == 2));
     }
 }

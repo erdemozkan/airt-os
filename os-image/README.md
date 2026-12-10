@@ -49,7 +49,7 @@ airt-cli fork 1                                  # branch it; chat --session <ne
 airt-cli chat --temp 0.7 --top-k 40 --seed 1 Tell me a story.   # sampled; the same seed gives the same text
 airt-cli chat --stop Five Count to ten.          # the reply ends before "Five"
 airt-cli chat --json '{"enum":["yes","no"]}' Is the sky blue?    # JSON that the JSON Schema accepts
-airt-cli load /path/to/other.gguf                # another model (close open sessions first)
+airt-cli load other.gguf                         # another model from the models directory (close open sessions first)
 airt-cli help
 ```
 

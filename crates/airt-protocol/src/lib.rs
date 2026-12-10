@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub type SessionId = u64;
@@ -13,6 +15,8 @@ pub enum ProtocolError {
     Json(#[from] serde_json::Error),
     #[error("connection closed")]
     Closed,
+    #[error("message longer than {0} bytes (AIRT_MAX_FRAME_BYTES)")]
+    TooLarge(usize),
 }
 
 /// Client -> Daemon IPC requests over Unix domain socket (`airtd.sock`).
@@ -58,7 +62,9 @@ pub enum Request {
     LoadModel {
         path: String,
     },
-    /// Text to the loaded model's token ids.
+    /// Text to the loaded model's token ids (a debugging call). Marker text such as
+    /// `<|im_end|>` becomes its control token here, as in a `raw` chat; ordinary chat text
+    /// never does.
     Tokenize {
         text: String,
     },
@@ -232,7 +238,8 @@ pub enum Response {
         generated_tokens: usize,
         /// Tokens in the session after this turn.
         total_tokens: usize,
-        /// "eos" (the model finished), "max_tokens" or "context".
+        /// "eos" (the model finished), "max_tokens", "context", "stop", "grammar", or
+        /// "cancelled" (the client stopped reading).
         stop: String,
         prefill_ms: u64,
         generate_ms: u64,
@@ -269,25 +276,104 @@ pub enum Response {
     },
 }
 
-/// Write a single newline-delimited JSON frame.
+/// Default largest frame `read_message` accepts (`AIRT_MAX_FRAME_BYTES` overrides it).
+pub const DEFAULT_MAX_FRAME_BYTES: usize = 4 << 20;
+
+/// The largest frame `read_message` accepts: `AIRT_MAX_FRAME_BYTES`, else 4 MiB.
+pub fn max_frame_bytes() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("AIRT_MAX_FRAME_BYTES").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(DEFAULT_MAX_FRAME_BYTES)
+    })
+}
+
+/// One message as a frame: its JSON and a newline.
+pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, ProtocolError> {
+    let mut frame = serde_json::to_vec(msg)?;
+    frame.push(b'\n');
+    Ok(frame)
+}
+
+/// Write a single newline-delimited JSON frame, in one write call.
 pub fn write_message<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> Result<(), ProtocolError> {
-    let json = serde_json::to_string(msg)?;
-    writer.write_all(json.as_bytes())?;
-    writer.write_all(b"\n")?;
+    writer.write_all(&encode_frame(msg)?)?;
     writer.flush()?;
     Ok(())
 }
 
-/// Read a single newline-delimited JSON frame.
+/// Read a single newline-delimited JSON frame of at most `max_frame_bytes()` bytes.
 pub fn read_message<R: Read, T: for<'de> Deserialize<'de>>(
     reader: &mut BufReader<R>,
 ) -> Result<T, ProtocolError> {
-    let mut line = String::new();
-    let n = reader.read_line(&mut line)?;
+    read_message_limited(reader, max_frame_bytes())
+}
+
+/// Read a single newline-delimited JSON frame of at most `limit` bytes (the newline included).
+/// A longer frame is an error, after reading at most `limit + 1` bytes of it.
+pub fn read_message_limited<R: Read, T: for<'de> Deserialize<'de>>(
+    reader: &mut BufReader<R>,
+    limit: usize,
+) -> Result<T, ProtocolError> {
+    let mut line = Vec::new();
+    let n = (&mut *reader).take(limit as u64 + 1).read_until(b'\n', &mut line)?;
     if n == 0 {
         return Err(ProtocolError::Closed);
     }
-    Ok(serde_json::from_str(&line)?)
+    if n > limit {
+        return Err(ProtocolError::TooLarge(limit));
+    }
+    Ok(serde_json::from_slice(&line)?)
+}
+
+/// The directory for the daemon's socket, swap file and audit log: `AIRT_RUNTIME_DIR`, else
+/// `$XDG_RUNTIME_DIR/airt`, else `/tmp/airt-<uid>`.
+pub fn runtime_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("AIRT_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(d);
+    }
+    if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(d).join("airt");
+    }
+    // SAFETY: geteuid has no preconditions.
+    PathBuf::from(format!("/tmp/airt-{}", unsafe { libc::geteuid() }))
+}
+
+/// Check that `dir` is a private directory: a real directory (not a symlink), owned by this
+/// process's user, with no permission bits for group or others.
+pub fn check_private_dir(dir: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!("{} is not a directory (a symlink is refused)", dir.display()));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if meta.uid() != uid {
+        return Err(format!("{} belongs to uid {}, not to this user (uid {uid})", dir.display(), meta.uid()));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(format!("{} is open to other users (mode {:o}); it must be 0700", dir.display(), meta.mode() & 0o777));
+    }
+    Ok(())
+}
+
+/// Create `dir` (and missing parents) with mode 0700 if it does not exist, then check it as
+/// `check_private_dir` does.
+pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(dir).is_err() {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    check_private_dir(dir)
+}
+
+/// The daemon's socket: `AIRT_SOCKET`, else `airtd.sock` in `runtime_dir()`, whose directory
+/// must then pass `check_private_dir`.
+pub fn socket_path() -> Result<PathBuf, String> {
+    if let Some(p) = std::env::var_os("AIRT_SOCKET").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(p));
+    }
+    let dir = runtime_dir();
+    check_private_dir(&dir)?;
+    Ok(dir.join("airtd.sock"))
 }
 
 #[cfg(test)]
@@ -335,6 +421,53 @@ mod tests {
         assert!(matches!(serde_json::from_str::<Request>(r#"{"op":"device","name":"pi5"}"#).unwrap(), Request::Device { name: Some(n) } if n == "pi5"));
         let none = Response::Device { current: None, presets: vec![] };
         assert_eq!(serde_json::to_string(&none).unwrap(), r#"{"status":"device","presets":[]}"#);
+    }
+
+    #[test]
+    fn frames_over_the_limit_are_refused_and_others_read() {
+        let ping = encode_frame(&Request::Ping).unwrap();
+        assert_eq!(ping, b"{\"op\":\"ping\"}\n");
+        // Exactly at the limit (newline included): read.
+        let mut r = BufReader::new(&ping[..]);
+        assert!(matches!(read_message_limited::<_, Request>(&mut r, ping.len()), Ok(Request::Ping)));
+        // One byte over: refused.
+        let mut r = BufReader::new(&ping[..]);
+        assert!(matches!(read_message_limited::<_, Request>(&mut r, ping.len() - 1), Err(ProtocolError::TooLarge(_))));
+        // Bytes without a newline stop at the limit instead of growing without end.
+        let endless = std::io::repeat(b'a');
+        let mut r = BufReader::new(endless);
+        assert!(matches!(read_message_limited::<_, Request>(&mut r, 1 << 16), Err(ProtocolError::TooLarge(_))));
+        // A frame at end of input without a newline still parses; then the input is closed.
+        let mut r = BufReader::new(&b"{\"op\":\"stats\"}"[..]);
+        assert!(matches!(read_message_limited::<_, Request>(&mut r, 100), Ok(Request::Stats)));
+        assert!(matches!(read_message_limited::<_, Request>(&mut r, 100), Err(ProtocolError::Closed)));
+        assert_eq!(max_frame_bytes(), DEFAULT_MAX_FRAME_BYTES);
+    }
+
+    #[test]
+    fn a_private_dir_must_be_ours_and_closed_to_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("airt-protocol-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("a/b");
+        ensure_private_dir(&dir).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(check_private_dir(&dir).unwrap_err().contains("open to other users"));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(check_private_dir(&link).unwrap_err().contains("symlink"));
+        assert!(ensure_private_dir(&link).is_err());
+        let file = base.join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(check_private_dir(&file).is_err());
+        // Owned by another user: /, owned by root, unless the tests run as root.
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(check_private_dir(Path::new("/")).is_err());
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

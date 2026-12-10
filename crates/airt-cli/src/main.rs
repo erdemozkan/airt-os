@@ -4,7 +4,8 @@ use std::os::unix::net::UnixStream;
 
 const USAGE: &str = "usage: airt-cli <command>
   ping | stats | gpu-check
-  load <model.gguf>                     load a model for CPU inference
+  load <model.gguf>                     load a model for CPU inference (from the daemon's
+                                        models directory, AIRT_MODELS_DIR)
   chat [options] <message...>           send a message, stream the reply
        --session N    continue session N (default: a new session)
        --system TEXT  system prompt for a new session
@@ -114,16 +115,19 @@ fn print_devices(current: Option<DeviceInfo>, presets: &[DeviceInfo]) {
 }
 
 fn main() {
-    let socket = std::env::var("AIRT_SOCKET").unwrap_or_else(|_| "/tmp/airtd.sock".into());
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     let req = match args.first().map(String::as_str) {
         Some("ping") | None => Request::Ping,
         Some("stats") => Request::Stats,
         Some("gpu-check") => Request::GpuCheck,
-        Some("load") => Request::LoadModel {
-            path: args.get(1).cloned().unwrap_or_else(|| fail("usage: airt-cli load <model.gguf>")),
-        },
+        Some("load") => {
+            let path = args.get(1).cloned().unwrap_or_else(|| fail("usage: airt-cli load <model.gguf>"));
+            // An existing file goes as an absolute path (the daemon's directory is not ours);
+            // anything else as given (relative to the daemon's models directory).
+            let path = std::fs::canonicalize(&path).map(|p| p.to_string_lossy().into_owned()).unwrap_or(path);
+            Request::LoadModel { path }
+        }
         Some("chat") => chat_request(&args),
         Some("device") => Request::Device { name: args.get(1).cloned() },
         Some("tokenize") => {
@@ -174,6 +178,12 @@ fn main() {
         Some(other) => fail(&format!("unknown command: {other}\n{USAGE}")),
     };
 
+    // AIRT_SOCKET, else airtd.sock in the private runtime directory (as airtd finds it).
+    let socket = airt_protocol::socket_path().unwrap_or_else(|e| {
+        eprintln!("{e}\nThe daemon's directory must be private; set AIRT_SOCKET or AIRT_RUNTIME_DIR, or start airtd first.");
+        std::process::exit(1);
+    });
+    let socket = socket.to_string_lossy().into_owned();
     match send(&socket, req) {
         // A chat's reply was streamed above; finish its line and summarise the turn.
         Response::ChatDone { session_id, prompt_tokens, reused_tokens, generated_tokens, total_tokens, stop, prefill_ms, generate_ms, tokens_per_second, sim, .. } => {

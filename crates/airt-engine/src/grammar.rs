@@ -102,6 +102,21 @@ pub const MAX_REPEAT: usize = 4096;
 /// recurses once per level, and a schema may come from the network.
 const MAX_NESTING: usize = 128;
 
+/// The most symbols a compiled grammar may hold, over all its rules.
+pub const MAX_SYMBOLS: usize = 1 << 19;
+
+/// The most rules a compiled grammar may hold.
+pub const MAX_RULES: usize = 1 << 18;
+
+/// The most properties one object schema may list (allOf members together),
+/// and the most keys its `required` may list.
+pub const MAX_PROPERTIES: usize = 4096;
+
+/// A pattern's size with every repeat multiplied out (one per character it
+/// matches, a repeat without end counted once): a bound on how much nested
+/// repeats may describe.
+pub const MAX_PATTERN_SIZE: u64 = 1 << 16;
+
 fn set(ranges: &[(u8, u8)]) -> Sym {
     let mut s = ByteSet::EMPTY;
     for &(lo, hi) in ranges {
@@ -147,23 +162,48 @@ struct Builder {
     names: Vec<String>,
     shared: HashMap<String, usize>,
     utf8_rule: Option<usize>,
+    /// Symbols in the rules defined so far.
+    symbols: usize,
+    /// Set once the grammar is past [`MAX_SYMBOLS`] or [`MAX_RULES`]: the
+    /// compilation stops at its next check and fails.
+    over: bool,
 }
 
 impl Builder {
     fn new() -> Builder {
-        Builder { rules: Vec::new(), names: Vec::new(), shared: HashMap::new(), utf8_rule: None }
+        Builder { rules: Vec::new(), names: Vec::new(), shared: HashMap::new(), utf8_rule: None, symbols: 0, over: false }
     }
 
     /// Reserve a rule, to be defined later (a rule may refer to itself).
     fn reserve(&mut self, name: impl Into<String>) -> usize {
+        if self.rules.len() >= MAX_RULES {
+            self.over = true;
+        }
         self.rules.push(Vec::new());
         self.names.push(name.into());
         self.rules.len() - 1
     }
 
     fn define(&mut self, id: usize, alts: Vec<Vec<Sym>>) -> usize {
+        self.symbols = self.symbols.saturating_add(alts.iter().map(|a| a.len() + 1).sum::<usize>());
+        if self.symbols > MAX_SYMBOLS {
+            self.over = true;
+        }
         self.rules[id] = alts;
         id
+    }
+
+    /// Room left for symbols before the limit.
+    fn room(&self) -> usize {
+        MAX_SYMBOLS.saturating_sub(self.symbols)
+    }
+
+    /// An error once the grammar has grown past its limits.
+    fn check(&self) -> Result<(), String> {
+        if self.over {
+            return Err(format!("the grammar grows past its limit of {MAX_SYMBOLS} symbols or {MAX_RULES} rules"));
+        }
+        Ok(())
     }
 
     fn add(&mut self, name: impl Into<String>, alts: Vec<Vec<Sym>>) -> usize {
@@ -182,8 +222,23 @@ impl Builder {
         self.define(id, alts)
     }
 
-    /// `seq` repeated `min..=max` times (`max` may be [`INF`]).
+    /// `seq` repeated `min..=max` times (`max` may be [`INF`]). A sequence of
+    /// more than one symbol used more than once becomes a rule of its own
+    /// rather than being copied. Past the limits it returns nothing and marks
+    /// the builder over.
     fn repeat(&mut self, name: &str, seq: &[Sym], min: usize, max: usize) -> Vec<Sym> {
+        let uses = min.saturating_add(if max == INF { 1 } else { max - min });
+        let item;
+        let seq = if seq.len() > 1 && uses > 1 {
+            item = [Sym::Rule(self.add(format!("{name}-item"), vec![seq.to_vec()]))];
+            &item[..]
+        } else {
+            seq
+        };
+        if self.over || seq.len().saturating_add(2).saturating_mul(uses) > self.room() {
+            self.over = true;
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(seq.len() * min + 1);
         for _ in 0..min {
             out.extend_from_slice(seq);
@@ -315,6 +370,9 @@ impl Builder {
         let n = lo.len();
         if n == 0 {
             return vec![vec![]];
+        }
+        if lo.iter().all(|&d| d == b'0') && hi.iter().all(|&d| d == b'9') {
+            return vec![Builder::digits(n)];
         }
         let (a, z) = (lo[0], hi[0]);
         if a == z {
@@ -788,9 +846,11 @@ impl Pattern<'_> {
         Ok(Some((min as usize, max.map_or(INF, |m| m as usize))))
     }
 
-    /// A sequence, up to `|` or `)` or the end. At the top level it may carry `^` and `$`.
-    fn seq(&mut self, top: bool) -> PResult<Vec<Sym>> {
+    /// A sequence, up to `|` or `)` or the end. At the top level it may carry
+    /// `^` and `$`. With it, its size with repeats multiplied out.
+    fn seq(&mut self, top: bool) -> PResult<(Vec<Sym>, u64)> {
         let mut out = Vec::new();
+        let mut size: u64 = 0;
         let mut open = top;
         let mut closed = false;
         if top && self.peek() == Some('^') {
@@ -803,6 +863,7 @@ impl Pattern<'_> {
                 closed = true;
                 break;
             }
+            let mut atom_size = 1;
             let mut atom = match c {
                 '^' | '$' => return Err(format!("{c} inside the pattern is not supported")),
                 '(' => {
@@ -816,7 +877,8 @@ impl Pattern<'_> {
                     if self.depth > MAX_NESTING {
                         return Err(format!("groups nested deeper than {MAX_NESTING}"));
                     }
-                    let alts = self.alt(false)?;
+                    let (alts, inner) = self.alt(false)?;
+                    atom_size = inner;
                     self.depth -= 1;
                     if self.peek() != Some(')') {
                         return Err("a group without its )".into());
@@ -859,8 +921,18 @@ impl Pattern<'_> {
                     Some('+') => return Err("possessive quantifiers are not supported".into()),
                     _ => {}
                 }
+                let times = if max == INF { min.max(1) } else { max };
+                atom_size = atom_size.saturating_mul(times as u64);
+                if atom_size > MAX_PATTERN_SIZE {
+                    return Err(too_long());
+                }
                 let name = format!("{}-rep", self.name);
                 atom = self.b.repeat(&name, &atom, min, max);
+                self.b.check()?;
+            }
+            size = size.saturating_add(atom_size);
+            if size > MAX_PATTERN_SIZE {
+                return Err(too_long());
             }
             out.extend(atom);
         }
@@ -869,27 +941,40 @@ impl Pattern<'_> {
         if top && !closed {
             whole.extend(self.any());
         }
-        Ok(whole)
+        Ok((whole, size))
     }
 
-    fn alt(&mut self, top: bool) -> PResult<Vec<Vec<Sym>>> {
-        let mut alts = vec![self.seq(top)?];
+    /// Alternatives, and their sizes added up.
+    fn alt(&mut self, top: bool) -> PResult<(Vec<Vec<Sym>>, u64)> {
+        let (first, mut size) = self.seq(top)?;
+        let mut alts = vec![first];
         while self.peek() == Some('|') {
             self.i += 1;
-            alts.push(self.seq(top)?);
+            let (next, n) = self.seq(top)?;
+            alts.push(next);
+            size = size.saturating_add(n);
+            if size > MAX_PATTERN_SIZE {
+                return Err(too_long());
+            }
         }
-        Ok(alts)
+        Ok((alts, size))
     }
 }
 
 fn pattern_syms(b: &mut Builder, src: &str, name: &str) -> PResult<Vec<Sym>> {
     let mut p = Pattern { b, cps: src.chars().collect(), i: 0, name: name.to_string(), depth: 0 };
-    let alts = p.alt(true)?;
+    let (alts, _) = p.alt(true)?;
     if p.i < p.cps.len() {
         return Err("a ) without its (".into());
     }
     let name = format!("{name}-top");
-    Ok(p.b.inline(&name, alts))
+    let syms = p.b.inline(&name, alts);
+    p.b.check()?;
+    Ok(syms)
+}
+
+fn too_long() -> String {
+    format!("longer than {MAX_PATTERN_SIZE} characters with its repeats multiplied out")
 }
 
 macro_rules! time_re {
@@ -957,6 +1042,7 @@ pub fn json_schema_grammar(schema: &Json) -> Result<Grammar, GrammarError> {
         Sym::Rule(r) => r,
         s => b.add("root", vec![vec![s]]),
     };
+    b.check().map_err(GrammarError)?;
     Ok(b.grammar(root))
 }
 
@@ -1065,6 +1151,9 @@ impl<'a> Compiler<'a, '_> {
         self.seen.insert(key, id);
         let alts = self.body(Obj { entries: o, skip_all_of: false }, path)?;
         self.b.define(id, alts);
+        if let Err(msg) = self.b.check() {
+            return fail(path, msg);
+        }
         Ok(Sym::Rule(id))
     }
 
@@ -1185,6 +1274,8 @@ impl<'a> Compiler<'a, '_> {
         }
         let mut props: Vec<(&'a str, &'a Json)> = Vec::new();
         let mut required: Vec<&'a Json> = Vec::new();
+        let mut prop_names: HashSet<&'a str> = HashSet::new();
+        let mut required_names: HashSet<&'a str> = HashSet::new();
         for m in real {
             for k in m.keys() {
                 if !["type", "properties", "required", "additionalProperties"].contains(&k) {
@@ -1201,7 +1292,7 @@ impl<'a> Compiler<'a, '_> {
                 None => {}
                 Some(Json::Object(p)) => {
                     for (k, v) in p {
-                        if props.iter().any(|(x, _)| *x == k) {
+                        if !prop_names.insert(k) {
                             return fail(path, format!("allOf: the key {} is in two members", quoted(k)));
                         }
                         props.push((k, v));
@@ -1209,10 +1300,17 @@ impl<'a> Compiler<'a, '_> {
                 }
                 Some(_) => return fail(path, "properties must be an object"),
             }
+            if props.len() > MAX_PROPERTIES {
+                return fail(path, format!("more than {MAX_PROPERTIES} properties or required keys"));
+            }
             if let Some(Json::Array(r)) = m.get("required") {
                 for x in r {
-                    if !required.contains(&x) {
+                    // A key that is not a string is kept, to be refused by name later.
+                    if x.as_str().is_none_or(|k| required_names.insert(k)) {
                         required.push(x);
+                    }
+                    if required.len() > MAX_PROPERTIES {
+                        return fail(path, format!("more than {MAX_PROPERTIES} properties or required keys"));
                     }
                 }
             }
@@ -1352,8 +1450,12 @@ impl<'a> Compiler<'a, '_> {
         extra: Option<&'a Json>,
         path: &str,
     ) -> Result<Vec<Sym>, GrammarError> {
+        if props.len() > MAX_PROPERTIES || required.len() > MAX_PROPERTIES {
+            return fail(path, format!("more than {MAX_PROPERTIES} properties or required keys"));
+        }
+        let names: HashSet<&str> = props.iter().map(|(k, _)| *k).collect();
         for r in &required {
-            if !props.iter().any(|(k, _)| r.as_str() == Some(*k)) {
+            if !r.as_str().is_some_and(|r| names.contains(r)) {
                 return fail(path, format!("required key {r} is not in properties"));
             }
         }
@@ -1370,43 +1472,44 @@ impl<'a> Compiler<'a, '_> {
             return fail(path, "additionalProperties beside properties is not supported: an object takes its listed keys only");
         }
         let n = props.len();
-        let is_req: Vec<bool> = props.iter().map(|(k, _)| required.iter().any(|r| r.as_str() == Some(*k))).collect();
+        let wanted: HashSet<&str> = required.iter().filter_map(|r| r.as_str()).collect();
+        let is_req: Vec<bool> = props.iter().map(|(k, _)| wanted.contains(k)).collect();
         let ws = self.b.ws();
+        // pair[i]: one key and its value, as a rule of its own.
         let mut pair = Vec::with_capacity(n);
         for (k, v) in &props {
             let mut p = lit(quoted(k).as_bytes());
             p.push(byte(b':'));
             p.push(ws);
             p.push(self.visit(v, &format!("{path}/properties/{k}"))?);
-            pair.push(p);
+            pair.push(Sym::Rule(self.b.add(format!("{path}/pair{}", pair.len()), vec![p])));
+            if let Err(msg) = self.b.check() {
+                return fail(path, msg);
+            }
         }
-        // rest[i]: the keys from i on, each with its comma. A key may be skipped
-        // until the next required one; after the last required one, all may.
+        // rest[i]: the keys from i on, each after a comma; keys[i]: the same
+        // with no comma before the first. An optional key may be skipped.
         let rest: Vec<usize> = (0..=n).map(|i| self.b.reserve(format!("{path}/rest{i}"))).collect();
-        let from = |i: usize, comma: bool| -> Vec<Vec<Sym>> {
-            let mut alts = Vec::new();
-            let mut j = i;
-            while j < n {
-                let mut a = if comma { vec![byte(b','), ws] } else { Vec::new() };
-                a.extend_from_slice(&pair[j]);
-                a.push(Sym::Rule(rest[j + 1]));
-                alts.push(a);
-                if is_req[j] {
-                    break;
-                }
-                j += 1;
+        let keys: Vec<usize> = (0..=n).map(|i| self.b.reserve(format!("{path}/keys{i}"))).collect();
+        for i in 0..=n {
+            if i == n {
+                self.b.define(rest[i], vec![Vec::new()]);
+                self.b.define(keys[i], vec![Vec::new()]);
+                continue;
             }
-            if j == n {
-                alts.push(Vec::new()); // no required key left
+            let mut with = vec![vec![byte(b','), ws, pair[i], Sym::Rule(rest[i + 1])]];
+            let mut first = vec![vec![pair[i], Sym::Rule(rest[i + 1])]];
+            if !is_req[i] {
+                with.push(vec![Sym::Rule(rest[i + 1])]);
+                first.push(vec![Sym::Rule(keys[i + 1])]);
             }
-            alts
-        };
-        for (i, &r) in rest.iter().enumerate() {
-            let alts = from(i, true);
-            self.b.define(r, alts);
+            self.b.define(rest[i], with);
+            self.b.define(keys[i], first);
         }
-        let first = self.b.add(format!("{path}/keys"), from(0, false));
-        Ok(vec![byte(b'{'), Sym::Rule(first), byte(b'}')])
+        if let Err(msg) = self.b.check() {
+            return fail(path, msg);
+        }
+        Ok(vec![byte(b'{'), Sym::Rule(keys[0]), byte(b'}')])
     }
 }
 
@@ -1522,6 +1625,7 @@ pub fn tool_call_grammar(tools: &[Tool<'_>], form: &ToolCallForm, at_least_one: 
             b.add("calls", vec![first])
         }
     };
+    b.check().map_err(|msg| GrammarError(format!("tool calls: {msg}")))?;
     Ok(b.grammar(root))
 }
 
@@ -1658,7 +1762,14 @@ const EMPTY: u32 = u32::MAX;
 /// No rule at a position.
 const NO_RULE: u32 = u32::MAX;
 /// Stacks a matcher may meet before it gives up: what its kept work may cost in memory.
-const NODE_LIMIT: usize = 1 << 26;
+const NODE_LIMIT: usize = 1 << 22;
+/// What a matcher's stacks and states may take in memory, about, before it
+/// gives up (the masks are bounded on their own by [`MASKS_KEPT`]).
+const MEMORY_LIMIT: usize = 256 << 20;
+/// About what one stack costs: its position, its parent, its entry in the index.
+const NODE_BYTES: usize = 32;
+/// About what one state costs besides its stacks: its 256 transitions and index entry.
+const SET_BYTES: usize = 256 * 4 + 64;
 /// Masks kept per matcher before the cache starts again.
 const MASKS_KEPT: usize = 256;
 
@@ -1742,6 +1853,8 @@ pub struct GrammarMatcher {
     state: u32,
     start: u32,
     finished: bool,
+    /// About what the stacks and states take in memory, against [`MEMORY_LIMIT`].
+    bytes: usize,
 }
 
 impl GrammarMatcher {
@@ -1776,6 +1889,7 @@ impl GrammarMatcher {
             state: 0,
             start: 0,
             finished: false,
+            bytes: 0,
         };
         for alts in &grammar.rules {
             let mut starts = Vec::with_capacity(alts.len());
@@ -1850,7 +1964,8 @@ impl GrammarMatcher {
             return Ok(id);
         }
         let id = self.node_pos.len();
-        if id >= NODE_LIMIT - 1 {
+        self.bytes += NODE_BYTES;
+        if id >= NODE_LIMIT - 1 || self.bytes > MEMORY_LIMIT {
             return Err(GrammarError("grammar state grew past its limit".into()));
         }
         self.node_pos.push(pos);
@@ -1900,6 +2015,10 @@ impl GrammarMatcher {
         let key = (accept, out.into_boxed_slice());
         if let Some(&id) = self.set_id.get(&key) {
             return Ok(id as i32);
+        }
+        self.bytes += SET_BYTES + 2 * 4 * key.1.len();
+        if self.bytes > MEMORY_LIMIT {
+            return Err(GrammarError("grammar state grew past its limit".into()));
         }
         let id = self.set_nodes.len() as u32;
         self.set_nodes.push(key.1.clone());
@@ -2870,6 +2989,66 @@ mod tests {
         assert_eq!(t.of(3), Some(b"abc".as_slice()));
         assert_eq!(t.of(1), None);
         assert_eq!(t.of(99), None);
+    }
+
+    #[test]
+    fn nested_repeats_in_a_pattern_are_refused_at_once() {
+        for re in ["((a{4096}){4096}){4096}", "(a{0,4096}){0,4096}", "((ab){4096}){17}", "(a|b{4096}){0,4096}"] {
+            let t = std::time::Instant::now();
+            let e = json_schema_grammar(&pattern(re)).unwrap_err().0;
+            assert!(e.contains("repeats multiplied out"), "{re}: {e}");
+            assert!(t.elapsed().as_millis() < 500, "{re}: {:?}", t.elapsed());
+        }
+        // Up to the limit it compiles, without copying the repeated group.
+        let g = json_schema_grammar(&pattern("^((ab){128}){256}$")).unwrap();
+        let syms: usize = g.rules.iter().flatten().map(Vec::len).sum();
+        assert!(syms < 10_000, "{syms}");
+        check(&pattern("^(ab){2,3}c$"), &[(r#""ababc""#, true), (r#""abababc""#, true), (r#""abc""#, false), (r#""ababababc""#, false)]);
+    }
+
+    #[test]
+    fn many_optional_properties_grow_in_line_with_their_count() {
+        let props = |n: usize, len: usize| -> String {
+            let p: Vec<String> = (0..n).map(|i| format!(r#""{i:0>len$}": {{"type": "integer"}}"#)).collect();
+            format!(r#"{{"type": "object", "properties": {{{}}}}}"#, p.join(","))
+        };
+        let t = std::time::Instant::now();
+        let g = json_schema_grammar(&parse(&props(3000, 100))).unwrap();
+        let syms: usize = g.rules.iter().flatten().map(Vec::len).sum();
+        assert!(syms <= MAX_SYMBOLS, "{syms}");
+        assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
+        let e = json_schema_grammar(&parse(&props(5000, 1))).unwrap_err().0;
+        assert!(e.contains("more than 4096 properties"), "{e}");
+        // Past the symbol limit: refused, not built.
+        let e = json_schema_grammar(&parse(&props(4000, 200))).unwrap_err().0;
+        assert!(e.contains("past its limit"), "{e}");
+        // Optional keys may still be left out, required ones not.
+        let src = r#"{"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}, "c": {"type": "integer"}, "d": {"type": "integer"}}, "required": ["c"]}"#;
+        checks(
+            src,
+            &[
+                (r#"{"c":1}"#, true),
+                (r#"{"a":1,"c":2,"d":3}"#, true),
+                (r#"{"b":1,"c":2}"#, true),
+                (r#"{"a":1,"b":2,"c":3,"d":4}"#, true),
+                (r#"{"a":1}"#, false),
+                (r#"{"a":1,"d":2}"#, false),
+                (r#"{"c":1,"a":2}"#, false),
+                (r#"{}"#, false),
+            ],
+        );
+        checks(r#"{"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}}"#, &[("{}", true), (r#"{"b":1}"#, true), (r#"{"a":1,"b":1}"#, true), (r#"{,"b":1}"#, false)]);
+    }
+
+    #[test]
+    fn many_long_strings_stop_at_the_grammar_limit() {
+        // Every distinct length bound is a chain of its own rules.
+        let p: Vec<String> = (0..200).map(|i| format!(r#""k{i}": {{"type": "string", "maxLength": {}}}"#, 4000 + i)).collect();
+        let src = format!(r#"{{"type": "object", "properties": {{{}}}}}"#, p.join(","));
+        let t = std::time::Instant::now();
+        let e = json_schema_grammar(&parse(&src)).unwrap_err().0;
+        assert!(e.contains("past its limit"), "{e}");
+        assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
     }
 
     #[test]

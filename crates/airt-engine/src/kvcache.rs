@@ -173,7 +173,8 @@ impl KvLayout {
     }
 
     /// The product of `q` (one head, rotated where the format asks) with the
-    /// key of key/value head `kvh` in `slot`.
+    /// key of key/value head `kvh` in `slot`. Reads eight values at a time:
+    /// `head_dim` must be a multiple of 8 (`Model` refuses other models).
     #[inline]
     pub fn key_dot(&self, slot: &[u8], kvh: usize, q: &[f32]) -> f32 {
         let kb = self.key_head_bytes();

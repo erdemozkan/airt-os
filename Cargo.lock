@@ -31,6 +31,7 @@ dependencies = [
 name = "airt-kv"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "thiserror 2.0.21",
 ]
 
@@ -38,6 +39,7 @@ dependencies = [
 name = "airt-protocol"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -47,6 +49,7 @@ dependencies = [
 name = "airt-sandbox"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -68,6 +71,7 @@ dependencies = [
  "airt-kv",
  "airt-protocol",
  "airt-sandbox",
+ "libc",
 ]
 
 [[package]]

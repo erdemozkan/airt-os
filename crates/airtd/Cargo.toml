@@ -13,3 +13,4 @@ airt-engine = { path = "../airt-engine" }
 airt-kv = { path = "../airt-kv" }
 airt-protocol = { path = "../airt-protocol" }
 airt-sandbox = { path = "../airt-sandbox" }
+libc = "0.2"

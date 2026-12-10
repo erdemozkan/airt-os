@@ -19,6 +19,10 @@ pub type TokenId = u32;
 const TOKEN_TYPE_CONTROL: i64 = 3;
 const TOKEN_TYPE_USER_DEFINED: i64 = 4;
 
+/// Words longer than this many bytes are merged with a queue (`bpe_long`)
+/// rather than by rounds, which take time quadratic in the length.
+const LONG_WORD: usize = 256;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pre {
     /// GPT-2's rule (also "default").
@@ -143,7 +147,7 @@ fn qwen_like_match(s: &[char], max_digits: usize) -> Option<usize> {
         return Some(n);
     }
     if is_number(c) {
-        return Some(run(s, is_number).min(max_digits));
+        return Some(run(&s[..s.len().min(max_digits)], is_number));
     }
     //  ?[^\s\p{L}\p{N}]+[\r\n]*
     let lead = usize::from(c == ' ');
@@ -198,8 +202,8 @@ impl Tokenizer {
         let tokens = strings("tokenizer.ggml.tokens")?;
         let merges = strings("tokenizer.ggml.merges")?;
         let types: Vec<i64> = get("tokenizer.ggml.token_type")
-            .and_then(GgufValue::as_array)
-            .map(|a| a.iter().map(|v| match v { GgufValue::I32(t) => *t as i64, other => other.as_usize().unwrap_or(1) as i64 }).collect())
+            .and_then(GgufValue::numbers)
+            .map(|a| a.map(|v| match v { GgufValue::I32(t) => t as i64, other => other.as_usize().unwrap_or(1) as i64 }).collect())
             .unwrap_or_default();
         let pre = match get("tokenizer.ggml.pre").and_then(GgufValue::as_str).unwrap_or("default") {
             "smollm" => Pre::Smollm,
@@ -277,6 +281,85 @@ impl Tokenizer {
     }
 
     fn bpe(&self, word: &str, out: &mut Vec<TokenId>) {
+        if word.len() > LONG_WORD {
+            self.bpe_long(word, out);
+        } else {
+            self.bpe_rounds(word, out);
+        }
+    }
+
+    /// The symbols' ids, in order.
+    fn ids_of<'s>(&self, syms: impl Iterator<Item = &'s str>, out: &mut Vec<TokenId>) {
+        for s in syms {
+            match self.ids.get(s) {
+                Some(&id) => out.push(id),
+                // A symbol the vocabulary lacks: fall back to its single characters.
+                None => out.extend(s.chars().filter_map(|c| self.ids.get(c.encode_utf8(&mut [0; 4]) as &str).copied())),
+            }
+        }
+    }
+
+    /// The rank of merging `left` and `right`, if the merge list has it.
+    fn rank(&self, key: &mut String, left: &str, right: &str) -> Option<u32> {
+        key.clear();
+        key.push_str(left);
+        key.push(' ');
+        key.push_str(right);
+        self.ranks.get(key.as_str()).copied()
+    }
+
+    /// BPE with a queue of candidate merges, lowest rank first and leftmost
+    /// first among equals: n log n in the word's length. With a merge list
+    /// in which every merge ranks below the merges that build on its result
+    /// (as BPE training produces), the merges happen in the order of
+    /// `bpe_rounds` and the result is the same.
+    fn bpe_long(&self, word: &str, out: &mut Vec<TokenId>) {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        const NONE: usize = usize::MAX;
+        let mut syms: Vec<String> = word.bytes().map(|b| self.byte_to_char[b as usize].to_string()).collect();
+        let n = syms.len();
+        let mut prev: Vec<usize> = (0..n).map(|i| if i == 0 { NONE } else { i - 1 }).collect();
+        let mut next: Vec<usize> = (0..n).map(|i| if i + 1 == n { NONE } else { i + 1 }).collect();
+        let mut alive = vec![true; n];
+        let mut key = String::new();
+        let mut queue = BinaryHeap::new();
+        for i in 0..n.saturating_sub(1) {
+            if let Some(r) = self.rank(&mut key, &syms[i], &syms[i + 1]) {
+                queue.push(Reverse((r, i)));
+            }
+        }
+        while let Some(Reverse((r, i))) = queue.pop() {
+            let j = next[i];
+            // Stale: the symbol was merged into its left neighbour, or its pair changed.
+            if !alive[i] || j == NONE || self.rank(&mut key, &syms[i], &syms[j]) != Some(r) {
+                continue;
+            }
+            let right = std::mem::take(&mut syms[j]);
+            syms[i].push_str(&right);
+            alive[j] = false;
+            next[i] = next[j];
+            if next[j] != NONE {
+                prev[next[j]] = i;
+            }
+            if prev[i] != NONE {
+                if let Some(r) = self.rank(&mut key, &syms[prev[i]], &syms[i]) {
+                    queue.push(Reverse((r, prev[i])));
+                }
+            }
+            if next[i] != NONE {
+                if let Some(r) = self.rank(&mut key, &syms[i], &syms[next[i]]) {
+                    queue.push(Reverse((r, i)));
+                }
+            }
+        }
+        let kept = (0..n).filter(|&i| alive[i]).map(|i| syms[i].as_str());
+        self.ids_of(kept, out);
+    }
+
+    /// BPE by rounds: each round merges every occurrence of the lowest-ranked
+    /// pair, left to right. Quadratic in the word's length.
+    fn bpe_rounds(&self, word: &str, out: &mut Vec<TokenId>) {
         let mut syms: Vec<String> = word.bytes().map(|b| self.byte_to_char[b as usize].to_string()).collect();
         let mut key = String::new();
         loop {
@@ -307,13 +390,7 @@ impl Tokenizer {
             }
             syms = merged;
         }
-        for s in syms {
-            match self.ids.get(&s) {
-                Some(&id) => out.push(id),
-                // A symbol the vocabulary lacks: fall back to its single characters.
-                None => out.extend(s.chars().filter_map(|c| self.ids.get(c.encode_utf8(&mut [0; 4]) as &str).copied())),
-            }
-        }
+        self.ids_of(syms.iter().map(String::as_str), out);
     }
 
     fn encode_plain(&self, text: &str, out: &mut Vec<TokenId>) {
@@ -446,6 +523,92 @@ mod tests {
         assert_eq!(t[b' ' as usize], '\u{120}');
         assert_eq!(t[b'\n' as usize], '\u{10a}');
         assert_eq!(t[0xad], '\u{143}');
+    }
+
+    /// The tokenizers of the test models that are present (dist/cache/models).
+    fn test_tokenizers() -> Vec<(String, Tokenizer)> {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dist/cache/models");
+        let mut out = Vec::new();
+        for file in ["SmolLM2-135M-Instruct-Q8_0.gguf", "Qwen3-0.6B-Q8_0.gguf", "Llama-3.2-1B-Instruct-Q4_K_M.gguf"] {
+            let path = dir.join(file);
+            let Ok(w) = crate::weights::Weights::open(&path) else {
+                eprintln!("skipped: no {}", path.display());
+                continue;
+            };
+            let header = GgufHeader::parse(w.as_bytes()).unwrap();
+            out.push((file.to_string(), Tokenizer::from_gguf(&header).unwrap()));
+        }
+        out
+    }
+
+    /// Text of many kinds: prose, code, numbers, other scripts, runs of one
+    /// character and long words of every length up to a few thousand bytes.
+    fn varied_text() -> String {
+        let mut s = String::from(crate::quality::GATE_TEXT);
+        s.push_str("\nfn main() {\n    let x: Vec<u8> = vec![1, 2, 3]; // comment\n}\n\tTabs\r\nCRLF  double  spaces 3.14159 1e-9 0x1F $100,000.00\n");
+        s.push_str("Ünïcödé, 日本語のテキスト, русский текст, العربية, emoji 😀🎉 and mixed: naïve café résumé.\n");
+        s.push_str("I'm we'll they've she'd IT'S DON'T ''quoted'' ``tick`` --dash-- ... !!! ??? <|im_start|> <tag attr=\"v\">\n");
+        let palette: Vec<char> = "aaaaeeeiioutnsrhldcmfpgwybvkxjqzAEIOTNS0123456789 .,;:'\"!?-_()[]{}<>/\\|@#$%^&*+=~`\n\téüñ日本😀".chars().collect();
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        for _ in 0..20_000 {
+            s.push(palette[rnd(palette.len())]);
+        }
+        let letters: Vec<char> = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".chars().collect();
+        for len in [100, 255, 256, 257, 300, 512, 1000, 3000] {
+            s.push(' ');
+            for _ in 0..len {
+                s.push(letters[rnd(letters.len())]);
+            }
+        }
+        for unit in ["a", "ab", "the", "ing", "0", "x9", "é", "日", "!", ".", " ", "\n", "=-"] {
+            s.push(' ');
+            s.push_str(&unit.repeat(1500));
+        }
+        s.push_str(" aGVsbG8gd29ybGQgdGhpcyBpcyBiYXNlNjQgdGV4dCB0aGF0IGdvZXMgb24gYW5kIG9u".repeat(20).as_str());
+        s.push_str(" https://example.com/a/very/long/path?with=query&and=more&params=1234567890#fragment".repeat(10).as_str());
+        s
+    }
+
+    #[test]
+    fn the_queue_merges_exactly_as_the_rounds_do() {
+        let text = varied_text();
+        for (file, tok) in test_tokenizers() {
+            let mut words = Vec::new();
+            tok.words(&text, &mut words);
+            let mut long_words = 0;
+            for w in &words {
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                tok.bpe_rounds(w, &mut a);
+                tok.bpe_long(w, &mut b);
+                assert_eq!(a, b, "{file}: the word {w:?}");
+                long_words += (w.len() > LONG_WORD) as usize;
+            }
+            assert!(long_words >= 10, "{file}: {long_words} long words");
+        }
+    }
+
+    #[test]
+    fn a_very_long_word_encodes_quickly() {
+        for (file, tok) in test_tokenizers() {
+            let word: String = (0..200_000).map(|i| (b'a' + (i * 7 % 26) as u8) as char).collect();
+            let t = std::time::Instant::now();
+            let ids = tok.encode(&word, true);
+            eprintln!("{file}: 200 KB of letters in {:?}", t.elapsed());
+            assert!(t.elapsed().as_millis() < 3000, "{file}: {:?}", t.elapsed());
+            assert_eq!(tok.decode(&ids, true), word, "{file}");
+            for text in [" ".repeat(200_000), "1".repeat(200_000), "!".repeat(200_000), "\n".repeat(200_000), "é".repeat(100_000)] {
+                let t = std::time::Instant::now();
+                let ids = tok.encode(&text, true);
+                assert!(t.elapsed().as_millis() < 3000, "{file}: {:?} for {:?}...", t.elapsed(), &text[..2]);
+                assert_eq!(tok.decode(&ids, true), text, "{file}");
+            }
+        }
     }
 
     #[test]

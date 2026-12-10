@@ -245,9 +245,11 @@ impl Engine {
 
     /// Run `token` at position `pos` (every earlier position must be in `kv`),
     /// storing its keys and values there. With `want_logits`, `self.logits`
-    /// then holds the scores of every possible next token.
-    pub fn forward(&mut self, model: &Model, kv: &mut dyn KvStore, token: u32, pos: usize, want_logits: bool) {
-        self.forward_batch(model, kv, &[token], pos, if want_logits { Logits::Last } else { Logits::None });
+    /// then holds the scores of every possible next token. An error, and
+    /// nothing run, for a token outside the vocabulary or a position past
+    /// the model's context.
+    pub fn forward(&mut self, model: &Model, kv: &mut dyn KvStore, token: u32, pos: usize, want_logits: bool) -> Result<(), ForwardError> {
+        self.forward_batch(model, kv, &[token], pos, if want_logits { Logits::Last } else { Logits::None })
     }
 
     /// Run `tokens` at positions `pos .. pos + tokens.len()` together (every
@@ -256,13 +258,21 @@ impl Engine {
     /// memory is the limit a batch costs little more than one token: a
     /// prompt, or drafted tokens to check. Each token attends to the
     /// positions up to its own, so the result is the same as one at a time
-    /// (up to the order of float additions in the attention).
-    pub fn forward_batch(&mut self, model: &Model, kv: &mut dyn KvStore, tokens: &[u32], pos: usize, want: Logits) {
+    /// (up to the order of float additions in the attention). An error, and
+    /// nothing run, when a token is outside the vocabulary or the positions
+    /// run past the model's context.
+    pub fn forward_batch(&mut self, model: &Model, kv: &mut dyn KvStore, tokens: &[u32], pos: usize, want: Logits) -> Result<(), ForwardError> {
         let n = tokens.len();
         if n == 0 {
-            return;
+            return Ok(());
         }
         let c = &model.cfg;
+        if let Some(&token) = tokens.iter().max().filter(|&&t| t as usize >= c.n_vocab) {
+            return Err(ForwardError::Token { token, n_vocab: c.n_vocab });
+        }
+        if pos.checked_add(n).is_none_or(|end| end > c.n_ctx) {
+            return Err(ForwardError::Context { pos, n, n_ctx: c.n_ctx });
+        }
         let (hd, kvd, qd, e) = (c.head_dim, c.kv_dim(), c.n_head * c.head_dim, c.n_embd);
         let group = c.n_head / c.n_kv_head;
         let scale = 1.0 / (hd as f32).sqrt();
@@ -393,8 +403,31 @@ impl Engine {
                 *sum += w;
             }
         }
+        Ok(())
     }
 }
+
+/// Why a forward pass did not run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardError {
+    /// A token id at or past the vocabulary's size.
+    Token { token: u32, n_vocab: usize },
+    /// Positions `pos .. pos + n` run past the model's context of `n_ctx`.
+    Context { pos: usize, n: usize, n_ctx: usize },
+}
+
+impl std::fmt::Display for ForwardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ForwardError::Token { token, n_vocab } => write!(f, "token {token} is outside the vocabulary of {n_vocab}"),
+            ForwardError::Context { pos, n, n_ctx } => {
+                write!(f, "positions {pos}..{} run past the context of {n_ctx} tokens", pos.saturating_add(*n))
+            }
+        }
+    }
+}
+
+impl std::error::Error for ForwardError {}
 
 /// Rotate each head of `v` (heads of `head_dim` floats) to position `pos`.
 fn rope(inv_freq: &[f32], v: &mut [f32], head_dim: usize, pos: usize, neox: bool) {

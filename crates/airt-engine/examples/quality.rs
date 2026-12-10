@@ -56,7 +56,9 @@ fn main() {
         fail("the text has fewer than two tokens");
     }
     let run = |model: &mut Model, kernel: Kernel| -> (Vec<ScoreRow>, f64) {
-        model.kernel = kernel;
+        if let Err(e) = model.set_kernel(kernel) {
+            fail(&e.to_string());
+        }
         let t = Instant::now();
         let rows = quality::score_tokens(model, &tokens, k);
         (rows, t.elapsed().as_secs_f64())

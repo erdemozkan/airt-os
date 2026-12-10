@@ -94,7 +94,10 @@ impl DType {
 
     /// Bytes of a row of `cols` values, if `cols` is whole blocks.
     pub fn row_bytes(self, cols: usize) -> Option<usize> {
-        (cols % self.block_values() == 0).then(|| cols / self.block_values() * self.block_bytes())
+        if !cols.is_multiple_of(self.block_values()) {
+            return None;
+        }
+        (cols / self.block_values()).checked_mul(self.block_bytes())
     }
 }
 

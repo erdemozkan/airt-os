@@ -59,6 +59,10 @@ airt-cli device pi5                              # report a simulated device's s
 airt-cli help
 ```
 
+## Where the daemon keeps its files
+
+`airtd` puts its socket, its swap file and its audit log in a directory only its user can open: `AIRT_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/airt`, else `/tmp/airt-<uid>`. `airt-cli` looks in the same place; `AIRT_SOCKET` and `AIRT_SWAP` still name other paths. The swap file is removed from the directory as soon as it is open, so no chat state stays on disk. A session belongs to the user who created it. `airt-cli load NAME` reads only from the models directory (`AIRT_MODELS_DIR`, else the directory of the model given at start-up). Limits, each with an environment variable: 256 sessions (`AIRT_MAX_SESSIONS`), 64 connections (`AIRT_MAX_CONNECTIONS`), 4 MiB per request (`AIRT_MAX_FRAME_BYTES`), 8 GiB of swap (`AIRT_MAX_SWAP_BYTES`).
+
 ## Simulated devices
 
 `airt-cli device NAME` (or `AIRT_DEVICE=NAME` for `airtd`, or `airt.device=NAME` on the kernel command line) makes `airtd` print, after each chat, how long the forward passes it really ran would take on that device. Nothing is slowed down or run elsewhere: the time is predicted from the model's shape and a few numbers per device (cores, clock, instructions per cycle for these kernels, memory bandwidth, per-region costs). The model is described in [`crates/airt-engine/COST-MODEL.md`](crates/airt-engine/COST-MODEL.md) and [`crates/airt-engine/src/device.rs`](crates/airt-engine/src/device.rs).

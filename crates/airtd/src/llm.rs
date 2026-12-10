@@ -16,7 +16,7 @@ use airt_engine::sample::{stop_scan, Sampler};
 use std::sync::Arc;
 use airt_engine::model::Model;
 use airt_engine::tokenizer::{Tokenizer, Utf8Stream};
-use airt_kv::{BlockId, PagedKvPool, Place, TokenId};
+use airt_kv::{BlockId, BlockTier, PagedKvPool, Place, TokenId};
 
 /// A session's tokens and the cache blocks that hold their keys and values.
 #[derive(Default, Clone)]
@@ -85,9 +85,18 @@ pub enum ChatFormat {
     Llama3,
 }
 
-/// The fixed date Llama 3.2's template uses when it has no clock: replies
-/// then do not depend on the guest's time.
-const LLAMA3_DATE: &str = "26 Jul 2024";
+/// The start of Llama 3.2's system turn, with the fixed date its template uses when it has no
+/// clock: replies then do not depend on the guest's time.
+const LLAMA3_PREAMBLE: &str = "Cutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n";
+
+/// One piece of a chat turn (`Llm::chat_pieces`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Piece<'a> {
+    /// A marker of the chat template, such as `<|im_start|>`.
+    Marker(&'static str),
+    /// Text: never tokenized into markers.
+    Text(&'a str),
+}
 
 /// The times gathered so far, leaving a fresh count in their place; None (and still None) when
 /// profiling is off. (`Option::replace` would switch profiling on.)
@@ -317,43 +326,81 @@ impl Llm {
         self.format
     }
 
-    /// The text a user message becomes for the model: wrapped in chat markers,
-    /// after closing the previous turn if the reply was cut short.
-    pub fn chat_text(&self, chain: &Chain, system: Option<&str>, user: &str) -> String {
+    /// A user message as the template's pieces: the template's own markers, and text (the
+    /// template's words, the system prompt, the user's message), after closing the previous
+    /// turn if the reply was cut short.
+    pub fn chat_pieces<'a>(&'a self, chain: &Chain, system: Option<&'a str>, user: &'a str) -> Vec<Piece<'a>> {
+        use Piece::{Marker as M, Text as T};
         let first = chain.tokens.is_empty();
         let cut_short = chain.tokens.last().is_some_and(|&t| !self.is_stop(t));
         let system = system.or(self.default_system.as_deref());
-        let mut text = String::new();
+        let mut p = Vec::new();
         match self.format {
-            ChatFormat::Plain => text.push_str(user),
+            ChatFormat::Plain => p.push(T(user)),
             ChatFormat::ChatMl { no_think } => {
                 if first {
                     if let Some(sys) = system {
-                        text.push_str(&format!("<|im_start|>system\n{sys}<|im_end|>\n"));
+                        p.extend([M("<|im_start|>"), T("system\n"), T(sys), M("<|im_end|>"), T("\n")]);
                     }
                 } else {
                     if cut_short {
-                        text.push_str("<|im_end|>");
+                        p.push(M("<|im_end|>"));
                     }
-                    text.push('\n');
+                    p.push(T("\n"));
                 }
-                text.push_str(&format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"));
+                p.extend([M("<|im_start|>"), T("user\n"), T(user), M("<|im_end|>"), T("\n"), M("<|im_start|>"), T("assistant\n")]);
                 if no_think {
-                    text.push_str("<think>\n\n</think>\n\n");
+                    p.extend([M("<think>"), T("\n\n"), M("</think>"), T("\n\n")]);
                 }
             }
             ChatFormat::Llama3 => {
                 if first {
                     // Llama 3.2's template always writes a system turn with the dates.
-                    text.push_str("<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n");
-                    text.push_str(&format!("Cutting Knowledge Date: December 2023\nToday Date: {LLAMA3_DATE}\n\n{}<|eot_id|>", system.unwrap_or("")));
+                    p.extend([M("<|begin_of_text|>"), M("<|start_header_id|>"), T("system"), M("<|end_header_id|>"), T("\n\n")]);
+                    p.extend([T(LLAMA3_PREAMBLE), T(system.unwrap_or("")), M("<|eot_id|>")]);
                 } else if cut_short {
-                    text.push_str("<|eot_id|>");
+                    p.push(M("<|eot_id|>"));
                 }
-                text.push_str(&format!("<|start_header_id|>user<|end_header_id|>\n\n{user}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"));
+                p.extend([M("<|start_header_id|>"), T("user"), M("<|end_header_id|>"), T("\n\n"), T(user), M("<|eot_id|>")]);
+                p.extend([M("<|start_header_id|>"), T("assistant"), M("<|end_header_id|>"), T("\n\n")]);
             }
         }
-        text
+        p
+    }
+
+    /// The text a user message becomes for the model (`chat_pieces` joined).
+    #[cfg(test)]
+    pub fn chat_text(&self, chain: &Chain, system: Option<&str>, user: &str) -> String {
+        self.chat_pieces(chain, system, user).iter().map(|p| match p {
+            Piece::Marker(s) | Piece::Text(s) => *s,
+        }).collect()
+    }
+
+    /// A user message's tokens: only the template's own markers become control tokens; the
+    /// system prompt and the user's text are tokenized as plain text, so marker text in them
+    /// stays text. Adjacent text is tokenized together, which gives the same tokens as
+    /// tokenizing the whole turn with markers on whenever the text holds no marker.
+    pub fn encode_chat(&self, chain: &Chain, system: Option<&str>, user: &str) -> Vec<TokenId> {
+        let mut out = Vec::new();
+        let mut text = String::new();
+        for piece in self.chat_pieces(chain, system, user) {
+            match piece {
+                Piece::Marker(m) if self.is_marker(m) => {
+                    out.extend(self.tok.encode(&text, false));
+                    text.clear();
+                    out.extend(self.tok.encode(m, true));
+                }
+                // A template marker this vocabulary lacks is ordinary text.
+                Piece::Marker(s) | Piece::Text(s) => text.push_str(s),
+            }
+        }
+        out.extend(self.tok.encode(&text, false));
+        out
+    }
+
+    /// Whether `m` is a marker of this tokenizer (it tokenizes differently with markers on).
+    fn is_marker(&self, m: &str) -> bool {
+        self.tok.encode(m, true) != self.tok.encode(m, false)
     }
 
     /// Before a turn that adds `adding` tokens to `chain`: whether its new blocks will need more
@@ -385,19 +432,20 @@ impl Llm {
         }
     }
 
-    fn forward(&mut self, kv: &mut PagedKvPool, chain: &Chain, token: TokenId, pos: usize, want_logits: bool) {
-        self.forward_batch(kv, chain, &[token], pos, want_logits);
+    fn forward(&mut self, kv: &mut PagedKvPool, chain: &Chain, token: TokenId, pos: usize, want_logits: bool) -> Result<(), String> {
+        self.forward_batch(kv, chain, &[token], pos, want_logits)
     }
 
     /// `tokens` at `pos ..` together; their positions must be in `chain`'s blocks.
     /// Every forward pass of the daemon runs here (and is counted on the simulated device).
-    fn forward_batch(&mut self, kv: &mut PagedKvPool, chain: &Chain, tokens: &[TokenId], pos: usize, want_logits: bool) {
+    fn forward_batch(&mut self, kv: &mut PagedKvPool, chain: &Chain, tokens: &[TokenId], pos: usize, want_logits: bool) -> Result<(), String> {
         let mut store = PoolKv::new(kv, &chain.blocks, self.model.cfg.n_layer, self.model.kv.slot_bytes());
         let want = if want_logits { Logits::Last } else { Logits::None };
-        self.engine.forward_batch(&self.model, &mut store, tokens, pos, want);
+        self.engine.forward_batch(&self.model, &mut store, tokens, pos, want).map_err(|e| e.to_string())?;
         if self.sim.is_some() {
             self.count_sim(pos, tokens.len(), want);
         }
+        Ok(())
     }
 
     /// Add one pass's time on the simulated device (out of line: kept off the pass's own code).
@@ -430,8 +478,12 @@ impl Llm {
                 let left = new.len() - i;
                 if left >= tpb && !(want_logits && left == tpb) {
                     let hash = PagedKvPool::hash_prefix(chain.rolling_hash, &new[i..i + tpb]);
-                    if let Some(id) = kv.lookup_or_reuse_prefix(hash) {
-                        kv.ensure_in_ram_at(id, next_place(chain), self.evict_to_place).map_err(|e| e.to_string())?;
+                    if let Some(id) = kv.lookup_or_reuse_prefix(hash, chain.blocks.last().copied(), &new[i..i + tpb]) {
+                        if let Err(e) = kv.ensure_in_ram_at(id, next_place(chain), self.evict_to_place) {
+                            // The lookup took a reference for the chain, which does not get the block.
+                            kv.release_block(id);
+                            return Err(e.to_string());
+                        }
                         kv.set_pinned(id, true);
                         chain.blocks.push(id);
                         chain.tokens.extend_from_slice(&new[i..i + tpb]);
@@ -453,7 +505,7 @@ impl Llm {
             // The tokens up to the end of this block, in one batch.
             let run = (tpb - pos % tpb).min(new.len() - i).min(n_ctx - pos);
             let last = i + run == new.len();
-            self.forward_batch(kv, chain, &new[i..i + run], pos, want_logits && last);
+            self.forward_batch(kv, chain, &new[i..i + run], pos, want_logits && last)?;
             chain.tokens.extend_from_slice(&new[i..i + run]);
             grow.computed += run;
             i += run;
@@ -463,7 +515,9 @@ impl Llm {
                 let hash = PagedKvPool::hash_prefix(chain.rolling_hash, &chain.tokens[n - tpb..]);
                 chain.rolling_hash = hash;
                 if !kv.has_prefix(hash) {
-                    kv.register_prefix(*chain.blocks.last().unwrap(), hash, tpb).map_err(|e| e.to_string())?;
+                    let b = chain.blocks.len();
+                    let parent = b.checked_sub(2).map(|i| chain.blocks[i]);
+                    kv.register_prefix(chain.blocks[b - 1], hash, parent, &chain.tokens[n - tpb..]).map_err(|e| e.to_string())?;
                 }
                 tail_is_ours = false;
             }
@@ -474,6 +528,10 @@ impl Llm {
     /// Make block `index` of the chain private to it (copying it if it is shared).
     fn own_block(&mut self, kv: &mut PagedKvPool, chain: &mut Chain, index: usize) -> Result<(), String> {
         let old = chain.blocks[index];
+        // Already private and in RAM (the usual case for each generated token): nothing to do.
+        if kv.block_meta(old).is_some_and(|m| m.ref_count == 1 && matches!(m.tier, BlockTier::Ram(_))) {
+            return Ok(());
+        }
         let before = index.checked_sub(1).map(|i| chain.blocks[i]);
         let new = kv.ensure_writable_after(old, before).map_err(|e| e.to_string())?;
         if new != old {
@@ -493,12 +551,12 @@ impl Llm {
         let pos = chain.tokens.len() - 1;
         // The pass rewrites the last token's keys and values with the same numbers.
         self.own_block(kv, chain, pos / kv.config().tokens_per_block)?;
-        self.forward(kv, chain, last, pos, true);
-        Ok(())
+        self.forward(kv, chain, last, pos, true)
     }
 
     /// Generate up to `max_tokens` after the chain (whose next-token scores must be
-    /// current), appending them to it. `on_text` gets each piece of text as it is ready.
+    /// current), appending them to it. `on_text` gets each piece of text as it is ready and
+    /// returns whether anyone still wants more: false ends generation ("cancelled").
     /// Returns the tokens, the text, and why it stopped.
     pub fn generate(
         &mut self,
@@ -508,7 +566,7 @@ impl Llm {
         sampler: &mut Sampler,
         stops: &[&str],
         mut grammar: Option<&mut GrammarMatcher>,
-        on_text: &mut dyn FnMut(&str),
+        on_text: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(Vec<TokenId>, String, &'static str), String> {
         let n_ctx = self.model.cfg.n_ctx;
         let mut out = Vec::new();
@@ -547,8 +605,9 @@ impl Llm {
             text.push_str(&utf8.push(&bytes));
             // Give out what cannot be the start of a stop string; end at one.
             let (stop_at, safe) = stop_scan(&text, emitted, stops);
+            let mut listening = true;
             if safe > emitted {
-                on_text(&text[emitted..safe]);
+                listening = on_text(&text[emitted..safe]);
                 emitted = safe;
             }
             if let Some(at) = stop_at {
@@ -556,12 +615,17 @@ impl Llm {
                 self.extend(kv, chain, &[next], false)?;
                 break "stop";
             }
+            if !listening {
+                // Keep the token (its text went out) without computing what would follow it.
+                self.extend(kv, chain, &[next], false)?;
+                break "cancelled";
+            }
             let more = out.len() < max_tokens && chain.tokens.len() + 1 < n_ctx;
             self.extend(kv, chain, &[next], more)?;
         };
         if stop != "stop" {
             text.push_str(&utf8.finish());
-            if text.len() > emitted {
+            if text.len() > emitted && stop != "cancelled" {
                 on_text(&text[emitted..]);
             }
         }

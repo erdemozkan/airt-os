@@ -139,8 +139,9 @@ pub struct Model {
     /// The output projection; the token embedding again when the model ties them.
     pub out: Mat,
     /// How Q8_0 matrix-vector products are computed (see `quant`); from
-    /// `AIRT_KERNEL` or the CPU when the model is opened.
-    pub kernel: Kernel,
+    /// `AIRT_KERNEL` or the CPU when the model is opened. Always one this CPU
+    /// can run: it is set only through `set_kernel`, which checks.
+    kernel: Kernel,
     /// How the attention cache stores keys and values (see `kvcache`); from
     /// `AIRT_KV` when the model is opened.
     pub kv: KvLayout,
@@ -230,16 +231,27 @@ impl Model {
         let n_ctx = int("context_length").unwrap_or(2048);
         let rms_eps = meta("attention.layer_norm_rms_epsilon").ok().and_then(GgufValue::as_f32).unwrap_or(1e-5);
         let rope_base = meta("rope.freq_base").ok().and_then(GgufValue::as_f32).unwrap_or(10000.0);
-        if n_head == 0 || n_kv_head == 0 || n_head % n_kv_head != 0 || head_dim % 2 != 0 {
+        // Every layer has at least nine tensors, so the file bounds the layer count.
+        if n_layer == 0 || n_layer > header.tensors.len() / 9 {
+            return Err(ModelError::Unsupported(format!("{n_layer} layers in a file of {} tensors", header.tensors.len())));
+        }
+        if n_embd == 0 || n_ff == 0 || n_ctx == 0 {
+            return Err(ModelError::Unsupported(format!("width {n_embd}, feed-forward width {n_ff}, context {n_ctx}")));
+        }
+        // The f32 cache reads keys eight values at a time (`KvLayout::key_dot`).
+        if n_head == 0 || n_kv_head == 0 || n_head % n_kv_head != 0 || head_dim == 0 || head_dim % 8 != 0 {
             return Err(ModelError::Unsupported(format!("attention shape {n_head} heads, {n_kv_head} key/value heads, head size {head_dim}")));
         }
+        let (Some(kv), Some(qd)) = (n_kv_head.checked_mul(head_dim), n_head.checked_mul(head_dim)) else {
+            return Err(ModelError::Unsupported(format!("attention shape {n_head} heads of {head_dim}")));
+        };
         let name = header.metadata.get("general.name").and_then(GgufValue::as_str).unwrap_or(&arch).to_string();
 
         let bytes = weights.as_bytes();
         let mat = |name: &str, rows: usize, cols: usize| -> Result<Mat, ModelError> {
             let info = header.tensors.get(name).ok_or_else(|| ModelError::Missing(name.to_string()))?;
             // GGUF lists the innermost dimension first: a [rows, cols] matrix is stored as dims [cols, rows].
-            if info.dims.len() != 2 || info.dims[0] as usize != cols || info.dims[1] as usize != rows {
+            if info.dims.len() != 2 || info.dims[0] != cols as u64 || info.dims[1] != rows as u64 {
                 return Err(ModelError::Unsupported(format!("{name} has shape {:?}, expected [{cols}, {rows}]", info.dims)));
             }
             let dtype = DType::from_ggml(info.ggml_type).ok_or_else(|| {
@@ -249,7 +261,10 @@ impl Model {
             let row_bytes = dtype
                 .row_bytes(cols)
                 .ok_or_else(|| ModelError::Unsupported(format!("{name}: {cols} columns are not whole {dtype} blocks")))?;
-            let off = header.data_offset.checked_add(info.offset as usize).ok_or_else(|| ModelError::Unsupported(format!("{name} offset")))?;
+            let off = usize::try_from(info.offset)
+                .ok()
+                .and_then(|o| header.data_offset.checked_add(o))
+                .ok_or_else(|| ModelError::Unsupported(format!("{name} offset")))?;
             let end = rows.checked_mul(row_bytes).and_then(|n| off.checked_add(n));
             if end.is_none_or(|e| e > bytes.len()) {
                 return Err(ModelError::Unsupported(format!("{name} runs past the end of the file")));
@@ -258,21 +273,22 @@ impl Model {
         };
         let vec = |name: &str, len: usize| -> Result<Vec<f32>, ModelError> {
             let info = header.tensors.get(name).ok_or_else(|| ModelError::Missing(name.to_string()))?;
-            if info.dims.len() != 1 || info.dims[0] as usize != len || info.ggml_type != 0 {
+            let byte_len = len.checked_mul(4);
+            if info.dims.len() != 1 || info.dims[0] != len as u64 || info.ggml_type != 0 || byte_len.is_none() {
                 return Err(ModelError::Unsupported(format!("{name}: expected {len} f32 values")));
             }
-            let raw = header.tensor_slice(bytes, name, len * 4).ok_or_else(|| ModelError::Unsupported(format!("{name} runs past the end of the file")))?;
+            let raw = header.tensor_slice(bytes, name, byte_len.unwrap_or(0)).ok_or_else(|| ModelError::Unsupported(format!("{name} runs past the end of the file")))?;
             Ok(raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
         };
         let opt_vec = |name: &str, len: usize| -> Result<Option<Vec<f32>>, ModelError> {
             if header.tensors.contains_key(name) { vec(name, len).map(Some) } else { Ok(None) }
         };
 
-        let n_vocab = header.tensors.get("token_embd.weight").map(|t| t.dims.get(1).copied().unwrap_or(0) as usize)
+        let n_vocab = header.tensors.get("token_embd.weight").map(|t| t.dims.get(1).copied().unwrap_or(0))
             .ok_or_else(|| ModelError::Missing("token_embd.weight".into()))?;
+        let n_vocab = usize::try_from(n_vocab).ok().filter(|&n| n > 0)
+            .ok_or_else(|| ModelError::Unsupported(format!("a vocabulary of {n_vocab} tokens")))?;
         let tok_embd = mat("token_embd.weight", n_vocab, n_embd)?;
-        let kv = n_kv_head * head_dim;
-        let qd = n_head * head_dim;
         let mut layers = Vec::with_capacity(n_layer);
         for i in 0..n_layer {
             let p = |s: &str| format!("blk.{i}.{s}");
@@ -298,6 +314,21 @@ impl Model {
         let cfg = ModelConfig { arch, name, n_layer, n_embd, n_ff, n_head, n_kv_head, head_dim, n_ctx, n_vocab, rms_eps, rope_base, rope_neox, rope_factors };
         let kv = KvLayout::new(KvFormat::from_env(), cfg.n_kv_head, cfg.head_dim);
         Ok(Self { weights, header, cfg, tok_embd, layers, out_norm, out, kernel: Kernel::from_env(), kv })
+    }
+
+    /// The kernel the matrix products run on.
+    pub fn kernel(&self) -> Kernel {
+        self.kernel
+    }
+
+    /// Run the matrix products on `kernel` from now on, if this CPU can run
+    /// it; otherwise an error and the kernel stays as it was.
+    pub fn set_kernel(&mut self, kernel: Kernel) -> Result<(), ModelError> {
+        if !kernel.available() {
+            return Err(ModelError::Unsupported(format!("the {kernel} kernel on this CPU")));
+        }
+        self.kernel = kernel;
+        Ok(())
     }
 
     /// Bytes of cache one token occupies: keys and values of every layer.
@@ -511,5 +542,67 @@ mod tests {
         let x: Vec<f32> = (0..32).map(|i| (i as f32 - 15.5) * 0.25).collect();
         let want: f32 = q.iter().zip(&x).map(|(&a, &b)| (a as i8) as f32 * b).sum();
         assert!((dot_q8_block(&q, &x) - want).abs() < 1e-2);
+    }
+
+    /// A GGUF file with `general.architecture = llama`, these u64 values and
+    /// nine empty tensors (as many as one layer has).
+    fn file(meta: &[(&str, u64)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&9u64.to_le_bytes());
+        buf.extend_from_slice(&(meta.len() as u64 + 1).to_le_bytes());
+        push_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut buf, "llama");
+        for (k, v) in meta {
+            push_str(&mut buf, k);
+            buf.extend_from_slice(&10u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for i in 0..9 {
+            push_str(&mut buf, &format!("t{i}"));
+            buf.extend_from_slice(&0u32.to_le_bytes()); // no dimensions
+            buf.extend_from_slice(&0u32.to_le_bytes()); // f32
+            buf.extend_from_slice(&0u64.to_le_bytes()); // offset
+        }
+        buf
+    }
+
+    #[test]
+    fn a_shape_the_file_cannot_have_is_an_error() {
+        let shape = |layers: u64, embd: u64, heads: u64, key: u64| {
+            file(&[
+                ("llama.block_count", layers),
+                ("llama.embedding_length", embd),
+                ("llama.feed_forward_length", 64),
+                ("llama.attention.head_count", heads),
+                ("llama.attention.key_length", key),
+            ])
+        };
+        for (bytes, want) in [
+            (shape(1 << 40, 64, 2, 32), "layers"),
+            (shape(u64::MAX, 64, 2, 32), "layers"),
+            (shape(0, 64, 2, 32), "layers"),
+            (shape(2, 64, 2, 32), "layers"), // tensors for one layer only
+            (shape(1, 0, 2, 32), "width 0"),
+            (shape(1, 64, 0, 32), "attention shape"),
+            (shape(1, 64, 2, 0), "attention shape"),
+            (shape(1, 64, 2, 12), "attention shape"),
+            (shape(1, 64, 1 << 62, 32), "attention shape"),
+            (shape(1, 64, 2, 32), "token_embd.weight"), // the shape is fine; the tensors are not there
+            (file(&[("llama.block_count", 1)]), "embedding_length"),
+            (file(&[("general.alignment", 0)]), "power of two"),
+        ] {
+            let e = match Model::from_bytes(bytes) {
+                Ok(_) => panic!("loaded"),
+                Err(e) => e.to_string(),
+            };
+            assert!(e.contains(want), "{e}");
+        }
     }
 }

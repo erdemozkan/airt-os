@@ -29,11 +29,15 @@ struct Shared {
     sleepers: AtomicUsize,
     panicked: AtomicBool,
     quit: AtomicBool,
+    /// Held by the `run` in progress: a second `run` at the same time (from
+    /// another thread, or from inside a step) panics instead of racing it.
+    busy: AtomicBool,
 }
 
-// SAFETY: `job` is only written by `run` while no worker reads it (every
-// worker has finished the previous step: `pending` is 0) and read by workers
-// after an acquire of the epoch that `run` released after writing it.
+// SAFETY: `job` is only written by `run` while it holds `busy` and no worker
+// reads it (every worker has finished the previous step: `pending` is 0), and
+// read by workers after an acquire of the epoch that `run` released after
+// writing it.
 unsafe impl Sync for Shared {}
 unsafe impl Send for Shared {}
 
@@ -68,6 +72,7 @@ impl Pool {
             sleepers: AtomicUsize::new(0),
             panicked: AtomicBool::new(false),
             quit: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
         });
         let workers = (1..threads)
             .map(|i| {
@@ -96,12 +101,26 @@ impl Pool {
 
     /// Run `f(i)` for every thread index `i` (0 on the calling thread) and
     /// return when all have finished. A panic in a worker is raised here.
+    ///
+    /// One step at a time: calling `run` while another `run` of the same pool
+    /// is in progress (from another thread, or from inside `f`) panics.
     pub fn run(&self, f: &(dyn Fn(usize) + Sync)) {
         if self.workers.is_empty() {
             f(0);
             return;
         }
         let s = &*self.shared;
+        if s.busy.swap(true, Ordering::Acquire) {
+            panic!("Pool::run called while the pool is already running a step");
+        }
+        // Lets go of `busy` on every way out, a panic included.
+        struct Release<'a>(&'a AtomicBool);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _release = Release(&s.busy);
         // SAFETY: every worker finished the previous step (pending is 0), so
         // none reads `job` now; the lifetime is erased because `run` does not
         // return before every worker has finished with it.
@@ -224,6 +243,41 @@ mod tests {
         let r = panic::catch_unwind(AssertUnwindSafe(|| pool.run(&|i| assert!(i != 1, "worker 1 fails"))));
         assert!(r.is_err());
         // The pool still works afterwards.
+        let n = AtomicUsize::new(0);
+        pool.run(&|_| {
+            n.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(n.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_second_run_at_the_same_time_panics() {
+        // From inside a step.
+        let pool = Pool::new(2);
+        let r = panic::catch_unwind(AssertUnwindSafe(|| pool.run(&|i| if i == 0 { pool.run(&|_| {}) })));
+        assert!(r.is_err());
+        // From another thread, while a step runs.
+        let started = AtomicBool::new(false);
+        let release = AtomicBool::new(false);
+        thread::scope(|sc| {
+            sc.spawn(|| {
+                pool.run(&|i| {
+                    if i == 0 {
+                        started.store(true, Ordering::SeqCst);
+                        while !release.load(Ordering::SeqCst) {
+                            std::hint::spin_loop();
+                        }
+                    }
+                })
+            });
+            while !started.load(Ordering::SeqCst) {
+                std::hint::spin_loop();
+            }
+            let r = panic::catch_unwind(AssertUnwindSafe(|| pool.run(&|_| {})));
+            release.store(true, Ordering::SeqCst);
+            assert!(r.is_err());
+        });
+        // Free again afterwards.
         let n = AtomicUsize::new(0);
         pool.run(&|_| {
             n.fetch_add(1, Ordering::Relaxed);

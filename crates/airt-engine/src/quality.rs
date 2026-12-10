@@ -167,7 +167,8 @@ impl Gate {
 }
 
 /// Run `tokens` through `model` (with its current kernel) one at a time and
-/// score each position's prediction of the token after it.
+/// score each position's prediction of the token after it. Stops at the
+/// model's context, or at a token outside its vocabulary.
 pub fn score_tokens(model: &Model, tokens: &[u32], k: usize) -> Vec<ScoreRow> {
     score_tokens_with(model, tokens, k, crate::pool::Pool::default_threads())
 }
@@ -178,7 +179,10 @@ pub fn score_tokens_with(model: &Model, tokens: &[u32], k: usize, threads: usize
     let mut kv = VecKv::new(model);
     let mut rows = Vec::with_capacity(tokens.len().saturating_sub(1));
     for (pos, pair) in tokens.windows(2).enumerate() {
-        engine.forward(model, &mut kv, pair[0], pos, true);
+        // Past the context or outside the vocabulary: the rows so far.
+        if engine.forward(model, &mut kv, pair[0], pos, true).is_err() {
+            break;
+        }
         rows.push(top_log_probs(&engine.logits, k, pair[1]));
     }
     rows

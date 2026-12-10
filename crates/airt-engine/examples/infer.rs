@@ -358,7 +358,7 @@ fn main() {
     let c = &model.cfg;
     eprintln!(
         "model: {} ({}), kernel {}, cache {}, {} layers, width {}, {} heads ({} key/value), vocabulary {}, {} MiB, cache {} KiB/token, loaded in {:.0} ms",
-        c.name, c.arch, model.kernel, model.kv.format, c.n_layer, c.n_embd, c.n_head, c.n_kv_head, c.n_vocab,
+        c.name, c.arch, model.kernel(), model.kv.format, c.n_layer, c.n_embd, c.n_head, c.n_kv_head, c.n_vocab,
         model.file_bytes() >> 20, model.kv_bytes_per_token() >> 10, t0.elapsed().as_secs_f64() * 1e3
     );
 
@@ -388,7 +388,7 @@ fn main() {
         use std::io::Write;
         let mut f = std::io::BufWriter::new(std::fs::File::create(file).expect("cannot create the logits file"));
         for (pos, id) in list.split_whitespace().map(|s| s.parse::<u32>().expect("--score-ids takes numbers")).enumerate() {
-            engine.forward(&model, &mut *kv, id, pos, true);
+            engine.forward(&model, &mut *kv, id, pos, true).expect("forward pass");
             for l in &engine.logits {
                 f.write_all(&l.to_le_bytes()).unwrap();
             }
@@ -399,7 +399,7 @@ fn main() {
     if warm {
         let mut scratch = new_store(&model, &kv_layout, &flags);
         for (i, chunk) in ids.chunks(16).enumerate() {
-            engine.forward_batch(&model, &mut *scratch, chunk, i * 16, Logits::Last);
+            engine.forward_batch(&model, &mut *scratch, chunk, i * 16, Logits::Last).expect("forward pass");
         }
     }
     if profile {
@@ -410,7 +410,7 @@ fn main() {
     let batch: usize = flag("--batch=").and_then(|v| v.parse().ok()).filter(|&b| b >= 1).unwrap_or(16);
     for (i, chunk) in ids.chunks(batch).enumerate() {
         let last = (i + 1) * batch >= ids.len();
-        engine.forward_batch(&model, &mut *kv, chunk, i * batch, if last { Logits::Last } else { Logits::None });
+        engine.forward_batch(&model, &mut *kv, chunk, i * batch, if last { Logits::Last } else { Logits::None }).expect("forward pass");
     }
     let prefill = t1.elapsed().as_secs_f64();
     let prefill_times = engine.profile.replace(PhaseTimes::default());
@@ -442,7 +442,7 @@ fn main() {
         let draft = if draft_max > 0 { airt_engine::draft::lookup_draft(&ctx, draft_max.min(max_tokens - out.len())) } else { Vec::new() };
         passes += 1;
         if draft.is_empty() {
-            engine.forward(&model, &mut *kv, next, pos, true);
+            engine.forward(&model, &mut *kv, next, pos, true).expect("forward pass");
             if !fixed_pos {
                 pos += 1;
             }
@@ -462,7 +462,7 @@ fn main() {
         }
         let mut batch = vec![next];
         batch.extend_from_slice(&draft);
-        engine.forward_batch(&model, &mut *kv, &batch, pos, Logits::All);
+        engine.forward_batch(&model, &mut *kv, &batch, pos, Logits::All).expect("forward pass");
         drafted += draft.len();
         // Row i holds the scores after batch[i]: keep drafted tokens while the model agrees.
         let mut i = 0;

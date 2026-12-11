@@ -112,10 +112,34 @@ Each request carries the whole conversation (`chat_messages` in `airt-protocol`)
 | `AIRT_GATEWAY_MAX_CONNECTIONS` | 32 | connections at once |
 | `AIRT_GATEWAY_MAX_BODY` | 1 MiB | the largest request body (then 413) |
 | `AIRT_GATEWAY_MAX_TOKENS` | 1024 | a reply's length when the request gives none |
+| `AIRT_GATEWAY_TLS_CERT` | none | with `AIRT_GATEWAY_TLS_KEY`: HTTPS only, with this certificate (PEM, the chain if there is one) |
+| `AIRT_GATEWAY_TLS_KEY` | none | the certificate's private key (PEM: PKCS#8, PKCS#1 or SEC1; EC or RSA), read once at start |
 
 Every `/v1/` request needs `Authorization: Bearer KEY`; a missing or wrong key gets 401. Keys are compared in constant time and never written to the log, which has one line per request on stderr: time, key name, method, path, status, prompt, completion and reused tokens, why the reply stopped, milliseconds (no prompt or reply text). The gateway speaks HTTP/1.1 with keep-alive and request bodies with Content-Length only; a client that goes away mid-reply ends its generation in `airtd`.
 
-There is no TLS in this version: the key and the conversation cross the network readable. Use it on a trusted network or behind a proxy that terminates TLS, and keep the default loopback address otherwise.
+### HTTPS
+
+Without a certificate the gateway speaks plain HTTP, and the key and the conversation cross the network readable: keep it on the loopback address or a trusted network. With `AIRT_GATEWAY_TLS_CERT` and `AIRT_GATEWAY_TLS_KEY` it speaks HTTPS only (TLS 1.2 and 1.3, through [rustls](https://github.com/rustls/rustls) with the *ring* crypto library); one without the other stops it at start. A plain-HTTP request to it gets a short 400 (`https_required`) and is closed. A handshake must finish within 10 seconds, and all the limits above hold as before.
+
+`os-image/make-tls-cert.sh` makes a certificate with `openssl`: a small authority (`ca.pem`, for clients) that signs one EC P-256 certificate for `localhost`, `127.0.0.1` and the names you give, then forgets its own key.
+
+```bash
+./os-image/make-tls-cert.sh ~/.airt-tls 192.168.1.20 airt.lan     # cert.pem, key.pem (0600), ca.pem
+AIRT_GATEWAY_ADDR=0.0.0.0:8443 AIRT_GATEWAY_KEYS=~/.airt-keys \
+  AIRT_GATEWAY_TLS_CERT=~/.airt-tls/cert.pem AIRT_GATEWAY_TLS_KEY=~/.airt-tls/key.pem ./target/release/airt-gateway &
+curl --cacert ~/.airt-tls/ca.pem https://127.0.0.1:8443/v1/models -H "Authorization: Bearer $KEY"
+```
+
+Clients trust `ca.pem` rather than the system's list. With `openai` in Python (httpx comes with it):
+
+```python
+import httpx
+from openai import OpenAI
+client = OpenAI(base_url="https://192.168.1.20:8443/v1", api_key="k-...",
+                http_client=httpx.Client(verify="/path/to/ca.pem"))
+```
+
+A certificate from a public authority (for a name it can check) works too, and then clients need nothing.
 
 ## Simulated devices
 
@@ -148,7 +172,7 @@ On the 2017 MacBook Pro (i7-7567U) in UTM with 4 virtual CPUs, the x86_64 image'
 |---|---|
 | [`crates/airtd`](crates/airtd) | the runtime daemon: sessions, the model, the cache, the simulated device, a Unix socket |
 | [`crates/airt-cli`](crates/airt-cli) | the command-line client |
-| [`crates/airt-gateway`](crates/airt-gateway) | an OpenAI-style HTTP API in front of `airtd`, with access keys and limits per key (std only, no TLS) |
+| [`crates/airt-gateway`](crates/airt-gateway) | an OpenAI-style HTTP API in front of `airtd`, with access keys and limits per key (std threads; HTTPS with rustls) |
 | [`crates/airt-engine`](crates/airt-engine) | the CPU inference engine: GGUF reader, tokenizer, kernels, forward pass, sampling, JSON grammar, device cost model |
 | [`crates/airt-kv`](crates/airt-kv) | the paged attention cache: fixed-size blocks, copy-on-write forks, shared prefixes, eviction from RAM to a swap file |
 | [`crates/airt-protocol`](crates/airt-protocol) | the messages between `airtd` and its clients |

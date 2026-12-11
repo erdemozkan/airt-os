@@ -1,8 +1,9 @@
 //! A small HTTP/1.1 server side: request heads, request bodies with Content-Length only, and
 //! responses with Content-Length or chunked. Anything ambiguous in a head is refused.
 
-use std::io::{self, Read};
-use std::net::TcpStream;
+use crate::tls::TlsStream;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::os::unix::io::AsRawFd;
 use std::time::{Duration, Instant};
 
@@ -198,25 +199,55 @@ fn is_timeout(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
 }
 
+/// A client's stream: plain TCP, or TLS over it.
+pub enum Stream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream>),
+}
+
 /// A client connection: the stream, and bytes read from it that no request has used yet (the
 /// start of a pipelined request).
 pub struct Conn {
-    pub stream: TcpStream,
+    stream: Stream,
     buf: Vec<u8>,
 }
 
 impl Conn {
-    pub fn new(stream: TcpStream) -> Self {
+    pub fn new(stream: Stream) -> Self {
         Self { stream, buf: Vec::new() }
     }
 
     /// Read once, waiting at most `wait`.
     fn fill(&mut self, wait: Duration) -> io::Result<usize> {
-        self.stream.set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+        let wait = wait.max(Duration::from_millis(1));
         let mut chunk = [0u8; 16 << 10];
-        let n = self.stream.read(&mut chunk)?;
+        let n = match &mut self.stream {
+            Stream::Plain(s) => {
+                s.set_read_timeout(Some(wait))?;
+                s.read(&mut chunk)?
+            }
+            Stream::Tls(s) => s.read_within(&mut chunk, wait)?,
+        };
         self.buf.extend_from_slice(&chunk[..n]);
         Ok(n)
+    }
+
+    /// Send all of `data` (each write to the socket waits at most its write timeout).
+    pub fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        match &mut self.stream {
+            Stream::Plain(s) => s.write_all(data),
+            Stream::Tls(s) => s.write_all(data),
+        }
+    }
+
+    /// Close the connection (TLS: with close_notify).
+    pub fn close(&mut self) {
+        match &mut self.stream {
+            Stream::Plain(s) => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+            Stream::Tls(s) => s.close(),
+        }
     }
 
     /// The next request's head: its first byte within `idle`, all of it within `limit` of that.
@@ -274,10 +305,14 @@ impl Conn {
     /// Whether the client has closed its side or reset the connection, checked without
     /// waiting and without taking any byte it sent. (A client that only shuts down its
     /// sending side while it waits reads as gone too.)
-    pub fn client_gone(&self) -> bool {
+    pub fn client_gone(&mut self) -> bool {
+        let s = match &mut self.stream {
+            Stream::Plain(s) => s,
+            Stream::Tls(s) => return s.client_gone(),
+        };
         let mut b = [0u8; 1];
         // SAFETY: `b` is valid for writes of one byte; MSG_PEEK leaves the byte in the socket.
-        let n = unsafe { libc::recv(self.stream.as_raw_fd(), b.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+        let n = unsafe { libc::recv(s.as_raw_fd(), b.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
         match n {
             0 => true,
             n if n > 0 => false,

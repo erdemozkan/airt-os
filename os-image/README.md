@@ -86,17 +86,18 @@ boot (any slot: virtio, SCSI, NVMe or SATA), add room for large models and a pla
 | label | mounted at | options | holds |
 |---|---|---|---|
 | `airt-models` | `/models` | `ro,nodev,nosuid,noexec` | GGUF files; airtd loads the first `*.gguf` (by name) at boot, `airt-cli load NAME` the others |
-| `airt-data` | `/data` | `rw,nodev,nosuid,noexec` | `/data/airt/settings`, `/data/airt/gateway-keys`, and `/data/airt/run`: airtd's swap file and audit log |
+| `airt-data` | `/data` | `rw,nodev,nosuid,noexec` | `/data/airt/settings`, `/data/airt/gateway-keys`, `/data/airt/tls/` (the gateway's certificate and key), and `/data/airt/run`: airtd's swap file and audit log |
 
 ```bash
 ./os-image/make-models-disk.sh models.img dist/cache/models/Qwen3-0.6B-Q8_0.gguf    # the files plus a small margin
 ./os-image/make-data-disk.sh data.img 2048 settings.txt gateway-keys.txt            # 2 GiB; both files optional
+./os-image/make-data-disk.sh --tls tls/ data.img 2048 settings.txt gateway-keys.txt  # with tls/cert.pem and tls/key.pem
 AIRT_MODELS=none ./os-image/build-image.sh arm64                                   # a small image: the model comes from the disk
 ```
 
 Both scripts need e2fsprogs (`brew install e2fsprogs`; the keg is found without being on `PATH`), use no
 mount and no root, and refuse to overwrite an existing file. Every file on the disks belongs to root; models
-are mode 0444 and the keys file 0600. The models disk has no journal, since it is only ever mounted read-only.
+are mode 0444, the keys file and the TLS key 0600. The models disk has no journal, since it is only ever mounted read-only.
 
 With a data disk, `/init` makes `/data/airt/run` (mode 0700, owned by the user airtd runs as) and points
 `AIRT_RUNTIME_DIR` at it, so the swap file really frees memory and the audit log lasts; the socket stays in
@@ -118,11 +119,13 @@ or a bad value is reported by line number and ignored.
 | `NET_DNS` | up to three IPv4 addresses, comma-separated (for `static`) | none |
 | `GATEWAY` | `on`, `off` | `off` |
 | `GATEWAY_PORT` | 1-65535 | `8080` |
+| `GATEWAY_TLS` | `on`, `off` (HTTPS, see below) | `off` |
 
 ### Network
 
 Off unless asked for. The kernel command line wins over the settings file:
-`airt.net=dhcp`, `airt.net=off` or `airt.net=static:ADDR/PREFIX,GW[,DNS]`, and `airt.gateway=on|off`.
+`airt.net=dhcp`, `airt.net=off` or `airt.net=static:ADDR/PREFIX,GW[,DNS]`, `airt.gateway=on|off` and
+`airt.gateway.tls=on|off`.
 Loopback is always up. With the network on, `/init` loads `af_packet` and the drivers for virtio, Intel e1000 and e1000e network
 cards (other cards need their module added to `build-image.sh`), then runs busybox
 `udhcpc` with its own small hook (`os-image/udhcpc.script`), which sets the address, the default route and
@@ -141,6 +144,35 @@ unprivileged user `airt` (uid 1000, through busybox `su`), and so does airtd in 
 other users. root's `airt-cli` on the console still reaches it. The keys file is handed to `airt` (mode 0600)
 and the gateway's output goes to `/data/airt/run/gateway.log`. If any condition is missing, the boot screen
 says which and the gateway is not started.
+
+#### HTTPS
+
+Without TLS the keys and the conversations cross the network readable. For HTTPS, make a certificate on the
+Mac, put it on the data disk and turn it on:
+
+```bash
+./os-image/make-tls-cert.sh tls 192.168.1.50 airt.lan       # the guest's address or name; also localhost, 127.0.0.1
+printf 'NET=dhcp\nGATEWAY=on\nGATEWAY_TLS=on\n' > settings.txt
+./os-image/make-data-disk.sh --tls tls data.img 2048 settings.txt gateway-keys.txt
+```
+
+`make-tls-cert.sh` writes `cert.pem` (EC P-256), `key.pem` (mode 0600) and `ca.pem`, the small authority
+that signed the certificate and then forgot its own key. With `GATEWAY_TLS=on` (or `airt.gateway.tls=on`),
+`/init` checks that `/data/airt/tls/cert.pem` and `key.pem` exist, hands the key to `airt` (mode 0600) and
+starts the gateway with `AIRT_GATEWAY_TLS_CERT` and `AIRT_GATEWAY_TLS_KEY`: it then speaks HTTPS only, and a
+plain-HTTP request gets a 400 that says to use https. Without the files it is not started at all (never plain
+HTTP instead), and the boot screen says so; a certificate or key it cannot use stops it at once, and the boot
+screen shows why. Clients trust `ca.pem`:
+
+```bash
+curl --cacert tls/ca.pem https://192.168.1.50:8080/health
+```
+```python
+OpenAI(base_url="https://192.168.1.50:8080/v1", api_key=KEY, http_client=httpx.Client(verify="tls/ca.pem"))
+```
+
+A machine just booted without a hardware random source (QEMU with UEFI, for one) may take some seconds before
+the gateway can load its key; it listens from the start, so early clients wait rather than fail.
 
 ### What does not change
 
@@ -177,7 +209,9 @@ and a bad line is reported, the guest has a 10.0.2.x address and fetches a file 
 on the Mac's loopback, a chat answers, the data disk is clean afterwards); with no disk and no network (as
 before; `--plain IMAGE` boots another image there, e.g. a selftest image with the model packed); and with
 `airt.net=static:...` on the command line, which wins over the settings file. `--gateway` (for an image with
-`airt-gateway`) also turns the gateway on and asks it for an HTTP answer through the forwarded port.
+`airt-gateway`) also turns the gateway on and asks it for an HTTP answer through the forwarded port;
+`--gateway --tls` does it over HTTPS with a new certificate on the data disk, and checks that plain HTTP is
+refused and that the key is the gateway user's, mode 0600.
 `--only-disks` runs the first boot only, for the slow x86_64 image.
 
 ## Boot test without a VM (arm64)

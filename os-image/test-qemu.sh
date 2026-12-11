@@ -11,6 +11,9 @@
 #                       a selftest image with a packed model also chats there)
 #   --gateway           the image carries an airt-gateway: turn it on and
 #                       check it starts as user airt and answers over HTTP
+#   --tls               with --gateway: HTTPS (GATEWAY_TLS=on and a new
+#                       certificate on the data disk); checks it answers over
+#                       HTTPS with that certificate and refuses plain HTTP
 #   --only-disks        only the first boot (for the slow x86_64 emulation)
 #
 # Boot 1: both disks and DHCP. Checks the models disk is mounted read-only and
@@ -29,14 +32,15 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 CACHE_DIR="${AIRT_CACHE_DIR:-$ROOT_DIR/dist/cache}"
 MODEL="$CACHE_DIR/models/SmolLM2-135M-Instruct-Q8_0.gguf"
-PLAIN=""; GATEWAY=0; ONLY_DISKS=0; IMG=""
+PLAIN=""; GATEWAY=0; TLS=0; ONLY_DISKS=0; IMG=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --model) MODEL="$2"; shift 2 ;;
     --plain) PLAIN="$2"; shift 2 ;;
     --gateway) GATEWAY=1; shift ;;
+    --tls) TLS=1; shift ;;
     --only-disks) ONLY_DISKS=1; shift ;;
-    -h|--help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "error: unknown option $1" >&2; exit 2 ;;
     *) IMG="$1"; shift ;;
   esac
@@ -44,6 +48,7 @@ done
 [ -n "$IMG" ] && [ -f "$IMG" ] || { echo "error: give a selftest image (AIRT_SELFTEST=1 ./os-image/build-image.sh arm64)" >&2; exit 2; }
 [ -f "$MODEL" ] || { echo "error: no model at $MODEL (--model FILE.gguf)" >&2; exit 2; }
 PLAIN="${PLAIN:-$IMG}"
+[ "$TLS" = 0 ] || [ "$GATEWAY" = 1 ] || { echo "error: --tls goes with --gateway" >&2; exit 2; }
 case "$(basename "$IMG")" in *x86_64*|*amd64*) ARCH=x86_64; TIMEOUT="${AIRT_TEST_TIMEOUT:-3600}" ;; *) ARCH=arm64; TIMEOUT="${AIRT_TEST_TIMEOUT:-900}" ;; esac
 command -v python3 >/dev/null || { echo "error: python3 not found" >&2; exit 2; }
 
@@ -94,13 +99,19 @@ case "$FWD_PORT" in 8787|8790|8792) FWD_PORT="$(free_port)" ;; esac
   echo "COLOR=blue"
   echo "NET_GW=300.1.1.1"
   if [ "$GATEWAY" = 1 ]; then echo "GATEWAY=on"; echo "GATEWAY_PORT=8080"; fi
+  if [ "$TLS" = 1 ]; then echo "GATEWAY_TLS=on"; fi
 } > "$WORK/settings"
 KEYS=""
 if [ "$GATEWAY" = 1 ]; then
   echo "sk-test-$RANDOM$RANDOM" > "$WORK/keys"
   KEYS="$WORK/keys"
 fi
-"$ROOT_DIR/os-image/make-data-disk.sh" "$WORK/data.img" 256 "$WORK/settings" "$KEYS" >/dev/null
+TLS_ARGS=()
+if [ "$TLS" = 1 ]; then
+  "$ROOT_DIR/os-image/make-tls-cert.sh" "$WORK/tls" 10.0.2.15 >/dev/null
+  TLS_ARGS=(--tls "$WORK/tls")
+fi
+"$ROOT_DIR/os-image/make-data-disk.sh" ${TLS_ARGS[@]+"${TLS_ARGS[@]}"} "$WORK/data.img" 256 "$WORK/settings" "$KEYS" >/dev/null
 printf 'fetch http://10.0.2.2:%s/probe.txt\nquality off\n' "$HTTP_PORT" > "$WORK/selftest"
 E2=/opt/homebrew/opt/e2fsprogs/sbin
 [ -x "$E2/debugfs" ] || E2=/usr/local/opt/e2fsprogs/sbin
@@ -126,18 +137,28 @@ check_not() { # check_not LOG "description" FIXED: FIXED is not in LOG
 }
 
 # boot N LOG run-qemu-args...: boot until the guest powers off or the timeout.
-HTTP_ANSWER=""
+HTTP_ANSWER=""; PLAIN_ANSWER=""
 boot() {
   local log="$1"; shift
   QEMU_PIDFILE="$WORK/qemu.pid"
   rm -f "$QEMU_PIDFILE" "$log"
   "$ROOT_DIR/os-image/run-qemu.sh" --log "$log" --pidfile "$QEMU_PIDFILE" "$@" 2>"$log.qemu" &
   local rq=$! t=0
-  HTTP_ANSWER=""
+  HTTP_ANSWER=""; PLAIN_ANSWER=""
   while kill -0 "$rq" 2>/dev/null && [ "$t" -lt "$TIMEOUT" ]; do
     # With the gateway on, ask it over the forwarded port while the guest runs.
-    if [ "$GATEWAY" = 1 ] && [ -z "$HTTP_ANSWER" ] && grep -q 'Gateway: airt-gateway on' "$log" 2>/dev/null; then
-      HTTP_ANSWER="$(curl -s -m 5 -i "http://127.0.0.1:$FWD_PORT/" 2>/dev/null | head -n 1 | tr -d '\r' || true)"
+    if [ "$GATEWAY" = 1 ] && grep -q 'Gateway: airt-gateway on' "$log" 2>/dev/null; then
+      if [ "$TLS" = 0 ] && [ -z "$HTTP_ANSWER" ]; then
+        HTTP_ANSWER="$(curl -s -m 5 -i "http://127.0.0.1:$FWD_PORT/" 2>/dev/null | head -n 1 | tr -d '\r' || true)"
+      elif [ "$TLS" = 1 ] && [ -z "$HTTP_ANSWER" ]; then
+        # HTTPS with the test certificate (the first answer may take some seconds: the
+        # guest may wait for random numbers before it can load the key).
+        HTTP_ANSWER="$(curl -s -m 5 -i --cacert "$WORK/tls/ca.pem" "https://127.0.0.1:$FWD_PORT/health" 2>/dev/null | head -n 1 | tr -d '\r' || true)"
+      fi
+      if [ "$TLS" = 1 ] && [ -n "$HTTP_ANSWER" ] && [ -z "$PLAIN_ANSWER" ]; then
+        # Then plain HTTP must get only the "use https" 400.
+        PLAIN_ANSWER="$(curl -s -m 5 "http://127.0.0.1:$FWD_PORT/health" 2>/dev/null | head -c 300 || true)"
+      fi
     fi
     sleep 2
     t=$((t + 2))
@@ -185,6 +206,16 @@ if [ "$GATEWAY" = 1 ]; then
   else
     echo "  FAIL  no HTTP answer on 127.0.0.1:$FWD_PORT (got: '$HTTP_ANSWER')"
     FAILS=$((FAILS + 1))
+  fi
+  if [ "$TLS" = 1 ]; then
+    check "$L1" "the gateway speaks HTTPS only"      "[init] Gateway: HTTPS only (certificate /data/airt/tls/cert.pem)"
+    check "$L1" "the TLS key belongs to airt, 0600"  "tls key: 600 airt"
+    if printf '%s' "$PLAIN_ANSWER" | grep -q 'https_required'; then
+      echo "  ok    plain HTTP is refused (use https)"
+    else
+      echo "  FAIL  plain HTTP was not refused (got: '$PLAIN_ANSWER')"
+      FAILS=$((FAILS + 1))
+    fi
   fi
 else
   check "$L1" "airtd runs as root without the gateway" "airtd user: root"

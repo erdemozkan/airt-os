@@ -7,3 +7,7 @@ edition.workspace = true
 airt-protocol = { path = "../airt-protocol" }
 serde_json.workspace = true
 libc = "0.2"
+# TLS for HTTPS (ring as the crypto provider; no aws-lc-rs, no logging).
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+# Its PEM parsing reads the certificate and key files.
+rustls-pki-types = { version = "1.16", default-features = false, features = ["std"] }

@@ -76,13 +76,15 @@ is_dns_list() {
     return 0
 }
 
-# Kernel command line: airt.net=dhcp|off|static:ADDR/PREFIX,GW[,DNS] and
-# airt.gateway=on|off. They win over /data/airt/settings.
-CMD_NET=""; CMD_GATEWAY=""
+# Kernel command line: airt.net=dhcp|off|static:ADDR/PREFIX,GW[,DNS],
+# airt.gateway=on|off and airt.gateway.tls=on|off. They win over
+# /data/airt/settings.
+CMD_NET=""; CMD_GATEWAY=""; CMD_GATEWAY_TLS=""
 for arg in $(cat /proc/cmdline); do
     case "$arg" in
         airt.net=*) CMD_NET="${arg#airt.net=}" ;;
         airt.gateway=*) CMD_GATEWAY="${arg#airt.gateway=}" ;;
+        airt.gateway.tls=*) CMD_GATEWAY_TLS="${arg#airt.gateway.tls=}" ;;
     esac
 done
 
@@ -128,7 +130,7 @@ fi
 # /data/airt/settings: KEY=VALUE lines, '#' comments. Only the keys below are
 # read, each value is checked, and nothing in the file is run (no eval, no
 # source). A bad line is reported and ignored.
-S_NET=""; S_NET_ADDR=""; S_NET_GW=""; S_NET_DNS=""; S_GATEWAY=""; S_GATEWAY_PORT=""
+S_NET=""; S_NET_ADDR=""; S_NET_GW=""; S_NET_DNS=""; S_GATEWAY=""; S_GATEWAY_PORT=""; S_GATEWAY_TLS=""
 SETTINGS=/data/airt/settings
 if [ "$DATA_DISK" = 1 ] && [ -f "$SETTINGS" ] && [ ! -L "$SETTINGS" ]; then
     n=0
@@ -147,11 +149,12 @@ if [ "$DATA_DISK" = 1 ] && [ -f "$SETTINGS" ] && [ ! -L "$SETTINGS" ]; then
             NET_DNS) is_dns_list "$val" && { S_NET_DNS="$val"; ok=1; } ;;
             GATEWAY) case "$val" in on|off) S_GATEWAY="$val"; ok=1 ;; esac ;;
             GATEWAY_PORT) is_port "$val" && { S_GATEWAY_PORT="$val"; ok=1; } ;;
+            GATEWAY_TLS) case "$val" in on|off) S_GATEWAY_TLS="$val"; ok=1 ;; esac ;;
             *) echo "[init] settings line $n: unknown key, ignored"; continue ;;
         esac
         [ "$ok" = 1 ] || echo "[init] settings line $n: bad value for $key, ignored"
     done < "$SETTINGS"
-    echo "[init] Settings: $SETTINGS read (NET=${S_NET:-unset} GATEWAY=${S_GATEWAY:-unset})"
+    echo "[init] Settings: $SETTINGS read (NET=${S_NET:-unset} GATEWAY=${S_GATEWAY:-unset} GATEWAY_TLS=${S_GATEWAY_TLS:-unset})"
 fi
 
 # Network: off unless airt.net= or NET= asks for it. Loopback is always up.
@@ -265,12 +268,22 @@ fi
 
 # The gateway (an HTTP front for airtd): only with /usr/bin/airt-gateway in the
 # image, GATEWAY=on (airt.gateway=on wins), the network up and a keys file.
+# GATEWAY_TLS=on (airt.gateway.tls= wins): HTTPS only, with the certificate
+# and key in /data/airt/tls; without them the gateway is not started at all
+# (never plain HTTP instead).
 GATEWAY_WANT="${CMD_GATEWAY:-${S_GATEWAY:-off}}"
 GATEWAY_PORT="${S_GATEWAY_PORT:-8080}"
 GATEWAY_KEYS=/data/airt/gateway-keys
+GATEWAY_TLS="${CMD_GATEWAY_TLS:-${S_GATEWAY_TLS:-off}}"
+GATEWAY_CERT=/data/airt/tls/cert.pem
+GATEWAY_KEY=/data/airt/tls/key.pem
 GATEWAY_GO=0
 if [ "$GATEWAY_WANT" = on ]; then
-    if [ ! -x /usr/bin/airt-gateway ]; then
+    if [ "$GATEWAY_TLS" != on ] && [ "$GATEWAY_TLS" != off ]; then
+        echo "[init] Gateway: not started (airt.gateway.tls=$GATEWAY_TLS: not on or off)"
+    elif [ "$GATEWAY_TLS" = on ] && { [ "$DATA_DISK" != 1 ] || [ ! -f "$GATEWAY_CERT" ] || [ -L "$GATEWAY_CERT" ] || [ ! -f "$GATEWAY_KEY" ] || [ -L "$GATEWAY_KEY" ]; }; then
+        echo "[init] Gateway: not started (GATEWAY_TLS=on needs $GATEWAY_CERT and $GATEWAY_KEY on a data disk; no plain HTTP instead)"
+    elif [ ! -x /usr/bin/airt-gateway ]; then
         echo "[init] Gateway: not started (this image has no /usr/bin/airt-gateway)"
     elif [ "$NET_UP" != 1 ]; then
         echo "[init] Gateway: not started (the network is not up)"
@@ -381,15 +394,34 @@ if [ "$GATEWAY_GO" = 1 ]; then
     else
         # The keys file belongs to the gateway's user, mode 0600.
         chown airt:airt "$GATEWAY_KEYS" && chmod 0600 "$GATEWAY_KEYS"
+        if [ "$GATEWAY_TLS" = on ]; then
+            # So is the TLS key; the certificate is public.
+            chown airt:airt "$GATEWAY_KEY" && chmod 0600 "$GATEWAY_KEY"
+            chmod 0644 "$GATEWAY_CERT"
+            chmod 0755 /data/airt/tls
+        fi
         GATEWAY_LOG="${AIRT_RUNTIME_DIR:-/run/airt}/gateway.log"
         : >> "$GATEWAY_LOG" && chown airt:airt "$GATEWAY_LOG" && chmod 0600 "$GATEWAY_LOG"
         (
             export AIRT_GATEWAY_ADDR="0.0.0.0:$GATEWAY_PORT"
             export AIRT_GATEWAY_KEYS="$GATEWAY_KEYS"
+            if [ "$GATEWAY_TLS" = on ]; then
+                export AIRT_GATEWAY_TLS_CERT="$GATEWAY_CERT"
+                export AIRT_GATEWAY_TLS_KEY="$GATEWAY_KEY"
+            fi
             exec su -s /bin/sh -c 'exec /usr/bin/airt-gateway' airt
         ) >>"$GATEWAY_LOG" 2>&1 </dev/null &
         GATEWAY_PID=$!
         echo "[init] Gateway: airt-gateway on 0.0.0.0:$GATEWAY_PORT (user airt, pid $GATEWAY_PID, log $GATEWAY_LOG)"
+        [ "$GATEWAY_TLS" = on ] && echo "[init] Gateway: HTTPS only (certificate $GATEWAY_CERT)"
+        # A certificate or key it cannot use stops it at once: say why here.
+        # (An exited child stays a zombie, state Z, until it is waited for.)
+        sleep 0.3
+        state="$(cut -d' ' -f3 "/proc/$GATEWAY_PID/stat" 2>/dev/null)"
+        if [ -z "$state" ] || [ "$state" = Z ]; then
+            echo "[init] Gateway: stopped at once: $(tail -n 1 "$GATEWAY_LOG" | head -c 300)"
+            GATEWAY_PID=""
+        fi
     fi
 fi
 
@@ -478,8 +510,15 @@ if grep -q 'airt.selftest' /proc/cmdline; then
         done < /data/airt/selftest
     fi
     if [ -n "$GATEWAY_PID" ]; then
+        # Until it listens (with TLS, loading the key may wait some seconds for the
+        # kernel's random numbers on a machine without a hardware source), at most 30 s.
+        i=0
+        while [ "$i" -lt 60 ] && ! grep -q 'listening on' "$GATEWAY_LOG" 2>/dev/null; do
+            sleep 0.5; i=$((i + 1))
+        done
         sleep 1
         echo "gateway pid $GATEWAY_PID user: $(stat -c '%U' /proc/$GATEWAY_PID 2>/dev/null || echo gone)"
+        [ "$GATEWAY_TLS" != on ] || echo "tls key: $(stat -c '%a %U' "$GATEWAY_KEY" 2>/dev/null)"
     fi
     if [ "$QUALITY" = on ]; then
         for m in /models/*.gguf; do /usr/bin/airt-quality "$m"; done

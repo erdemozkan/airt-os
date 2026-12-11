@@ -174,7 +174,7 @@ The key is checked before the body is read and before the body size is checked.
 | Limit | Default | Setting | Code |
 |---|---|---|---|
 | Listen address | `127.0.0.1:8080` (the image uses `0.0.0.0:GATEWAY_PORT`) | `AIRT_GATEWAY_ADDR` | `main.rs` |
-| Connections at once (more get 503 and are closed) | 32 (at least 1) | `AIRT_GATEWAY_MAX_CONNECTIONS` | `server.rs`, `serve` |
+| Connections at once (more get 503 and are closed; over HTTPS only closed) | 32 (at least 1) | `AIRT_GATEWAY_MAX_CONNECTIONS` | `server.rs`, `serve` |
 | Request body | 1 MiB; larger: 413 and the connection is closed | `AIRT_GATEWAY_MAX_BODY` | `Gateway::route` |
 | Requests in flight per key | 2 (at least 1); more: 429 with `Retry-After: 1` | `AIRT_GATEWAY_KEY_CONCURRENCY` | `keys.rs`, `Limiter::admit` |
 | Requests per minute per key (a bucket that holds one minute's worth); 0: no limit | 60; more: 429 with `Retry-After` | `AIRT_GATEWAY_KEY_RPM` | `Limiter::admit` |
@@ -226,7 +226,32 @@ which cancels the generation; the log line shows status 499 and `stop=client_gon
 
 ### HTTPS
 
-Being added on this branch; this section is completed when it lands.
+With `AIRT_GATEWAY_TLS_CERT` and `AIRT_GATEWAY_TLS_KEY` the gateway speaks HTTPS only; without
+both it speaks plain HTTP, and access keys and chats cross the network readable.
+
+| Item | Value | Code |
+|---|---|---|
+| Library | rustls 0.23 with the *ring* crypto provider (no aws-lc-rs, no OpenSSL); `rustls-pki-types` reads the PEM files | `tls.rs`, `load_config` |
+| Versions and ciphers | TLS 1.3 and 1.2, rustls's defaults for *ring* (AEAD suites with ECDHE only); ALPN `http/1.1` | `load_config` |
+| Settings | both variables or neither; one alone: the gateway does not start | `main.rs`, `tls_files` |
+| Certificate and key | PEM files read once at start; the key PKCS#8, PKCS#1 or SEC1 (EC or RSA) and it must match the first certificate, else the gateway does not start. Error messages name the file and the problem, never its contents | `load_config`, `pem_error` |
+| Client certificates | none asked for; access keys authenticate | `with_no_client_auth` |
+| Handshake | all of it within 10 s of the connection's start (reads and writes), then the usual limits; it runs on the connection's thread, so it holds one of `AIRT_GATEWAY_MAX_CONNECTIONS` until it ends | `tls::accept`, `Config::handshake_timeout` |
+| Plain HTTP on the port | noticed by the first byte (an uppercase letter, where TLS starts with 0x16): a 400 `https_required` in plain HTTP, the request is not read, the connection closed | `server.rs`, `open_stream` |
+| Connections over the limit | closed without an answer (a TLS client could not read a plain 503) | `serve` |
+| Reads after the handshake | each read of a request head or body within its time limit in all, however the client splits its records | `TlsStream::read_within` |
+| A client that leaves mid-reply | a reset, the end of the stream, a `close_notify` or broken TLS cancels the generation, as over HTTP | `TlsStream::client_gone` |
+| Closing | `close_notify` when it can go within 200 ms, then the socket closed | `TlsStream::close` |
+
+Loading an EC key and every handshake take random numbers from the kernel (`getrandom`). A machine
+just booted without a hardware source may make the gateway wait for them; it listens before it
+loads the key, so clients wait in the queue rather than being refused.
+
+`os-image/make-tls-cert.sh` makes the certificate with `openssl`: a small authority signs one EC
+P-256 server certificate (`CA:FALSE`, `serverAuth`, the names given plus `localhost`, `127.0.0.1`,
+`::1`; 825 days), and the authority's key is deleted once it has signed, so `ca.pem` can vouch for
+nothing else. The server key is written with mode 0600. In the image, see
+[Gateway keys file](#gateway-keys-file) for how `/init` handles the files.
 
 ---
 
@@ -266,7 +291,7 @@ Read by `os-image/init`. Other arguments are ignored by `/init`.
 |---|---|---|
 | `airt.net=` | `dhcp`, `off`, `static:ADDR/PREFIX,GW[,DNS]` (each an IPv4 dotted quad, prefix 0-32); anything else: network off | wins over the settings file |
 | `airt.gateway=` | `on` starts the gateway; anything else leaves it off | wins over the settings file |
-| `airt.gateway.tls=` | `on`, `off`; anything else: the gateway is not started (part of the HTTPS work, see [HTTPS](#https)) | wins over the settings file |
+| `airt.gateway.tls=` | `on`, `off`; anything else: the gateway is not started (see [HTTPS](#https)) | wins over the settings file |
 | `airt.vsock=` | a port 1-65535 (`is_port`); otherwise not served | starts the vsock bridge |
 | `airt.device=` | passed to airtd as `AIRT_DEVICE`; airtd accepts only a known preset | sets the simulated device |
 | `airt.keymap=` | a name; the keymap file is loaded only if it exists in `/usr/share/bkeymaps` | keyboard layout |
@@ -292,7 +317,7 @@ a symlink. The parser reads `KEY=VALUE` lines; nothing in the file is run (no `e
 | `NET_DNS` | one to three IPv4 addresses, comma-separated (`is_dns_list`) |
 | `GATEWAY` | `on`, `off` |
 | `GATEWAY_PORT` | 1-65535 (`is_port`) |
-| `GATEWAY_TLS` | `on`, `off` (part of the HTTPS work) |
+| `GATEWAY_TLS` | `on`, `off` |
 
 ### DHCP answers
 
@@ -452,8 +477,9 @@ These are trusted by design. Nothing above protects against them.
 
 What the code does not do today:
 
-1. **No TLS until the HTTPS work lands.** Without it, access keys and chats cross the network in
-   plain text.
+1. **HTTPS is optional.** Without a certificate (`GATEWAY_TLS=off`, the default) access keys and
+   chats cross the network in plain text. The certificate is not reloaded while the gateway runs,
+   and nothing tracks its expiry (825 days from `make-tls-cert.sh`).
 2. **`AIRT_GATEWAY_MAX_TOKENS` is a default, not a cap.** A key holder can ask for up to airtd's
    `AIRT_MAX_REQUEST_TOKENS` (131072) tokens in one request. There is no overall time limit on a
    chat, only 600 s between frames.

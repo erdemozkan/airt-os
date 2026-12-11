@@ -100,6 +100,16 @@ echo "[1/4] Cross-compiling static airtd, airt-cli & airt-gateway ($RUST_TARGET)
 if ! rustup target list --installed | grep -q "^${RUST_TARGET}$"; then
   rustup target add "$RUST_TARGET"
 fi
+# The gateway's TLS (rustls with ring) has some C and assembly: the Mac's clang
+# builds it for the musl target with no musl headers, from ring's own headers
+# and clang's built-in ones (__musl__ undefined so those do not look for
+# musl's). CC_<target>, AR_<target> and CFLAGS_<target> already set win.
+TARGET_ENV="$(echo "$RUST_TARGET" | tr '-' '_')"
+TARGET_CC="clang"; [ -x /usr/bin/clang ] && TARGET_CC="/usr/bin/clang"
+TARGET_AR="ar"; [ -x /usr/bin/ar ] && TARGET_AR="/usr/bin/ar"
+[ -n "$(printenv "CC_$TARGET_ENV" || true)" ] || export "CC_$TARGET_ENV=$TARGET_CC"
+[ -n "$(printenv "AR_$TARGET_ENV" || true)" ] || export "AR_$TARGET_ENV=$TARGET_AR"
+[ -n "$(printenv "CFLAGS_$TARGET_ENV" || true)" ] || export "CFLAGS_$TARGET_ENV=-U__musl__ -ffreestanding -nostdlibinc -DRING_CORE_NOSTDLIBINC=1"
 RUSTFLAGS="-C linker=rust-lld -C link-self-contained=yes" \
   cargo build --release --target "$RUST_TARGET" --no-default-features -p airtd -p airt-cli -p airt-gateway
 # The quality gate, so a machine can check its own kernels: `airt-quality /models/X.gguf`

@@ -5,3 +5,6 @@
 /dist/
 
 .DS_Store
+
+# Private notes (ideas worth borrowing)
+/IDEAS.md

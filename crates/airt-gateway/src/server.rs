@@ -2,8 +2,9 @@
 //! daemon's socket.
 
 use crate::api::{self, ApiError, ChatCall, Reply};
-use crate::http::{self, Conn, Failure, Head};
+use crate::http::{self, Conn, Failure, Head, Stream};
 use crate::keys::{self, InFlight, Key, Limiter, Refused};
+use crate::tls;
 use airt_protocol::{read_message, write_message, ProtocolError, Request, Response};
 use serde_json::json;
 use std::io::{BufReader, Write};
@@ -38,6 +39,11 @@ pub struct Config {
     /// `AIRT_GATEWAY_MAX_TOKENS`: a reply's length when the request gives none.
     pub default_max_tokens: u32,
     pub limits: keys::Limits,
+    /// HTTPS with this certificate and key (`AIRT_GATEWAY_TLS_CERT`, `AIRT_GATEWAY_TLS_KEY`);
+    /// None: plain HTTP.
+    pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// For the whole TLS handshake, from the connection's start.
+    pub handshake_timeout: Duration,
 }
 
 /// Who may use `/v1/`.
@@ -232,7 +238,7 @@ fn send(conn: &mut Conn, a: Answer, keep: bool, ex: &mut Exchange) -> bool {
     ex.status = a.status;
     let mut headers: Vec<(&str, &str)> = vec![("Content-Type", "application/json")];
     headers.extend(a.headers.iter().map(|(n, v)| (*n, v.as_str())));
-    conn.stream.write_all(&http::response(a.status, &headers, &a.body, keep)).is_ok() && keep
+    conn.write_all(&http::response(a.status, &headers, &a.body, keep)).is_ok() && keep
 }
 
 fn send_error(conn: &mut Conn, e: ApiError, keep: bool, ex: &mut Exchange) -> bool {
@@ -240,16 +246,19 @@ fn send_error(conn: &mut Conn, e: ApiError, keep: bool, ex: &mut Exchange) -> bo
 }
 
 /// Accept connections until the listener fails, each on a thread of its own, at most
-/// `max_connections` at once (the others get a 503 and are closed).
+/// `max_connections` at once (the others get a 503 and are closed; with TLS they are only
+/// closed, as a TLS client could not read a plain answer).
 pub fn serve(listener: TcpListener, gw: Arc<Gateway>) {
     let open = Arc::new(AtomicUsize::new(0));
     for incoming in listener.incoming() {
         let Ok(mut stream) = incoming else { continue };
         if open.fetch_add(1, Ordering::SeqCst) >= gw.cfg.max_connections {
             open.fetch_sub(1, Ordering::SeqCst);
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-            let e = ApiError::new(503, "server_error", None, format!("too many connections ({}; AIRT_GATEWAY_MAX_CONNECTIONS); try again later", gw.cfg.max_connections));
-            let _ = stream.write_all(&http::response(503, &[("Content-Type", "application/json"), ("Retry-After", "1")], &e.body(), false));
+            if gw.cfg.tls.is_none() {
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                let e = ApiError::new(503, "server_error", None, format!("too many connections ({}; AIRT_GATEWAY_MAX_CONNECTIONS); try again later", gw.cfg.max_connections));
+                let _ = stream.write_all(&http::response(503, &[("Content-Type", "application/json"), ("Retry-After", "1")], &e.body(), false));
+            }
             continue;
         }
         let (gw, open) = (Arc::clone(&gw), Arc::clone(&open));
@@ -260,10 +269,40 @@ pub fn serve(listener: TcpListener, gw: Arc<Gateway>) {
     }
 }
 
+/// The stream to read requests from: the TCP stream itself, or TLS after a handshake that
+/// must end within `handshake_timeout`. None: nothing more to do (logged).
+fn open_stream(stream: TcpStream, gw: &Gateway) -> Option<Stream> {
+    let Some(config) = &gw.cfg.tls else { return Some(Stream::Plain(stream)) };
+    let started = Instant::now();
+    let peer = stream.peer_addr().map_or("?".to_string(), |a| a.ip().to_string());
+    match tls::accept(stream, config, gw.cfg.handshake_timeout, gw.cfg.write_timeout) {
+        Ok(s) => Some(Stream::Tls(Box::new(s))),
+        Err(tls::Refused::PlainHttp(mut s)) => {
+            // A short answer in plain HTTP, then close (the request is not read).
+            let e = ApiError::new(400, "invalid_request_error", Some("https_required"), "this port speaks HTTPS: use an https:// URL");
+            let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
+            let _ = s.write_all(&http::response(400, &[("Content-Type", "application/json")], &e.body(), false));
+            let _ = s.shutdown(Shutdown::Write);
+            // Take the request that came with it (once, briefly), so that closing with it unread
+            // does not reset the connection before the client reads the answer.
+            let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+            let _ = std::io::Read::read(&mut s, &mut [0u8; 16 << 10]);
+            let ex = Exchange { key: "-".into(), status: 400, prompt: None, completion: None, reused: None, stop: Some("plain_http".into()), daemon_ms: None };
+            log(&ex, "-", "-", started);
+            None
+        }
+        Err(tls::Refused::Failed(why)) => {
+            eprintln!("{} tls from {peer}: {why} ms={}", utc_now(), started.elapsed().as_millis());
+            None
+        }
+    }
+}
+
 /// One client connection: requests one after another while it keeps alive.
 fn connection(stream: TcpStream, gw: &Gateway) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(gw.cfg.write_timeout));
+    let Some(stream) = open_stream(stream, gw) else { return };
     let mut conn = Conn::new(stream);
     loop {
         let started = Instant::now();
@@ -283,7 +322,7 @@ fn connection(stream: TcpStream, gw: &Gateway) {
             break;
         }
     }
-    let _ = conn.stream.shutdown(Shutdown::Both);
+    conn.close();
 }
 
 /// The request's log line on stderr: no prompt or reply text, no key.
@@ -348,7 +387,7 @@ impl Gateway {
                 Some(id) => send_error(conn, ApiError::new(404, "invalid_request_error", Some("model_not_found"), format!("The model {id:?} does not exist; this gateway serves {name:?}")), keep, ex),
             };
         }
-        if head.expect_continue && conn.stream.write_all(http::CONTINUE).is_err() {
+        if head.expect_continue && conn.write_all(http::CONTINUE).is_err() {
             return false;
         }
         let body = match conn.read_body(head.content_length, self.cfg.body_timeout) {
@@ -409,7 +448,7 @@ impl Gateway {
             if let Some(v) = value {
                 out.extend(sse(&v.to_string(), chunked));
             }
-            conn.stream.write_all(&out).is_ok()
+            conn.write_all(&out).is_ok()
         };
         loop {
             let frame = read_message::<_, Response>(&mut frames);
@@ -487,7 +526,7 @@ fn finish_stream(conn: &mut Conn, chunked: bool) -> bool {
     if chunked {
         out.extend_from_slice(http::LAST_CHUNK);
     }
-    conn.stream.write_all(&out).is_ok()
+    conn.write_all(&out).is_ok()
 }
 
 #[cfg(test)]
@@ -590,6 +629,10 @@ mod tests {
     }
 
     fn start(socket: PathBuf, auth: Auth, limits: keys::Limits, max_connections: usize) -> std::net::SocketAddr {
+        start_tls(socket, auth, limits, max_connections, None)
+    }
+
+    fn start_tls(socket: PathBuf, auth: Auth, limits: keys::Limits, max_connections: usize, tls: Option<Arc<rustls::ServerConfig>>) -> std::net::SocketAddr {
         let cfg = Config {
             socket: Some(socket),
             max_connections,
@@ -601,6 +644,8 @@ mod tests {
             daemon_timeout: Duration::from_secs(10),
             default_max_tokens: 64,
             limits,
+            tls,
+            handshake_timeout: Duration::from_secs(1),
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -633,8 +678,11 @@ mod tests {
         }
     }
 
+    trait Io: Read + Write + Send {}
+    impl<T: Read + Write + Send> Io for T {}
+
     struct Client {
-        s: TcpStream,
+        s: Box<dyn Io>,
         buf: Vec<u8>,
     }
 
@@ -642,11 +690,17 @@ mod tests {
         fn new(addr: std::net::SocketAddr) -> Self {
             let s = TcpStream::connect(addr).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            Self { s, buf: Vec::new() }
+            Self { s: Box::new(s), buf: Vec::new() }
+        }
+
+        /// A client over TLS that trusts the test CA.
+        fn tls(addr: std::net::SocketAddr, config: &Arc<rustls::ClientConfig>) -> Self {
+            Self { s: Box::new(tls_stream(addr, config)), buf: Vec::new() }
         }
 
         fn send(&mut self, raw: &[u8]) {
             self.s.write_all(raw).unwrap();
+            self.s.flush().unwrap();
         }
 
         /// Read more; false at the end of the connection.
@@ -960,5 +1014,146 @@ mod tests {
         let t = utc_now();
         assert_eq!((t.len(), &t[4..5], &t[10..11], &t[19..]), (20, "-", "T", "Z"), "{t}");
         assert!(t.as_str() > "2024-01-01T00:00:00Z");
+    }
+
+    // HTTPS, with the test-only certificates in tests/data (see make.sh there).
+
+    fn test_data(name: &str) -> PathBuf {
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data")).join(name)
+    }
+
+    fn server_tls(kind: &str) -> Option<Arc<rustls::ServerConfig>> {
+        Some(tls::load_config(&test_data(&format!("{kind}-cert.pem")), &test_data(&format!("{kind}-key.pem"))).unwrap())
+    }
+
+    /// A client's TLS settings: only the test CA is trusted; `versions` empty: TLS 1.2 and 1.3.
+    fn client_tls(versions: &[&'static rustls::SupportedProtocolVersion]) -> Arc<rustls::ClientConfig> {
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        let mut roots = rustls::RootCertStore::empty();
+        for c in CertificateDer::pem_file_iter(test_data("ca.pem")).unwrap() {
+            roots.add(c.unwrap()).unwrap();
+        }
+        let versions = if versions.is_empty() { rustls::DEFAULT_VERSIONS } else { versions };
+        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()));
+        Arc::new(builder.with_protocol_versions(versions).unwrap().with_root_certificates(roots).with_no_client_auth())
+    }
+
+    fn tls_stream(addr: std::net::SocketAddr, config: &Arc<rustls::ClientConfig>) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+        let tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let conn = rustls::ClientConnection::new(Arc::clone(config), "localhost".try_into().unwrap()).unwrap();
+        rustls::StreamOwned::new(conn, tcp)
+    }
+
+    #[test]
+    fn https_serves_chats_whole_and_streamed() {
+        let fake = fake_daemon("tls");
+        let addr = start_tls(fake.path.clone(), keyed(), limits(2, 0, 4), 8, server_tls("ec"));
+        for versions in [&[][..], &[&rustls::version::TLS13][..], &[&rustls::version::TLS12][..]] {
+            let config = client_tls(versions);
+            let mut c = Client::tls(addr, &config);
+            c.send(&request("POST", "/v1/chat/completions", Some(KEY), &chat_body("Hi", ""), ""));
+            let r = c.response();
+            assert_eq!(r.status, 200, "{r:?}");
+            assert_eq!(r.json()["choices"][0]["message"]["content"], "Hello");
+            // The same connection: a stream, then a wrong key.
+            c.send(&request("POST", "/v1/chat/completions", Some(KEY), &chat_body("Hi", r#","stream":true"#), ""));
+            let r = c.response();
+            assert_eq!((r.status, r.header("transfer-encoding")), (200, Some("chunked")));
+            let events = r.events();
+            assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+            let text: String = events[..events.len() - 1].iter().map(|e| serde_json::from_str::<Value>(e).unwrap()).filter_map(|c| c["choices"][0]["delta"]["content"].as_str().map(String::from)).collect();
+            assert_eq!(text, "Hello");
+            c.send(&request("GET", "/v1/models", Some("k-test-wrong-key-000"), "", "Connection: close\r\n"));
+            assert_eq!(c.response().status, 401);
+            assert!(c.closed());
+        }
+        // An RSA certificate works as well.
+        let addr = start_tls(fake.path.clone(), keyed(), limits(2, 0, 4), 8, server_tls("rsa"));
+        let mut c = Client::tls(addr, &client_tls(&[]));
+        c.send(&request("GET", "/health", None, "", ""));
+        assert_eq!(c.response().json()["status"], "ok");
+    }
+
+    #[test]
+    fn plain_http_on_the_https_port_is_refused() {
+        let fake = fake_daemon("tlsplain");
+        let addr = start_tls(fake.path.clone(), keyed(), limits(2, 0, 4), 8, server_tls("ec"));
+        let mut c = Client::new(addr);
+        c.send(&request("POST", "/v1/chat/completions", Some(KEY), &chat_body("Hi", ""), ""));
+        let r = c.response();
+        assert_eq!((r.status, r.header("connection")), (400, Some("close")));
+        assert_eq!(r.json()["error"]["code"], "https_required");
+        assert!(c.closed());
+        assert!(fake.seen.lock().unwrap().iter().all(|r| !matches!(r, Request::ChatMessages { .. })));
+        // A client that does not trust the certificate gets no answer.
+        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()));
+        let untrusting = Arc::new(builder.with_safe_default_protocol_versions().unwrap().with_root_certificates(rustls::RootCertStore::empty()).with_no_client_auth());
+        let mut s = tls_stream(addr, &untrusting);
+        assert!(s.write_all(&request("GET", "/health", None, "", "")).and_then(|()| s.flush()).and_then(|()| s.read(&mut [0u8; 64])).is_err());
+    }
+
+    #[test]
+    fn a_handshake_that_never_finishes_frees_its_slot() {
+        let fake = fake_daemon("tlsslow");
+        let addr = start_tls(fake.path.clone(), Auth::Open, limits(2, 0, 4), 1, server_tls("ec"));
+        let config = client_tls(&[]);
+        let works = || {
+            let mut s = tls_stream(addr, &config);
+            s.write_all(&request("GET", "/health", None, "", "Connection: close\r\n")).is_ok() && s.flush().is_ok() && {
+                let mut out = Vec::new();
+                let _ = s.read_to_end(&mut out);
+                out.starts_with(b"HTTP/1.1 200")
+            }
+        };
+        assert!(works());
+        // Silent, then the start of a ClientHello and no more: each holds the one slot for the
+        // handshake timeout (1 s), not longer.
+        for opening in [&b""[..], &[0x16, 0x03, 0x01][..]] {
+            let mut idle = TcpStream::connect(addr).unwrap();
+            idle.write_all(opening).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            let t = Instant::now();
+            assert!(!works(), "the slot should be taken");
+            while !works() {
+                assert!(t.elapsed() < Duration::from_secs(3), "the slot was not freed");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(t.elapsed() >= Duration::from_millis(700), "{:?}", t.elapsed());
+            // The gateway has closed the idle connection.
+            idle.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            assert!(matches!(idle.read(&mut [0u8; 64]), Ok(0) | Err(_)));
+        }
+    }
+
+    #[test]
+    fn a_tls_client_that_leaves_ends_its_generation() {
+        let fake = fake_daemon("tlsleave");
+        let addr = start_tls(fake.path.clone(), keyed(), limits(2, 0, 4), 8, server_tls("ec"));
+        let config = client_tls(&[]);
+        let wait_cut = |n: usize| {
+            let t = Instant::now();
+            while fake.cut.load(Ordering::SeqCst) < n {
+                assert!(t.elapsed() < Duration::from_secs(3), "the daemon was not told");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let slow = request("POST", "/v1/chat/completions", Some(KEY), &chat_body("slow", r#","stream":true"#), "");
+        // The socket closed, without close_notify.
+        let mut c = Client::tls(addr, &config);
+        c.send(&slow);
+        assert_eq!(c.response_head_status(), 200);
+        drop(c);
+        wait_cut(1);
+        // close_notify, the TCP connection left open.
+        let mut s = tls_stream(addr, &config);
+        s.write_all(&slow).unwrap();
+        s.flush().unwrap();
+        let mut b = [0u8; 256];
+        assert!(s.read(&mut b).unwrap() > 0);
+        s.conn.send_close_notify();
+        s.conn.write_tls(&mut s.sock).unwrap();
+        wait_cut(2);
+        drop(s);
     }
 }

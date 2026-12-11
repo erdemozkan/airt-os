@@ -96,12 +96,12 @@ mkdir -p "$WORK_DIR/alpine" "$WORK_DIR/initramfs/bin" "$WORK_DIR/initramfs/usr/b
          "$WORK_DIR/esp/EFI/BOOT" "$WORK_DIR/esp/boot/grub"
 
 # 1. Cross-compile static Linux musl binaries natively on macOS using bundled rust-lld
-echo "[1/4] Cross-compiling static airtd & airt-cli ($RUST_TARGET)..."
+echo "[1/4] Cross-compiling static airtd, airt-cli & airt-gateway ($RUST_TARGET)..."
 if ! rustup target list --installed | grep -q "^${RUST_TARGET}$"; then
   rustup target add "$RUST_TARGET"
 fi
 RUSTFLAGS="-C linker=rust-lld -C link-self-contained=yes" \
-  cargo build --release --target "$RUST_TARGET" --no-default-features -p airtd -p airt-cli
+  cargo build --release --target "$RUST_TARGET" --no-default-features -p airtd -p airt-cli -p airt-gateway
 # The quality gate, so a machine can check its own kernels: `airt-quality /models/X.gguf`
 # runs every kernel its CPU has against the float reference and prints PASS or FAIL.
 RUSTFLAGS="-C linker=rust-lld -C link-self-contained=yes" \

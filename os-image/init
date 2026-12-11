@@ -356,11 +356,13 @@ else
 fi
 AIRTD_PID=$!
 
-# Wait for the socket (airtd loads the model before it listens)
+# Wait for the socket: airtd loads the model before it listens, which takes
+# longer for a big model on a disk. Wait while airtd is alive, at most 10 min.
 i=0
-while [ ! -S "$AIRT_SOCKET" ] && [ "$i" -lt 300 ]; do
+while [ ! -S "$AIRT_SOCKET" ] && [ "$i" -lt 6000 ] && kill -0 "$AIRTD_PID" 2>/dev/null; do
     sleep 0.1
     i=$((i + 1))
+    [ $((i % 300)) -eq 0 ] && echo "[init] airtd is still loading the model ($((i / 10)) s) ..."
 done
 
 if [ -S "$AIRT_SOCKET" ]; then

@@ -127,27 +127,50 @@ impl KvStore for VecKv {
 }
 
 
-/// `x . y` where `y` is stored as little-endian f32 bytes.
+/// The attention of the query heads in `qs` (one after another), which all use
+/// key/value head `kvh`, over positions `0..len` of layer `l`: each head's
+/// scores against the cached keys, softmax, and the weighted sum of the cached
+/// values into its part of `out`. Head h's scores are `scores[h * stride..][..len]`.
+/// The heads go over the keys together, then over the values together, so each
+/// cached row is read once for all of them; each head's numbers are computed
+/// in the same order as for that head alone.
 #[inline]
-/// One head's attention over positions `0..scores.len()` of layer `l`: scores
-/// of `q` against the cached keys of key/value head `kvh`, softmax, and the
-/// weighted sum of the cached values into `out`.
 #[allow(clippy::too_many_arguments)]
-fn attend(kv: &dyn KvStore, layout: &KvLayout, l: usize, kvh: usize, q: &[f32], scale: f32, scores: &mut [f32], out: &mut [f32]) {
-    let mut max = f32::NEG_INFINITY;
-    for (p, s) in scores.iter_mut().enumerate() {
-        *s = layout.key_dot(kv.slot(l, p), kvh, q) * scale;
-        max = max.max(*s);
+fn attend(kv: &dyn KvStore, layout: &KvLayout, l: usize, kvh: usize, qs: &[f32], scale: f32, len: usize, stride: usize, scores: &mut [f32], out: &mut [f32]) {
+    let hd = layout.head_dim;
+    for p in 0..len {
+        let slot = kv.slot(l, p);
+        for (h, q) in qs.chunks_exact(hd).enumerate() {
+            scores[h * stride + p] = layout.key_dot(slot, kvh, q) * scale;
+        }
     }
-    let mut sum = 0.0;
-    for s in scores.iter_mut() {
-        *s = (*s - max).exp();
-        sum += *s;
+    for h in 0..qs.len() / hd {
+        let sc = &mut scores[h * stride..h * stride + len];
+        let max = sc.iter().fold(f32::NEG_INFINITY, |m, &s| m.max(s));
+        let mut sum = 0.0;
+        for s in sc.iter_mut() {
+            *s = (*s - max).exp();
+            sum += *s;
+        }
+        for s in sc.iter_mut() {
+            *s /= sum;
+        }
     }
     out.fill(0.0);
-    for (p, &e) in scores.iter().enumerate() {
-        layout.add_value(kv.slot(l, p), kvh, e / sum, out);
+    for p in 0..len {
+        let slot = kv.slot(l, p);
+        for (h, o) in out.chunks_exact_mut(hd).enumerate() {
+            layout.add_value(slot, kvh, scores[h * stride + p], o);
+        }
     }
+}
+
+/// Query heads per attention job, out of `heads` in the pass: the most of a
+/// key/value head's `group` (a divisor of it) that still leaves a job for each
+/// of `threads` threads, so that the cached rows are read once for several
+/// queries without leaving a thread idle; one when single heads are too few.
+fn heads_per_job(heads: usize, group: usize, threads: usize) -> usize {
+    (1..=group).rev().find(|&d| group.is_multiple_of(d) && heads / d >= threads).unwrap_or(1)
 }
 
 
@@ -175,6 +198,8 @@ pub struct Engine {
     norm_tmp: Vec<f32>,
     /// Rotary frequencies, one per pair of a head's dimensions.
     inv_freq: Vec<f32>,
+    /// `(sin, cos)` of each rotary angle for each position of the current pass.
+    rope_sin_cos: Vec<(f32, f32)>,
     /// The scores of every possible next token after the last token run.
     pub logits: Vec<f32>,
     /// With `Logits::All`: the scores after each token of the batch, one row
@@ -223,6 +248,7 @@ impl Engine {
             scores: Vec::new(),
             norm_tmp: vec![0.0; c.head_dim],
             inv_freq,
+            rope_sin_cos: Vec::new(),
             logits: vec![0.0; c.n_vocab],
             logits_all: Vec::new(),
             qx: Vec::new(),
@@ -285,6 +311,12 @@ impl Engine {
             model.row(&model.tok_embd, token as usize, &mut self.x[t * e..(t + 1) * e]);
         }
         lap(&mut clock, &mut self.profile, work::EMBED);
+        // The rotary angles of each position, once for every head and layer.
+        let half = hd / 2;
+        self.rope_sin_cos.clear();
+        for t in 0..n {
+            self.rope_sin_cos.extend(self.inv_freq.iter().map(|&f| ((pos + t) as f32 * f).sin_cos()));
+        }
 
         for (l, layer) in model.layers.iter().enumerate() {
             // Attention.
@@ -293,11 +325,9 @@ impl Engine {
             }
             lap(&mut clock, &mut self.profile, work::NORMS);
             quantize_all(model, &self.h, e, &mut self.qx);
-            // Keys and values of token t are kv[t * 2kvd ..][..kvd] and [kvd..2kvd]:
-            // projected into separate buffers, then interleaved.
-            let mut k = vec![0f32; n * kvd];
-            let mut v = vec![0f32; n * kvd];
-            model.matmuls(&self.pool, &mut [(&layer.wq, &mut self.q), (&layer.wk, &mut k), (&layer.wv, &mut v)], &self.h, &self.qx, n);
+            // The keys of every token, then their values.
+            let (k, v) = self.kv.split_at_mut(n * kvd);
+            model.matmuls(&self.pool, &mut [(&layer.wq, &mut self.q), (&layer.wk, k), (&layer.wv, v)], &self.h, &self.qx, n);
             lap(&mut clock, &mut self.profile, work::QKV);
             if let Some(w) = &layer.q_norm {
                 for head in self.q.chunks_exact_mut(hd) {
@@ -313,8 +343,9 @@ impl Engine {
             }
             for t in 0..n {
                 let (qt, kt) = (&mut self.q[t * qd..(t + 1) * qd], &mut k[t * kvd..(t + 1) * kvd]);
-                rope(&self.inv_freq, qt, hd, pos + t, c.rope_neox);
-                rope(&self.inv_freq, kt, hd, pos + t, c.rope_neox);
+                let sc = &self.rope_sin_cos[t * half..(t + 1) * half];
+                rope(sc, qt, hd, c.rope_neox);
+                rope(sc, kt, hd, c.rope_neox);
                 if model.kv.rotates() {
                     model.kv.rotate(qt);
                     model.kv.rotate(kt);
@@ -323,29 +354,34 @@ impl Engine {
             }
             lap(&mut clock, &mut self.profile, work::ROPE_CACHE);
 
-            // Attention, one (token, head) at a time on each of the pool's threads.
+            // Attention on the pool's threads, one job per token and run of
+            // `per` query heads that share a key/value head.
             let n_ctx = pos + n;
             self.scores.resize(n * c.n_head * n_ctx, 0.0);
+            let per = heads_per_job(n * c.n_head, group, self.pool.threads());
             {
                 let (scores, att) = (SyncPtr(self.scores.as_mut_ptr()), SyncPtr(self.att_out.as_mut_ptr()));
                 let (kv_read, q_all): (&dyn KvStore, &[f32]) = (&*kv, &self.q);
                 let next = AtomicUsize::new(0);
                 self.pool.run(&|_| loop {
                     let job = next.fetch_add(1, Ordering::Relaxed);
-                    if job >= n * c.n_head {
+                    if job >= n * c.n_head / per {
                         break;
                     }
-                    let (t, head) = (job / c.n_head, job % c.n_head);
-                    // SAFETY: each (token, head) is taken once; its scores and
+                    // The job's first head; its scores rows and outputs follow on from it.
+                    let first = job * per;
+                    let (t, head) = (first / c.n_head, first % c.n_head);
+                    let len = pos + t + 1;
+                    // SAFETY: each run of heads is taken once; its scores and
                     // output ranges are disjoint from every other's.
                     let (sc, out) = unsafe {
                         (
-                            std::slice::from_raw_parts_mut(scores.get().add(job * n_ctx), pos + t + 1),
-                            std::slice::from_raw_parts_mut(att.get().add(t * qd + head * hd), hd),
+                            std::slice::from_raw_parts_mut(scores.get().add(first * n_ctx), (per - 1) * n_ctx + len),
+                            std::slice::from_raw_parts_mut(att.get().add(t * qd + head * hd), per * hd),
                         )
                     };
-                    let qh = &q_all[t * qd + head * hd..t * qd + (head + 1) * hd];
-                    attend(kv_read, &model.kv, l, head / group, qh, scale, sc, out);
+                    let qs = &q_all[t * qd + head * hd..t * qd + (head + per) * hd];
+                    attend(kv_read, &model.kv, l, head / group, qs, scale, len, n_ctx, sc, out);
                 });
             }
             lap(&mut clock, &mut self.profile, work::ATTENTION);
@@ -429,13 +465,13 @@ impl std::fmt::Display for ForwardError {
 
 impl std::error::Error for ForwardError {}
 
-/// Rotate each head of `v` (heads of `head_dim` floats) to position `pos`.
-fn rope(inv_freq: &[f32], v: &mut [f32], head_dim: usize, pos: usize, neox: bool) {
+/// Rotate each head of `v` (heads of `head_dim` floats) by the angles of one
+/// position, `sin_cos[i]` for each pair i of a head's dimensions.
+fn rope(sin_cos: &[(f32, f32)], v: &mut [f32], head_dim: usize, neox: bool) {
     let half = head_dim / 2;
     for head in v.chunks_exact_mut(head_dim) {
-        for (i, &f) in inv_freq.iter().enumerate().take(half) {
+        for (i, &(sin, cos)) in sin_cos.iter().enumerate().take(half) {
             let (a, b) = if neox { (i, i + half) } else { (2 * i, 2 * i + 1) };
-            let (sin, cos) = (pos as f32 * f).sin_cos();
             let (x0, x1) = (head[a], head[b]);
             head[a] = x0 * cos - x1 * sin;
             head[b] = x0 * sin + x1 * cos;

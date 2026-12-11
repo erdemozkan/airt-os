@@ -269,7 +269,10 @@ impl<'a> Q8Batch<'a> {
     /// last single input is left to the single-input kernel.
     pub fn new(xs: &'a [Q8Vec]) -> Self {
         let tiled = if xs.len() % 4 == 1 { xs.len() - 1 } else { xs.len() };
-        let tiles = xs[..tiled].chunks(4).map(|c| Q8x4::new(&c.iter().collect::<Vec<_>>())).collect();
+        let tiles = xs[..tiled]
+            .chunks(4)
+            .map(|c| Q8x4::new(&std::array::from_fn::<_, 4, _>(|i| &c[i.min(c.len() - 1)])[..c.len()]))
+            .collect();
         Self { xs, tiles, tiled }
     }
 

@@ -214,6 +214,44 @@ before; `--plain IMAGE` boots another image there, e.g. a selftest image with th
 refused and that the key is the gateway user's, mode 0600.
 `--only-disks` runs the first boot only, for the slow x86_64 image.
 
+## Booting under libkrun on the Mac (arm64)
+
+```bash
+brew install libkrun                                   # also brings libkrunfw
+./os-image/run-libkrun.sh dist/airt-os-arm64.img      # serial console here; `poweroff -f` or Ctrl-C ends it
+./os-image/run-libkrun.sh --models models.img --data data.img --port 18080 dist/airt-os-arm64.img
+./os-image/run-libkrun.sh --kernel krunfw --models models.img --data data.img --port 18080 dist/airt-os-arm64.img
+```
+
+libkrun is a small VMM library on Hypervisor.framework, with no firmware and no emulated PC. The script
+builds a launcher (`os-image/libkrun/run-libkrun.c`) into `dist/libkrun/` with Apple's clang, signs it ad hoc
+with the hypervisor entitlement (`os-image/libkrun/entitlements.plist`) and boots the image's kernel and
+initramfs taken out of its FAT partition (read-only). Options as `run-qemu.sh`: `--models` (read-only),
+`--data`, `--mem`/`--cpus` (2048, 4), `--append`, `--log FILE`, `--pidfile FILE`.
+
+- `--kernel alpine` (default): the image's own kernel (an EFI zboot file, which libkrun loads as is) and
+  initramfs. Its virtio-mmio is a module, which `/init` loads before it looks for disks; its console is
+  the serial port (`ttyAMA0`).
+- `--kernel krunfw`: libkrunfw's kernel (Linux 6.12, everything built in, no modules). It cannot load an
+  initramfs, so the initramfs is unpacked (afresh for each boot) into a directory that becomes the root over
+  virtio-fs, with `init=/init`; the console is the serial port too. Each file gets the xattr
+  `user.containers.override_stat` (`os-image/libkrun/root-owners.py`), so the guest sees the archive's owners
+  (root) and modes rather than the Mac user's uid and umask.
+- `--port PORT`: a network card on QEMU's user network, the same one `run-qemu.sh --net` gives (DHCP,
+  10.0.2.15), with `127.0.0.1:PORT` forwarded to the guest's 8080. It is served by a second QEMU process
+  that runs nothing but that network. libkrun's own TSI networking is not used: Alpine's kernel lacks it,
+  and with libkrunfw's kernel a gateway on the guest's `0.0.0.0` is published on all of the Mac's addresses.
+
+```bash
+./os-image/bench-vm.sh --rounds 3            # QEMU vs libkrun (both kernels), SmolLM2 and Qwen3-0.6B
+```
+
+`bench-vm.sh` boots the same image and disks under each VM, rotating the order each round, and measures
+launch to `airtd ready`, the model's load time, chat speed through the gateway (temperature 0, fixed prompt and
+max tokens) and the VM process's peak RSS. Each round is gated on `crates/airt-engine/calibration/quiet.py`
+and marked unofficial when the machine is not quiet; the run's record (`record.py`) says whether it counts.
+QEMU boots with `--direct` (no UEFI and GRUB), so all three boot a kernel directly.
+
 ## Boot test without a VM (arm64)
 
 ```bash

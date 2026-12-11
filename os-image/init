@@ -94,7 +94,8 @@ done
 # own block driver), so there it is one quick look.
 MODELS_DEV=""; DATA_DEV=""; MODELS_DISK=0; DATA_DISK=0
 if [ -d "/lib/modules/$(uname -r)" ]; then
-    for mod in virtio_blk virtio_scsi sd_mod nvme ahci crc32c_generic crc32c-intel ext4; do
+    # virtio_mmio: the device transport of microVMs such as libkrun's.
+    for mod in virtio_mmio virtio_blk virtio_scsi sd_mod nvme ahci crc32c_generic crc32c-intel ext4; do
         /sbin/modprobe "$mod" 2>/dev/null
     done
     tries=20

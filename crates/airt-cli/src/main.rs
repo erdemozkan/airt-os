@@ -2,6 +2,8 @@ use airt_protocol::{read_message, write_message, ChatMessage, DeviceInfo, Reques
 use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 
+mod vsock;
+
 const USAGE: &str = "usage: airt-cli <command>
   ping | stats | gpu-check
   load <model.gguf>                     load a model for CPU inference (from the daemon's
@@ -28,7 +30,10 @@ const USAGE: &str = "usage: airt-cli <command>
   create [model] [tokens...]            new session from token ids
   fork <id> | evict <id> | close <id>
   generate <id> [max]                   continue a session, print the tokens
-  grant-browser <id> <domains...> | browse <id> <url>";
+  grant-browser <id> <domains...> | browse <id> <url>
+  serve-vsock <port>                    serve ping, stats and chat_messages requests to the
+                                        daemon on a vsock port (for a host with no network
+                                        into the machine, such as a browser page)";
 
 fn fail(msg: &str) -> ! {
     eprintln!("{msg}");
@@ -128,6 +133,12 @@ fn print_devices(current: Option<DeviceInfo>, presets: &[DeviceInfo]) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    if args.first().map(String::as_str) == Some("serve-vsock") {
+        let port = args.get(1).and_then(|s| s.parse().ok()).unwrap_or_else(|| fail("usage: airt-cli serve-vsock <port>"));
+        let socket = airt_protocol::socket_path().unwrap_or_else(|e| fail(&e));
+        vsock::serve(port, &socket.to_string_lossy());
+    }
 
     let req = match args.first().map(String::as_str) {
         Some("ping") | None => Request::Ping,

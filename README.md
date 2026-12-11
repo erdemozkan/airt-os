@@ -11,7 +11,7 @@ A small bootable operating system built around a local AI runtime: a Rust daemon
 - **Its own inference engine.** `airt-engine` runs llama-family GGUF models (SmolLM2, Qwen3, Llama 3.x) on the CPU, with F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K and Q6_K weights, each model in its own chat format. Integer kernels for NEON, NEON dotprod and AVX2 (picked from the CPU at start-up) and for WebAssembly SIMD.
 - **A shared, paged attention cache.** Sessions keep their keys and values in 16-token blocks of `airt-kv`. A second session with the same prefix reuses the first one's blocks, and `airt-cli fork` branches a session without recomputing anything.
 - **Bootable images, built on macOS without Docker.** `os-image/build-image.sh` makes a UEFI disk image for arm64 (UTM on Apple silicon) or x86_64 (USB boot or UTM on an Intel Mac), with a model packed in.
-- **Runs in a browser tab, two ways.** The whole image boots on [unkernel](https://unkernel.dev) (Linux compiled to WebAssembly), or the engine alone runs as a WebAssembly module behind a chat page.
+- **Runs in a browser tab, two ways.** The whole image boots on [unkernel](https://unkernel.dev) (Linux compiled to WebAssembly), with a terminal and a prompt box that talks to airtd inside, and its model on a disk read as needed if you like; or the engine alone runs as a WebAssembly module behind a chat page.
 - **A simulated device.** Next to the measured speed, `airtd` can report how long the same forward passes would take on another device, predicted from the model's shape.
 - **Controlled output.** Greedy or sampled decoding (temperature, top-k, top-p, min-p, seed), stop strings, and `--json SCHEMA` for replies that a JSON Schema accepts.
 
@@ -47,7 +47,8 @@ airtd's swap file and audit log, a settings file and the gateway's keys, made wi
 `./os-image/make-data-disk.sh`). Networking is off unless `airt.net=dhcp|static:...` or the settings file asks
 for it. `./os-image/run-qemu.sh` boots an image in QEMU with both disks and a network card, and
 `./os-image/test-qemu.sh` checks it; see [`os-image/README.md`](os-image/README.md#disks-and-network).
-Without the disks nothing changes.
+`./os-image/run-browser.sh --models-disk models.img [--data-disk data.img] IMAGE` does the same in a browser tab
+(the data disk's changes are kept in the browser). Without the disks nothing changes.
 
 The engine alone, compiled to WebAssembly, in any browser with WebAssembly SIMD:
 

@@ -147,6 +147,7 @@ says which and the gateway is not started.
 Without disks and without `airt.net`, the boot is as before: models packed into the image, the swap file on
 `/tmp` (RAM), airtd as root on `/run/airtd.sock`; the boot screen only gains the line `Network: off`.
 unkernel (the boot test and the browser tab) has no modules, so `/init` looks for disks once and moves on.
+Its disks are `/dev/wda`, `/dev/wdb`, ... and its kernel has ext4, so the same labels work there.
 
 ## Booting in QEMU on the Mac
 
@@ -184,12 +185,19 @@ before; `--plain IMAGE` boots another image there, e.g. a selftest image with th
 ```bash
 ./os-image/test-unkernel.sh            # boots dist/airt-os-arm64.img, checks airtd and airt-cli, prints PASSED/FAILED
 ./os-image/test-unkernel.sh --shell    # the same boot as an interactive console (Ctrl-] quits)
+./os-image/test-unkernel.sh --models-disk models.img [--data-disk data.img] image.img   # the model from a disk
 ```
 
 Runs the image's own initramfs on [unkernel](https://unkernel.dev) (Linux compiled to WebAssembly) under Node 24+.
 It covers `/init`, busybox, `airtd` and `airt-cli`; it does not cover GRUB, UEFI or Alpine's kernel, so a release
 still needs one real boot in UTM (or QEMU, below). The first run installs the `unkernel` npm package into
 `dist/cache/unkernel` (`AIRT_CACHE_DIR` names another cache directory).
+
+With `--models-disk` (for an image built with `AIRT_MODELS=none`) the disk is attached read-only, the same
+chat checks run against the model on it, and the test then boots a second time the way the browser page does:
+it talks to airtd over vsock (`os-image/web/vsock-check.mjs`) and checks a question, a follow-up in the same
+conversation, a prompt full of shell syntax (passed as text), a refused request, a stopped reply, and that
+`/models` refuses writes. `--data-disk` adds a data disk (the test writes to that file).
 
 ## Running in a browser tab (arm64)
 
@@ -198,11 +206,50 @@ still needs one real boot in UTM (or QEMU, below). The first run installs the `u
 ```
 
 Serves `os-image/web/` (a console page and a small static server), which boots the same initramfs on unkernel
-inside the tab. Page parameters: `?mem=2048` (guest MiB; default: enough to unpack the image, at least 1024), `?cpus=4` (guest CPUs, each in a Web
+inside the tab. Page parameters: `?mem=2048` (guest MiB; default: enough to unpack the image, plus the models disk, at least 1024), `?cpus=4` (guest CPUs, each in a Web
 Worker; default half the device's threads, at most 4), `?verbose=1` (show the kernel log). The engine uses one
 thread per guest CPU (`AIRT_THREADS` overrides it): SmolLM2-135M Q8_0 answers at about 8 tokens/s on one CPU and
 22 on four, once warm (the first reply after boot is slower while each CPU compiles its hot code).
 `PORT=9000 ./os-image/run-browser.sh` picks another port. Same coverage limits as the boot test above.
+
+**The model from a disk.** A model packed into the image is held in the tab's memory twice while it unpacks.
+A models disk avoids that, and is read only as far as the model is used:
+
+```bash
+AIRT_MODELS=none ./os-image/build-image.sh arm64
+./os-image/make-models-disk.sh models.img dist/cache/models/Qwen3-0.6B-Q8_0.gguf
+./os-image/make-data-disk.sh data.img 256                     # optional
+./os-image/run-browser.sh --models-disk models.img --data-disk data.img dist/airt-os-arm64.img
+```
+
+The server answers Range requests, and the page attaches `/models.img` read-only (`/dev/wda`, mounted at
+`/models`). The data disk is attached with its changes kept in the browser (IndexedDB), so `/data` survives a
+reload; the file on the Mac is never written. One tab at a time keeps them (a second tab gets a copy in
+memory and says so). `?data=reset` forgets the saved changes, `?data=off` and `?models=off` leave a disk out.
+A rebuilt disk file has a new ETag, and the browser then drops its saved changes to the old one.
+`AIRT_WEB_INITRAMFS=FILE` puts the initramfs taken out of the image somewhere other than `dist/`.
+
+**The prompt box.** Beside the terminal, a box sends questions to airtd and shows each answer as it streams,
+with its speed. It keeps the conversation: every question goes with the turns before it (`chat_messages`;
+airtd reuses their cache blocks), and New chat starts over; Stop ends an answer. `?max=N` sets the most tokens
+per answer (default 256). The page and the guest talk over vsock, not through the terminal: the page sets
+`airt.vsock=1010` on the kernel command line, `/init` then starts `airt-cli serve-vsock 1010`, and each
+connection carries one JSON request to airtd. The prompt is a JSON string from the page to airtd and never
+passes through a shell. Only `ping`, `stats` and `chat_messages` are served on that port. Without
+`airt.vsock=` (UTM, QEMU, USB) nothing listens. An image built before this has no `serve-vsock`: the box
+says so and the terminal works as before.
+
+Measured in headless Chrome 159 on an M3 (4 guest CPUs unless noted):
+
+| setup | airtd answers | first answer (prompt 37 tokens) | speed |
+|---|---|---|---|
+| SmolLM2-135M packed in the image | 1.9 s after page load | 1.2 s to the first token | 21 tok/s |
+| SmolLM2-135M on a models disk, data disk | 1.4 s | 2.8 s (the model is read from the disk) | 20–22 tok/s |
+| the same, 2 guest CPUs | 1.4 s | 2.6 s | 13 tok/s |
+| Qwen3-0.6B on a models disk (643 MiB; 1536 MiB guest) | 1.1 s | 6.5 s (prompt 19 tokens) | 6.5 tok/s |
+
+airtd maps the model file, so "loaded" (well under a second) only reads its header; the first prompt reads
+the weights from the disk.
 
 ## Running the engine directly in a browser tab (no emulator)
 

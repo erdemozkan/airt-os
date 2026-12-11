@@ -18,7 +18,8 @@
 	button { font: inherit; color: var(--text); background: transparent; border: 1px solid var(--line); border-radius: 6px; padding: 4px 12px; cursor: pointer; }
 	button:hover { border-color: var(--dim); }
 	button:focus-visible { outline: 2px solid #58a6ff; outline-offset: -2px; }
-	#screen { position: relative; flex: 1; min-height: 0; overflow-y: auto; padding: 10px 16px; cursor: text; border: 2px solid transparent; }
+	main { flex: 1; min-height: 0; display: flex; }
+	#screen { position: relative; flex: 1; min-width: 0; min-height: 0; overflow-y: auto; padding: 10px 16px; cursor: text; border: 2px solid transparent; }
 	#screen:focus-within { border-color: #1f6feb; }
 	#term { margin: 0; white-space: pre; font: 13px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 	#term .cur { background: var(--text); color: var(--bg); }
@@ -27,6 +28,25 @@
 	#kbd { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; resize: none; font-size: 16px; }
 	#problems { margin: 0; padding: 12px 16px; color: var(--bad); white-space: pre-wrap; }
 	#problems:empty { display: none; }
+	/* The prompt box: a conversation with the model, beside the terminal. */
+	#chat { flex: none; width: min(460px, 42vw); display: flex; flex-direction: column; border-left: 1px solid var(--line); background: var(--panel); min-height: 0; }
+	#chat-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+	#chat-head h2 { margin: 0; font-size: 14px; font-weight: 600; white-space: nowrap; }
+	#chat-state { color: var(--dim); font-size: 12px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	#new-chat { margin-left: auto; padding: 2px 10px; white-space: nowrap; flex: none; }
+	#log { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 10px; }
+	.msg { white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px 10px; border-radius: 8px; max-width: 92%; }
+	.msg.user { align-self: flex-end; background: #1f3a5f; }
+	.msg.assistant { align-self: flex-start; background: var(--bg); border: 1px solid var(--line); }
+	.msg.assistant:empty::after { content: "…"; color: var(--dim); }
+	.msg.error { align-self: stretch; color: var(--bad); background: transparent; border: 1px solid var(--bad); }
+	.meta { align-self: flex-start; margin-top: -6px; color: var(--dim); font-size: 12px; font-variant-numeric: tabular-nums; }
+	#ask { display: flex; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--line); }
+	#prompt { flex: 1; resize: none; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+	#prompt:focus { outline: 2px solid #1f6feb; outline-offset: -1px; }
+	#ask button { align-self: flex-end; }
+	#ask button:disabled, #prompt:disabled { opacity: 0.5; cursor: default; }
+	@media (max-width: 760px) { main { flex-direction: column; } #chat { width: auto; height: 45%; border-left: 0; border-top: 1px solid var(--line); } }
 </style>
 </head>
 <body>
@@ -37,27 +57,54 @@
 	<button id="restart" type="button">Restart</button>
 </header>
 <pre id="problems" role="alert"></pre>
+<main>
 <div id="screen"><pre id="term" aria-live="off"></pre><textarea id="kbd" aria-label="AIRT-OS console input" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea></div>
+<section id="chat" aria-label="Ask the model">
+	<div id="chat-head"><h2>Ask the model</h2><span id="chat-state">Waiting for the guest…</span><button id="new-chat" type="button">New chat</button></div>
+	<div id="log" aria-live="polite"></div>
+	<form id="ask"><textarea id="prompt" rows="3" placeholder="Ask something (Enter sends, Shift+Enter: new line)" aria-label="Prompt" disabled></textarea><button id="send" type="submit" disabled>Send</button><button id="stop" type="button" hidden>Stop</button></form>
+</section>
+</main>
 
 <script type="module">
 // AIRT-OS in the browser: the image's initramfs on unkernel (Linux compiled to
-// WebAssembly). URL parameters: ?mem=MiB (default: sized from the image), ?cpus=N, ?verbose=1 (kernel log).
-import { checkSupport, createKernel } from "/unkernel/web.mjs";
+// WebAssembly). URL parameters: ?mem=MiB (default: sized from the image and the models
+// disk), ?cpus=N, ?verbose=1 (kernel log), ?max=N (most tokens per answer, default 256),
+// ?models=off (no models disk), ?data=off (no data disk), ?data=reset (forget the saved one).
+//
+// Disks, when the server has them (run-browser.sh --models-disk / --data-disk):
+// /models.img is attached read-only and read lazily (Range requests); /init mounts it at
+// /models and airtd loads its model. /data.img is attached with its changes kept in this
+// browser (IndexedDB), so /data survives a reload; the file on the server is never written.
+//
+// The prompt box talks to airtd over vsock (airtd-vsock.mjs; /init starts
+// `airt-cli serve-vsock` for airt.vsock= on the command line): the prompt goes as JSON,
+// never through the guest's shell or terminal.
+import { checkSupport, createKernel, resetHttpDisk } from "/unkernel/web.mjs";
+import { airtdRequest, waitForAirtd, AIRTD_VSOCK_PORT } from "/airtd-vsock.mjs";
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
+/** A file's size on the server, 0 if it has none. */
+const sizeOf = (url) => fetch(url, { method: "HEAD" })
+	.then((r) => (r.ok ? Number(r.headers.get("Content-Length")) || 0 : 0))
+	.catch(() => 0);
+const [initrdBytes, modelsBytes, dataBytes] = await Promise.all([
+	sizeOf("/initramfs.cpio.gz"),
+	params.get("models") === "off" ? 0 : sizeOf("/models.img"),
+	params.get("data") === "off" ? 0 : sizeOf("/data.img"),
+]);
 // Guest memory: ?mem= in MiB, else enough for the image's initramfs, which the
 // kernel holds whole while it writes the files out (and the files, a packed
-// model among them, then stay in RAM): twice its size and 512 MiB, at least 1024.
-const initrdBytes = await fetch("/initramfs.cpio.gz", { method: "HEAD" })
-	.then((r) => Number(r.headers.get("Content-Length")) || 0)
-	.catch(() => 0);
-const autoMiB = Math.min(3072, Math.max(1024, Math.ceil((2 * initrdBytes / 2 ** 20 + 512) / 512) * 512));
+// model among them, then stay in RAM): twice its size, plus the models disk
+// (its model ends up in the page cache) and 512 MiB, at least 1024.
+const autoMiB = Math.min(3072, Math.max(1024, Math.ceil(((2 * initrdBytes + modelsBytes) / 2 ** 20 + 512) / 512) * 512));
 const memoryMiB = Math.max(64, Number(params.get("mem")) || autoMiB);
 // Guest CPUs, each in a Web Worker; the engine uses one thread per CPU.
 // Default as unkernel's own page: half the device's threads, at most 4.
 const cpus = Math.max(1, Math.min(16, Number(params.get("cpus")) || Math.min(4, Math.floor((navigator.hardwareConcurrency || 2) / 2))));
-const cmdline = "console=hvc0 rdinit=/init" + (params.get("verbose") ? "" : " quiet");
+const cmdline = `console=hvc0 rdinit=/init airt.vsock=${AIRTD_VSOCK_PORT}` + (params.get("verbose") ? "" : " quiet");
+const maxTokens = Math.max(1, Math.min(4096, Number(params.get("max")) || 256));
 
 function setState(text, kind) {
 	$("state").textContent = text;
@@ -197,12 +244,49 @@ const KEYS = {
 	ArrowUp: "\x1b[A", ArrowDown: "\x1b[B", ArrowRight: "\x1b[C", ArrowLeft: "\x1b[D", Home: "\x1b[H", End: "\x1b[F",
 };
 
+/**
+ * The disks the server offers, as specs for the kernel's worker, and a note on each.
+ * The data disk's changes are kept in IndexedDB by one tab at a time (a Web Lock);
+ * another tab gets them in memory only.
+ */
+async function diskSpecs() {
+	const disks = [], notes = [];
+	if (modelsBytes) {
+		disks.push({ kind: "http", url: "/models.img", readOnly: true });
+		notes.push(`models disk ${Math.round(modelsBytes / 2 ** 20)} MiB`);
+	}
+	if (dataBytes) {
+		if (params.get("data") === "reset") {
+			await resetHttpDisk("airt-data");
+			history.replaceState(null, "", location.pathname + location.search.replace(/([?&])data=reset&?/, "$1").replace(/[?&]$/, ""));
+		}
+		let mine = !navigator.locks;
+		if (navigator.locks) {
+			await new Promise((resolve) => {
+				navigator.locks.request("airt-data-disk", { ifAvailable: true }, (lock) => {
+					mine = lock !== null;
+					resolve();
+					return mine ? new Promise(() => {}) : undefined;   // held while the page lives
+				});
+			});
+		}
+		disks.push(mine ? { kind: "http", url: "/data.img", persist: "airt-data" } : { kind: "http", url: "/data.img" });
+		notes.push(mine ? "data disk kept in this browser" : "data disk in memory (another tab has the saved one)");
+	}
+	return { disks, notes };
+}
+
 async function main() {
 	let vm = null;
 	const screen = $("screen");
 	const term = new Term($("term"), screen, (s) => vm?.write(s));
 	term.fit();
-	$("restart").onclick = () => location.reload();
+	$("restart").onclick = async () => {
+		// Let the guest write out /data first (at most 3 s).
+		$("restart").disabled = true;
+		await vm?.sync({ timeout: 3000 }).catch(() => {});
+		location.reload();
+	};
 	$("facts").textContent = `${memoryMiB} MiB`;
 
 	setState("Checking the browser…");
@@ -213,6 +297,7 @@ async function main() {
 		return;
 	}
 
+	const { disks, notes } = await diskSpecs();
 	setState("Loading the kernel…");
 	const started = performance.now();
 	vm = await createKernel({
@@ -221,10 +306,39 @@ async function main() {
 		memoryMiB,
 		worker: true,
 		cpus,
+		disks,
+		vsock: true,
 		consoleSize: { cols: term.cols, rows: term.rows },
 		onProgress: (p) => { if (p.stage !== "download") setState(`Booting (${p.stage})…`); },
+		onDiskError: (i, e) => { $("problems").textContent += `disk ${i}: ${e?.message ?? e}\n`; },
 	});
 	window.vm = vm;   // for the browser console: vm.write("airt-cli stats\n")
+	const bootS = (performance.now() - started) / 1000;
+	const facts = [`${memoryMiB} MiB`, `${cpus} CPU${cpus === 1 ? "" : "s"}`, ...notes, `booted in ${bootS.toFixed(2)} s`];
+	const showFacts = () => { $("facts").textContent = facts.join(" · "); };
+	showFacts();
+	for (const d of vm.skippedDisks ?? []) $("problems").textContent += `disk ${d.index} (${d.kind}) not attached: ${d.reason}\n`;
+
+	// What /init and airtd print, watched for a few lines: the model, and whether the
+	// guest serves airtd on vsock (an image built before the prompt box does not).
+	const guest = { model: null, loadMs: null, fromDisk: false };
+	let tail = "";
+	const scanDecoder = new TextDecoder();
+	let markVsock, markShell;
+	const vsockLine = new Promise((r) => { markVsock = r; });
+	const shellLine = new Promise((r) => { markShell = r; });
+	const scan = (bytes) => {
+		tail = (tail + scanDecoder.decode(bytes, { stream: true })).slice(-16384);
+		if (!guest.model) {
+			const m = tail.match(/airtd: model (.+?) loaded from (\S+) \((\d+) MiB, (\d+) ms/);
+			if (m) { guest.model = m[1]; guest.loadMs = Number(m[4]); }
+		}
+		if (/Models : disk airt-models/.test(tail)) guest.fromDisk = true;
+		if (/\[init\] vsock {2}: airtd on vsock port/.test(tail)) markVsock(true);
+		if (/\[init\] vsock {2}: /.test(tail)) markVsock(false);
+		if (/\[init\] Shell {2}: /.test(tail)) markShell();
+	};
+
 	// Console output as a stream: it holds everything from the first byte (a
 	// listener added now, or the onOutput boot option in worker mode, misses
 	// the boot messages).
@@ -234,10 +348,10 @@ async function main() {
 			const { value, done } = await reader.read();
 			if (done) break;
 			term.write(value);
+			scan(value);
 		}
 	})();
 	setState("Running", "ok");
-	$("facts").textContent = `${memoryMiB} MiB · ${cpus} CPU${cpus === 1 ? "" : "s"} · booted in ${((performance.now() - started) / 1000).toFixed(2)} s`;
 
 	// Keys with no text (Enter, arrows, Ctrl-C) come as keydown; text (typed,
 	// pasted, composed by an input method) comes through the hidden textarea.
@@ -261,9 +375,137 @@ async function main() {
 	new ResizeObserver(() => { if (term.fit()) vm.resize(term.cols, term.rows); }).observe(screen);
 	kbd.focus({ preventScroll: true });
 
+	startChat(vm, { guest, vsockLine, shellLine, started, facts, showFacts });
+
 	const end = await vm.exited;
 	const how = end.kind === "halt" && end.code === 0 ? "Powered off" : `Stopped: ${end.reason || end.kind} (code ${end.code})`;
 	setState(how, end.code === 0 ? "" : "bad");
+	chatState("The guest stopped");
+	setChatEnabled(false);
+}
+
+const chatState = (text) => { $("chat-state").textContent = text; $("chat-state").title = text; };
+let chatReady = false, busy = false;
+function setChatEnabled(on) {
+	chatReady = on;
+	$("prompt").disabled = !on;
+	$("send").disabled = !on || busy;
+}
+
+/**
+ * The prompt box: the whole conversation goes to airtd with each question
+ * (chat_messages; airtd reuses the cache blocks of the turns before), and the
+ * answer is shown as it streams.
+ */
+async function startChat(vm, { guest, vsockLine, shellLine, started, facts, showFacts }) {
+	const log = $("log"), prompt = $("prompt"), send = $("send"), stop = $("stop");
+	/** @type {{role: string, content: string}[]} */
+	let messages = [];
+	let controller = null;
+
+	const add = (cls, text) => {
+		const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+		const el = document.createElement("div");
+		el.className = cls;
+		el.textContent = text;
+		log.append(el);
+		if (atBottom) log.scrollTop = log.scrollHeight;
+		return el;
+	};
+	const follow = () => { if (log.scrollHeight - log.scrollTop - log.clientHeight < 80) log.scrollTop = log.scrollHeight; };
+
+	// Ready once airtd answers on vsock; an image without the service says so.
+	const hasVsock = await Promise.race([vsockLine, shellLine.then(() => new Promise((r) => setTimeout(() => r(false), 3000)))]);
+	if (!hasVsock) {
+		chatState("Not available: this image does not serve airtd on vsock (rebuild it); the terminal works");
+		return;
+	}
+	chatState("Waiting for airtd…");
+	try {
+		await waitForAirtd(vm, { limitMs: 120_000 });
+		const stats = await airtdRequest(vm, { op: "stats" });
+		const readyS = (performance.now() - started) / 1000;
+		facts.push(`airtd ready at ${readyS.toFixed(1)} s`);
+		if (guest.loadMs !== null) facts.push(`model loaded in ${(guest.loadMs / 1000).toFixed(2)} s`);
+		showFacts();
+		if (!stats.model || stats.model === "none") {
+			chatState("No model loaded: attach a models disk (run-browser.sh --models-disk) or use an image with a packed model");
+			return;
+		}
+		chatState(`${stats.model} (${guest.fromDisk ? "models disk" : "packed in the image"})`);
+		setChatEnabled(true);
+		window.airtChat = { ask: (text) => { prompt.value = text; return ask(); }, get messages() { return messages; } };
+	} catch (e) {
+		chatState(`airtd does not answer: ${e?.message ?? e}`);
+		return;
+	}
+
+	async function ask() {
+		const text = prompt.value.trim();
+		if (!text || busy || !chatReady) return;
+		prompt.value = "";
+		const convo = messages;   // "New chat" meanwhile starts another array
+		convo.push({ role: "user", content: text });
+		add("msg user", text);
+		const bubble = add("msg assistant", "");
+		busy = true;
+		send.disabled = true;
+		stop.hidden = false;
+		controller = new AbortController();
+		const t0 = performance.now();
+		let firstAt = 0, got = "";
+		try {
+			const done = await airtdRequest(vm, { op: "chat_messages", messages: convo, max_tokens: maxTokens }, {
+				signal: controller.signal,
+				onFrame: (f) => {
+					if (!firstAt) firstAt = performance.now();
+					got += f.text;
+					bubble.textContent = got;
+					follow();
+				},
+			});
+			if (done.status === "chat_done") {
+				bubble.textContent = done.text;
+				convo.push({ role: "assistant", content: done.text });
+				const wall = (performance.now() - t0) / 1000;
+				add("meta", `${done.generated_tokens} tokens at ${done.tokens_per_second.toFixed(1)} tok/s · prompt ${done.prompt_tokens} tokens (${done.reused_tokens} reused) in ${(done.prefill_ms / 1000).toFixed(2)} s · first token after ${(((firstAt || performance.now()) - t0) / 1000).toFixed(2)} s · ${wall.toFixed(1)} s in all · stopped at ${done.stop}`);
+			} else {
+				convo.pop();
+				bubble.remove();
+				add("msg error", done.message ?? JSON.stringify(done));
+			}
+		} catch (e) {
+			if (controller.signal.aborted) {
+				// Keep what came: the next question follows the answer as far as it went.
+				if (got) convo.push({ role: "assistant", content: got });
+				else { convo.pop(); bubble.remove(); }
+				if (convo === messages) add("meta", "stopped");
+			} else {
+				convo.pop();
+				bubble.remove();
+				add("msg error", String(e?.message ?? e));
+			}
+		} finally {
+			busy = false;
+			controller = null;
+			stop.hidden = true;
+			send.disabled = !chatReady;
+			follow();
+			if (chatReady) prompt.focus({ preventScroll: true });
+		}
+	}
+
+	$("ask").addEventListener("submit", (e) => { e.preventDefault(); ask(); });
+	prompt.addEventListener("keydown", (e) => {
+		if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); ask(); }
+	});
+	stop.addEventListener("click", () => controller?.abort());
+	$("new-chat").addEventListener("click", () => {
+		controller?.abort();
+		messages = [];
+		log.replaceChildren();
+		prompt.focus({ preventScroll: true });
+	});
 }
 
 main().catch((e) => {

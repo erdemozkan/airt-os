@@ -393,6 +393,24 @@ if [ "$GATEWAY_GO" = 1 ]; then
     fi
 fi
 
+# airt.vsock=PORT on the kernel command line (the browser page sets it): airtd's
+# ping, stats and chat_messages requests on that vsock port, for a host with no
+# network into the machine. Off unless asked for.
+VSOCK_PORT=""
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in airt.vsock=*) VSOCK_PORT="${arg#airt.vsock=}" ;; esac
+done
+if [ -n "$VSOCK_PORT" ]; then
+    if ! is_port "$VSOCK_PORT"; then
+        echo "[init] vsock  : airt.vsock=$VSOCK_PORT is not a port; not served"
+    elif [ ! -S "$AIRT_SOCKET" ]; then
+        echo "[init] vsock  : not served (airtd is not listening)"
+    else
+        /usr/bin/airt-cli serve-vsock "$VSOCK_PORT" >/run/airt-vsock.log 2>&1 </dev/null &
+        echo "[init] vsock  : airtd on vsock port $VSOCK_PORT (pid $!)"
+    fi
+fi
+
 # The keyboards (and other input devices) the kernel found, by name.
 if [ -r /proc/bus/input/devices ]; then
     echo "[init] Input  : $(grep '^N: Name=' /proc/bus/input/devices | cut -d'"' -f2 | awk 'NR>1{printf ", "}{printf "%s", $0}')"

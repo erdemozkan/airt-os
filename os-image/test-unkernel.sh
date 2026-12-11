@@ -6,6 +6,15 @@
 #   ./os-image/test-unkernel.sh                 # test dist/airt-os-arm64.img
 #   ./os-image/test-unkernel.sh path/to/x.img   # test another arm64 image
 #   ./os-image/test-unkernel.sh --shell         # interactive console (Ctrl-] quits)
+#   ./os-image/test-unkernel.sh --models-disk M.img [--data-disk D.img] x.img
+#                                               # the model from a models disk
+#
+# --models-disk attaches a models disk (make-models-disk.sh) read-only, for an
+# image built with AIRT_MODELS=none; --data-disk attaches a data disk
+# (make-data-disk.sh), which is written. With a models disk the test then
+# boots again the way the browser page does and talks to airtd over vsock
+# (os-image/web/vsock-check.mjs): a question, a follow-up, a prompt full of
+# shell syntax, a refused request, a stopped reply, /models read-only.
 #
 # With a model packed into the image (the default once fetch-model.sh has run)
 # it also chats with it: a real answer, a second session reusing the first
@@ -31,12 +40,19 @@ UNKERNEL_VERSION="${UNKERNEL_VERSION:-0.2.0-261127-3b71fa5}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SHELL_MODE=0
 IMG="$ROOT_DIR/dist/airt-os-arm64.img"
-for arg in "$@"; do
-  case "$arg" in
+MODELS_DISK=""; DATA_DISK=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --shell) SHELL_MODE=1 ;;
-    -h|--help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) IMG="$arg" ;;
+    --models-disk) MODELS_DISK="${2:?--models-disk needs a file}"; shift ;;
+    --data-disk) DATA_DISK="${2:?--data-disk needs a file}"; shift ;;
+    -h|--help) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) IMG="$1" ;;
   esac
+  shift
+done
+for d in "$MODELS_DISK" "$DATA_DISK"; do
+  [ -z "$d" ] || [ -f "$d" ] || { echo "error: no disk image at $d" >&2; exit 2; }
 done
 
 [ -f "$IMG" ] || { echo "error: no image at $IMG (run ./os-image/build-image.sh arm64 first)" >&2; exit 2; }
@@ -72,6 +88,8 @@ HAS_MODEL=0
 if gzip -dc "$WORK/initramfs.cpio.gz" | cpio -it 2>/dev/null | grep -q '^\(\./\)\{0,1\}models/.*\.gguf$'; then
   HAS_MODEL=1
 fi
+# A model on a models disk takes the place of a packed one (init prefers the disk).
+[ -z "$MODELS_DISK" ] || HAS_MODEL=1
 if [ "$HAS_MODEL" = 1 ]; then
   MEM="${AIRT_TEST_MEM:-1024}"; TIMEOUT="${AIRT_TEST_TIMEOUT:-400}"
 else
@@ -96,9 +114,12 @@ if [ "$NODE_MAJOR" -lt 24 ]; then
   echo "[test] Node $(node --version) is older than 24: using $NODE_FLAGS (unsupported by unkernel, works on 23)"
 fi
 
+DISK_ARGS=()
+[ -z "$MODELS_DISK" ] || DISK_ARGS+=(--disk "$MODELS_DISK:ro")
+[ -z "$DATA_DISK" ] || DISK_ARGS+=(--disk "$DATA_DISK")
 run_unkernel() {
   # shellcheck disable=SC2086
-  node $NODE_FLAGS "$CLI" --initrd "$WORK/initramfs.cpio.gz" --no-net --mem "$MEM" --cpus "${AIRT_TEST_CPUS:-2}" "$@"
+  node $NODE_FLAGS "$CLI" --initrd "$WORK/initramfs.cpio.gz" --no-net --mem "$MEM" --cpus "${AIRT_TEST_CPUS:-2}" ${DISK_ARGS[@]+"${DISK_ARGS[@]}"} "$@"
 }
 
 if [ "$SHELL_MODE" = 1 ]; then
@@ -110,7 +131,7 @@ fi
 # 3. Boot, type commands, power off. {N} pauses N seconds, \n is Enter. The
 #    commands are typed ahead: the shell runs each when the one before ends.
 if [ "$HAS_MODEL" = 1 ]; then
-  INPUT='{12}airt-cli ping\n{1}airt-cli chat --max 8 What is the capital of France?\n{1}airt-cli chat --max 6 Name one color.\n{1}airt-cli fork 1\n{1}airt-cli chat --session 3 --max 8 And of Italy?\n{1}airt-cli evict 1\n{1}airt-cli chat --session 1 --max 4 Thanks.\n{1}airt-cli stats\n{1}poweroff -f\n'
+  INPUT='{12}airt-cli ping\n{1}airt-cli chat --max 8 What is the capital of France?\n{1}airt-cli chat --max 6 Name one color.\n{1}airt-cli fork 1\n{1}airt-cli chat --session 3 --max 8 And of Italy?\n{1}airt-cli evict 1\n{1}airt-cli chat --session 1 --max 4 Thanks.\n{1}airt-cli stats\n{1}sync\n{1}poweroff -f\n'
 else
   INPUT='{3}airt-cli ping\n{1}airt-cli create qwen3-4b 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n{1}airt-cli create qwen3-4b 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n{1}airt-cli fork 1\n{1}airt-cli evict 1\n{1}airt-cli stats\n{1}poweroff -f\n'
 fi
@@ -140,8 +161,15 @@ check "kernel started /init"            "Run /init as init process"
 check "init printed the banner"         "AIRT-OS v0.1.0"
 check "airtd is listening"              "airtd v0.1.0 listening on /run/airtd.sock"
 check "ping answers"                    '"status": "pong"'
+if [ -n "$MODELS_DISK" ]; then
+  check "the models disk is mounted read-only" "Models : disk airt-models \\(/dev/wd[a-z], read-only at /models\\)" -E
+  check "airtd loaded the model from it"  "airtd: model .* loaded from /models/" -E
+fi
+if [ -n "$DATA_DISK" ]; then
+  check "the data disk is mounted"        "Data   : disk airt-data \\(/dev/wd[a-z] at /data\\)" -E
+fi
 if [ "$HAS_MODEL" = 1 ]; then
-  check "airtd loaded the packed model"   "airtd: model "
+  check "airtd loaded the model"          "airtd: model "
   check "the model answers a question"    "The capital of France is Paris"
   check "a second session reuses the cached system prompt" "(16 reused)"
   check "fork shares blocks"              '"status": "session_forked"'
@@ -165,6 +193,18 @@ else
   FAILS=$((FAILS + 1))
 fi
 
+# 5. With a models disk: the browser page's way in, airtd over vsock (a second boot).
+if [ -n "$MODELS_DISK" ] && [ "$FAILS" -eq 0 ]; then
+  echo "[test] booting again: airtd over vsock, as the browser page talks to it ..."
+  VSOCK_ARGS=(--models "$MODELS_DISK" --mem "$MEM" --cpus "${AIRT_TEST_CPUS:-2}" --timeout "$TIMEOUT")
+  [ -z "$DATA_DISK" ] || VSOCK_ARGS+=(--data "$DATA_DISK")
+  # shellcheck disable=SC2086
+  if ! node $NODE_FLAGS "$ROOT_DIR/os-image/web/vsock-check.mjs" \
+      "$UNK_DIR/node_modules/unkernel/dist/node.mjs" "$WORK/initramfs.cpio.gz" "${VSOCK_ARGS[@]}"; then
+    FAILS=$((FAILS + 1))
+  fi
+fi
+
 if [ "$FAILS" -ne 0 ]; then
   echo ""
   echo "---- last 25 console lines ----"
@@ -175,7 +215,11 @@ if [ "$FAILS" -ne 0 ]; then
 fi
 if [ "$HAS_MODEL" = 1 ]; then
   grep -F "[session " "$LOG" | sed 's/^/  /'
-  echo "PASSED: AIRT-OS boots on unkernel and its model answers"
+  if [ -n "$MODELS_DISK" ]; then
+    echo "PASSED: AIRT-OS boots on unkernel, its model on a models disk answers (console and vsock)"
+  else
+    echo "PASSED: AIRT-OS boots on unkernel and its model answers"
+  fi
 else
   echo "PASSED: AIRT-OS userland boots and answers on unkernel (no model in this image)"
 fi

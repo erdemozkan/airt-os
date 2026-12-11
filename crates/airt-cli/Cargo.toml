@@ -6,3 +6,4 @@ edition.workspace = true
 [dependencies]
 airt-protocol = { path = "../airt-protocol" }
 serde_json.workspace = true
+libc = "0.2"

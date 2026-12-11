@@ -9,6 +9,7 @@
 # Not counted as "other": this process and its children (the runs being measured), `ps` itself,
 # and the processes named in the environment variable AIRT_QUIET_IGNORE or in the file
 # dist/quiet-ignore.txt (for example the tool that drives the measurement); they are still listed.
+# The tools put the gate's state before and after each run into their result record (record.py).
 import os, subprocess, sys, time
 
 MAX_LOAD = 2.5
@@ -31,11 +32,15 @@ BATTERY_SEEN = os.path.join(os.environ.get("TMPDIR", "/tmp"), "airt-quiet-batter
 
 
 def power():
-    """(on AC power, seconds since the gate last saw it off AC or None). One pmset call."""
+    """(on AC power: True, False or None when pmset cannot say; seconds since the gate last saw it off AC
+    or None). One pmset call. Unknown power does not stop the gate (a machine without pmset), but it is
+    not reported as AC: record.py makes such a run unofficial."""
     try:
         out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.TimeoutExpired):
-        return True, None
+        return None, None
+    if "Battery Power" not in out and "AC Power" not in out:
+        return None, None
     on_ac = "Battery Power" not in out
     now = time.time()
     if not on_ac:
@@ -75,16 +80,17 @@ def state():
     top = [(p[2], os.path.basename(p[3])) for p in procs[:3]]
     loud = next((p for p in procs if p[2] > MAX_CPU and not ours(p[0]) and os.path.basename(p[3]) not in ("ps",) + MINE), None)
     on_ac, since = power()
-    if not on_ac:
-        return load, top, (0.0, "on battery")
+    # A reason that is not a process has no CPU share: None, not 0.
+    if on_ac is False:
+        return load, top, (None, "on battery")
     if since is not None and since < SETTLE_S:
-        return load, top, (0.0, f"settling after AC returned ({since:.0f} of {SETTLE_S} s)")
+        return load, top, (None, f"settling after AC returned ({since:.0f} of {SETTLE_S} s)")
     return load, top, (loud[2], os.path.basename(loud[3])) if loud else None
 
 
 def describe(s):
     load, top, loud = s
-    why = "" if not loud else (f"; LOUD: {loud[1]}" if loud[0] == 0.0 else f"; LOUD: {loud[1]} {loud[0]:.0f}%")
+    why = "" if not loud else (f"; LOUD: {loud[1]}" if not loud[0] else f"; LOUD: {loud[1]} {loud[0]:.0f}%")
     return f"load {load:.2f}; top: " + ", ".join(f"{name} {cpu:.0f}%" for cpu, name in top) + why
 
 

@@ -19,10 +19,18 @@
 # --wait: how long the quiet gate waits before skipping a run (default 300). A run already in OUT.txt (its
 # header without SKIPPED) is not run again, so the same command resumes.
 # --quick: 64/8 tokens, one round, no rest; --dry: also no quiet gate (to try the script, not to measure).
-import os, subprocess, sys, time
+#
+# Result record (record.py, README.md): every invocation writes OUT.txt.records/longrun-RUN.json (the
+# run id is also on each run's "# before:" line in OUT.txt) and says OFFICIAL or "UNOFFICIAL: reasons" at
+# the end. Unofficial here, besides the shared rules: --quick or --dry, a model file missing, a run
+# skipped because the gate did not pass, a run whose output has no "prompt: ... generated" line, a
+# program loud or AC off right after any run (this tool keeps every run, so one is enough), or nothing
+# left to measure (every run already in OUT.txt).
+import os, re, subprocess, sys, time
 
+sys.dont_write_bytecode = True  # no __pycache__ in the tree (it would count as uncommitted engine code)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import quiet
+import quiet, record
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
 INFER = os.path.join(ROOT, "target", "release", "examples", "infer")
@@ -65,7 +73,11 @@ def main(args):
         kinds = [k for k in kinds if (k[0] if k[1] == "layer" else f"{k[0]}-{k[1]}") in want]
     wait = int(opt("--wait", "300"))
     done = set(l.strip() for l in open(out)) if os.path.exists(out) else set()
-    with open(out, "a") as f:
+    with record.Record("longrun", args, out, binary_path=INFER) as rec, open(out, "a") as f:
+        rec.require(not quick, "--quick or --dry: short runs" + (", no quiet gate" if dry else ""))
+        for model in sorted({m for m, _, _ in plan}):
+            rec.require(os.path.isfile(os.path.join(models_dir, model + ".gguf")), f"model missing: {os.path.join(models_dir, model + '.gguf')}")
+        skipped, empty = 0, 0
         for model, threads, rnd in plan:
             for kind, layout, user, n, extra in kinds:
                 if f"== {kind} {model} threads={threads} {layout} round {rnd}" in done:
@@ -75,16 +87,37 @@ def main(args):
                 if s is None:
                     print(f"not quiet: {kind} {layout} {model} threads={threads} round {rnd} skipped", flush=True)
                     f.write(f"== {kind} {model} threads={threads} {layout} round {rnd} SKIPPED (not quiet)\n")
+                    skipped += 1
                     continue
+                rec.gate_before(s)
                 cmd = [INFER, os.path.join(models_dir, model + ".gguf"), chat_text(model, user), str(n),
                        f"--threads={threads}", "--profile", "--warm", "--window=32", *extra]
                 p = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, AIRT_KERNEL=kernel))
                 after = quiet.state()
-                f.write(f"== {kind} {model} threads={threads} {layout} round {rnd}\n# before: {quiet.describe(s)}; after: {quiet.describe(after)}\n")
+                f.write(f"== {kind} {model} threads={threads} {layout} round {rnd}\n# before: {quiet.describe(s)}; after: {quiet.describe(after)}; run: {rec.id}\n")
                 f.write(p.stderr + "\n")
                 f.flush()
+                vals, missing = run_numbers(p)
+                empty += bool(missing)
+                rec.measure({"kind": kind, "layout": layout, "model": model, "threads": threads, "round": rnd, "tokens": n, **vals},
+                            after=after, missing=missing)
                 line = next((l for l in p.stderr.splitlines() if l.startswith("prompt: ") and "generated" in l), p.stderr[-200:])
                 print(f"{kind} {layout} {model[:7]} t{threads} r{rnd}: {line}", flush=True)
+        rec.require(not skipped, f"{skipped} runs skipped (not quiet within {wait} s)")
+        rec.require(not empty, f"{empty} runs without a 'prompt: ... generated' line")
+
+
+RUN_RE = r"prompt: (\d+) tokens in [\d.]+ s \(([\d.]+) tok/s\); generated: (\d+) tokens in [\d.]+ s \(([\d.]+) tok/s\)"
+
+
+def run_numbers(p):
+    """(the numbers of one infer run, the reasons for the ones missing): None with a reason, never 0."""
+    names = ("prompt_tokens", "prompt_tok_s", "generated", "gen_tok_s")
+    m = re.search(RUN_RE, p.stderr)
+    vals = {"exit_code": p.returncode}
+    if not m:
+        return dict(vals, **{k: None for k in names}), {k: f"no 'prompt: ... generated' line in infer's output (exit code {p.returncode})" for k in names}
+    return dict(vals, **dict(zip(names, (int(m.group(1)), float(m.group(2)), int(m.group(3)), float(m.group(4)))))), None
 
 
 if __name__ == "__main__":

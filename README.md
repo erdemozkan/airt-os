@@ -63,6 +63,51 @@ airt-cli help
 
 `airtd` puts its socket, its swap file and its audit log in a directory only its user can open: `AIRT_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/airt`, else `/tmp/airt-<uid>`. `airt-cli` looks in the same place; `AIRT_SOCKET` and `AIRT_SWAP` still name other paths. The swap file is removed from the directory as soon as it is open, so no chat state stays on disk. A session belongs to the user who created it. `airt-cli load NAME` reads only from the models directory (`AIRT_MODELS_DIR`, else the directory of the model given at start-up). Limits, each with an environment variable: 256 sessions (`AIRT_MAX_SESSIONS`), 64 connections (`AIRT_MAX_CONNECTIONS`), 4 MiB per request (`AIRT_MAX_FRAME_BYTES`), 8 GiB of swap (`AIRT_MAX_SWAP_BYTES`).
 
+## An OpenAI-style HTTP API: `airt-gateway`
+
+`airt-gateway` answers the OpenAI chat API over HTTP and passes each chat to `airtd` through its socket, as an ordinary client. It serves `POST /v1/chat/completions` (whole or streamed as server-sent events), `GET /v1/models` (the model `airtd` has loaded) and `GET /health` (200 when `airtd` answers, else 503; no key needed). Start it beside `airtd`, as the same user, so it finds the socket the way `airt-cli` does:
+
+```bash
+cargo build --release --no-default-features -p airtd -p airt-gateway
+printf 'k-%s alice\n' "$(openssl rand -hex 16)" > ~/.airt-keys && chmod 600 ~/.airt-keys
+AIRT_MODEL=dist/cache/models/Qwen3-0.6B-Q8_0.gguf ./target/release/airtd &
+AIRT_GATEWAY_KEYS=~/.airt-keys ./target/release/airt-gateway &        # http://127.0.0.1:8080
+KEY=$(cut -d' ' -f1 ~/.airt-keys)
+curl http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3","messages":[{"role":"user","content":"What is the capital of France?"}],"max_tokens":40}'
+curl -N http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3","messages":[{"role":"user","content":"Name three fruits."}],"stream":true}'
+```
+
+With the official `openai` Python library:
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://HOST:8080/v1", api_key="k-...")
+r = client.chat.completions.create(model="qwen3", messages=[{"role": "user", "content": "Hi!"}])
+print(r.choices[0].message.content)
+```
+
+What it takes: `messages` (roles `system` or `developer` first, then `user` and `assistant`, the last one the user's; content as a string or as text parts), `max_tokens` or `max_completion_tokens`, `temperature`, `top_p`, `seed`, `stop`, `stream` with `stream_options.include_usage`, `response_format` (`json_object`, or `json_schema` with a schema `airt-engine`'s grammar supports), and llama.cpp's `top_k`, `min_p`, `repeat_penalty`. Without them a reply is greedy (temperature 0) and at most `AIRT_GATEWAY_MAX_TOKENS` tokens. A JSON reply cut short by its token limit (`finish_reason` `length`) is the start of a valid value, not a whole one. `model` must be a string but may be any name: the model `airtd` has loaded answers, and the reply names it. Other fields are ignored, except those it cannot honour (`n` other than 1, `tools`, `logprobs`, `logit_bias`, presence and frequency penalties, audio), which get a 400 in OpenAI's error format.
+
+Each request carries the whole conversation (`chat_messages` in `airt-protocol`): `airtd` runs it in a new session and closes the session when the reply is done, so no conversation stays behind and no key can see another key's. What stays is cache blocks: full blocks of a finished request's tokens are kept (at most `AIRT_KEEP_BLOCKS`, by default a quarter of the RAM blocks; `0` keeps none), so the next turn of the same conversation reuses them instead of computing its history again. They are only ever used by a request whose tokens are the same, but a client could tell from the time a reply takes whether a prefix it guesses was used recently; set `AIRT_KEEP_BLOCKS=0` where that matters.
+
+| variable | default | |
+|---|---|---|
+| `AIRT_GATEWAY_ADDR` | `127.0.0.1:8080` | address and port to listen on |
+| `AIRT_GATEWAY_KEYS` | none | key file: one key per line (16 characters or more), an optional name after white space, `#` comments; a regular file owned by the gateway's user, mode 600, not a symlink |
+| `AIRT_GATEWAY_NO_AUTH` | | `1`: no keys; refused unless the address is a loopback one |
+| `AIRT_GATEWAY_KEY_CONCURRENCY` | 2 | requests one key may have in flight (then 429 with `Retry-After`) |
+| `AIRT_GATEWAY_KEY_RPM` | 60 | requests per minute for one key, as a token bucket holding a minute's worth (0: no limit) |
+| `AIRT_GATEWAY_MAX_GENERATIONS` | 4 | chats in flight over all keys (then 503); `airtd` runs them one at a time |
+| `AIRT_GATEWAY_MAX_CONNECTIONS` | 32 | connections at once |
+| `AIRT_GATEWAY_MAX_BODY` | 1 MiB | the largest request body (then 413) |
+| `AIRT_GATEWAY_MAX_TOKENS` | 1024 | a reply's length when the request gives none |
+
+Every `/v1/` request needs `Authorization: Bearer KEY`; a missing or wrong key gets 401. Keys are compared in constant time and never written to the log, which has one line per request on stderr: time, key name, method, path, status, prompt, completion and reused tokens, why the reply stopped, milliseconds (no prompt or reply text). The gateway speaks HTTP/1.1 with keep-alive and request bodies with Content-Length only; a client that goes away mid-reply ends its generation in `airtd`.
+
+There is no TLS in this version: the key and the conversation cross the network readable. Use it on a trusted network or behind a proxy that terminates TLS, and keep the default loopback address otherwise.
+
 ## Simulated devices
 
 `airt-cli device NAME` (or `AIRT_DEVICE=NAME` for `airtd`, or `airt.device=NAME` on the kernel command line) makes `airtd` print, after each chat, how long the forward passes it really ran would take on that device. Nothing is slowed down or run elsewhere: the time is predicted from the model's shape and a few numbers per device (cores, clock, instructions per cycle for these kernels, memory bandwidth, per-region costs). The model is described in [`crates/airt-engine/COST-MODEL.md`](crates/airt-engine/COST-MODEL.md) and [`crates/airt-engine/src/device.rs`](crates/airt-engine/src/device.rs).
@@ -94,6 +139,7 @@ On the 2017 MacBook Pro (i7-7567U) in UTM with 4 virtual CPUs, the x86_64 image'
 |---|---|
 | [`crates/airtd`](crates/airtd) | the runtime daemon: sessions, the model, the cache, the simulated device, a Unix socket |
 | [`crates/airt-cli`](crates/airt-cli) | the command-line client |
+| [`crates/airt-gateway`](crates/airt-gateway) | an OpenAI-style HTTP API in front of `airtd`, with access keys and limits per key (std only, no TLS) |
 | [`crates/airt-engine`](crates/airt-engine) | the CPU inference engine: GGUF reader, tokenizer, kernels, forward pass, sampling, JSON grammar, device cost model |
 | [`crates/airt-kv`](crates/airt-kv) | the paged attention cache: fixed-size blocks, copy-on-write forks, shared prefixes, eviction from RAM to a swap file |
 | [`crates/airt-protocol`](crates/airt-protocol) | the messages between `airtd` and its clients |

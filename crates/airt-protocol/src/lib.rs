@@ -106,6 +106,32 @@ pub enum Request {
         #[serde(default)]
         json_schema: Option<String>,
     },
+    /// A whole conversation in one request, kept nowhere: the daemon writes every message with
+    /// the model's chat template in a new session, streams the reply as `Chat` does (`Token`
+    /// frames, then `ChatDone`, whose `session_id` is already closed), and closes the session.
+    /// At most one system message, and only first; the last message is the user's. Cache
+    /// blocks that earlier requests computed for the same tokens are reused.
+    ChatMessages {
+        messages: Vec<ChatMessage>,
+        #[serde(default = "default_max_tokens")]
+        max_tokens: u32,
+        #[serde(default)]
+        temperature: f32,
+        #[serde(default = "default_top_p")]
+        top_p: f32,
+        #[serde(default)]
+        seed: u64,
+        #[serde(default)]
+        top_k: u32,
+        #[serde(default)]
+        min_p: f32,
+        #[serde(default = "default_repeat_penalty")]
+        repeat_penalty: f32,
+        #[serde(default)]
+        stop: Vec<String>,
+        #[serde(default)]
+        json_schema: Option<String>,
+    },
     /// Read or set the simulated device (`airt_engine::device`): without `name`, report
     /// the current one and the presets; with a preset's name, simulate it; with "none"
     /// (or "off"), stop. Answered with `Device` (or `Error` for an unknown name).
@@ -113,6 +139,14 @@ pub enum Request {
         #[serde(default)]
         name: Option<String>,
     },
+}
+
+/// One message of a conversation (`Request::ChatMessages`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    /// "system", "user" or "assistant".
+    pub role: String,
+    pub content: String,
 }
 
 fn default_max_tokens() -> u32 {
@@ -145,6 +179,10 @@ pub struct RuntimeStats {
     /// The simulated device's name, or "none".
     #[serde(default)]
     pub device: String,
+    /// Cache blocks finished `chat_messages` requests left for later ones to reuse (owned by
+    /// no session; `AIRT_KEEP_BLOCKS`).
+    #[serde(default)]
+    pub kept_blocks: usize,
 }
 
 /// A device airtd can simulate (a preset of `airt_engine::device`).
@@ -468,6 +506,21 @@ mod tests {
             assert!(check_private_dir(Path::new("/")).is_err());
         }
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn chat_messages_take_the_chat_defaults() {
+        let req = r#"{"op":"chat_messages","messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Hi"}]}"#;
+        match serde_json::from_str::<Request>(req).unwrap() {
+            Request::ChatMessages { messages, max_tokens, temperature, top_p, repeat_penalty, stop, json_schema, .. } => {
+                assert_eq!(messages, vec![ChatMessage { role: "system".into(), content: "Be brief.".into() }, ChatMessage { role: "user".into(), content: "Hi".into() }]);
+                assert_eq!((max_tokens, temperature, top_p, repeat_penalty), (default_max_tokens(), 0.0, default_top_p(), 1.0));
+                assert!(stop.is_empty() && json_schema.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+        // A message without content is refused, not taken as empty.
+        assert!(serde_json::from_str::<Request>(r#"{"op":"chat_messages","messages":[{"role":"user"}]}"#).is_err());
     }
 
     #[test]

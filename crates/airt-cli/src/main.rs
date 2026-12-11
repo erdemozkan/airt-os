@@ -1,4 +1,4 @@
-use airt_protocol::{read_message, write_message, DeviceInfo, Request, Response};
+use airt_protocol::{read_message, write_message, ChatMessage, DeviceInfo, Request, Response};
 use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 
@@ -19,6 +19,9 @@ const USAGE: &str = "usage: airt-cli <command>
        --json SCHEMA  reply with JSON that this JSON Schema accepts (text, or @FILE)
        --seed N       random seed when --temp is above 0
        --raw          send the text as written, without chat markers
+       --messages FILE  a whole conversation instead of <message...>: a JSON array of
+                      objects with role (system, user, assistant) and content, the last
+                      one the user's; the daemon keeps no session after it
   device [NAME|none]                    the simulated device: after each chat, the time the
                                         same passes would take on it (no NAME: list them)
   tokenize <text...>                    show the token ids of a text
@@ -59,7 +62,7 @@ fn id_arg(args: &[String], what: &str) -> u64 {
 fn chat_request(args: &[String]) -> Request {
     let (mut session_id, mut system, mut max_tokens, mut temperature, mut seed, mut raw) = (None, None, 128u32, 0f32, 0u64, false);
     let (mut top_p, mut top_k, mut min_p, mut repeat_penalty, mut stop) = (0.95f32, 0u32, 0f32, 1f32, Vec::new());
-    let mut json_schema = None;
+    let (mut json_schema, mut messages) = (None, None);
     let mut words = Vec::new();
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
@@ -85,11 +88,20 @@ fn chat_request(args: &[String]) -> Request {
             }
             "--seed" => seed = value("--seed").parse().unwrap_or_else(|_| fail("--seed takes a number")),
             "--raw" => raw = true,
+            "--messages" => messages = Some(value("--messages")),
             _ => words.push(a.clone()),
         }
     }
+    if let Some(path) = messages {
+        if !words.is_empty() || session_id.is_some() || system.is_some() || raw {
+            fail("--messages takes the whole conversation: no <message...>, --session, --system or --raw beside it");
+        }
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("cannot read {path}: {e}")));
+        let messages: Vec<ChatMessage> = serde_json::from_str(&text).unwrap_or_else(|e| fail(&format!("{path}: not a JSON array of {{\"role\", \"content\"}}: {e}")));
+        return Request::ChatMessages { messages, max_tokens, temperature, top_p, seed, top_k, min_p, repeat_penalty, stop, json_schema };
+    }
     if words.is_empty() {
-        fail("usage: airt-cli chat [--session N] [--system TEXT] [--max N] [--temp T] [--top-p P] [--top-k K] [--min-p P] [--repeat-penalty R] [--stop TEXT] [--json SCHEMA|@FILE] [--seed N] [--raw] <message...>");
+        fail("usage: airt-cli chat [--session N] [--system TEXT] [--max N] [--temp T] [--top-p P] [--top-k K] [--min-p P] [--repeat-penalty R] [--stop TEXT] [--json SCHEMA|@FILE] [--seed N] [--raw] <message...> | --messages FILE");
     }
     Request::Chat { session_id, prompt: words.join(" "), system, max_tokens, temperature, top_p, seed, raw, top_k, min_p, repeat_penalty, stop, json_schema }
 }

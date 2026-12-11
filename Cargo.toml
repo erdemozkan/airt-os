@@ -9,6 +9,7 @@ members = [
     "crates/airt-sandbox",
     "crates/airtd",
     "crates/airt-cli",
+    "crates/airt-gateway",
 ]
 
 [workspace.package]

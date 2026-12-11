@@ -28,6 +28,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "airt-gateway"
+version = "0.1.0"
+dependencies = [
+ "airt-protocol",
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "airt-kv"
 version = "0.1.0"
 dependencies = [

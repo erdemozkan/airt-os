@@ -98,6 +98,120 @@ pub enum Piece<'a> {
     Text(&'a str),
 }
 
+/// Who wrote a turn of a conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+/// One turn of a conversation: its writer and text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Turn<'a> {
+    pub role: Role,
+    pub text: &'a str,
+}
+
+/// A `chat_messages` request's messages as a system prompt and turns: at most one system
+/// message, and only first; then user and assistant messages, the last one the user's.
+pub fn conversation(messages: &[airt_protocol::ChatMessage]) -> Result<(Option<&str>, Vec<Turn<'_>>), String> {
+    let mut system = None;
+    let mut turns = Vec::with_capacity(messages.len());
+    for (i, m) in messages.iter().enumerate() {
+        let role = match m.role.as_str() {
+            "system" if i == 0 => {
+                system = Some(m.content.as_str());
+                continue;
+            }
+            "system" => return Err(format!("message {i}: a system message may only come first")),
+            "user" => Role::User,
+            "assistant" => Role::Assistant,
+            other => return Err(format!("message {i}: unknown role {other:?} (system, user or assistant)")),
+        };
+        turns.push(Turn { role, text: m.content.as_str() });
+    }
+    match turns.last() {
+        Some(t) if t.role == Role::User => Ok((system, turns)),
+        Some(_) => Err("the last message must be the user's".into()),
+        None => Err("no user message".into()),
+    }
+}
+
+/// Turns as the template's pieces. `first`: the chain is empty, so the system turn opens it;
+/// else the turn before is closed first if the reply was `cut_short`. Each turn follows, then
+/// the header of the assistant's reply. An earlier reply of Qwen3 (`no_think`) is written
+/// after the same empty `<think>` block its reply started from, so its tokens are the ones
+/// the model saw and its cache blocks can be reused.
+fn turn_pieces<'a>(format: ChatFormat, system: Option<&'a str>, first: bool, cut_short: bool, turns: &[Turn<'a>]) -> Vec<Piece<'a>> {
+    use Piece::{Marker as M, Text as T};
+    let mut p = Vec::new();
+    match format {
+        ChatFormat::Plain => {
+            for (i, turn) in turns.iter().enumerate() {
+                if i > 0 {
+                    p.push(T("\n"));
+                }
+                p.push(T(turn.text));
+            }
+        }
+        ChatFormat::ChatMl { no_think } => {
+            let empty_think = [M("<think>"), T("\n\n"), M("</think>"), T("\n\n")];
+            if first {
+                if let Some(sys) = system {
+                    p.extend([M("<|im_start|>"), T("system\n"), T(sys), M("<|im_end|>"), T("\n")]);
+                }
+            } else {
+                if cut_short {
+                    p.push(M("<|im_end|>"));
+                }
+                p.push(T("\n"));
+            }
+            for turn in turns {
+                match turn.role {
+                    Role::User => p.extend([M("<|im_start|>"), T("user\n")]),
+                    Role::Assistant => {
+                        p.extend([M("<|im_start|>"), T("assistant\n")]);
+                        if no_think {
+                            p.extend(empty_think);
+                        }
+                    }
+                }
+                p.extend([T(turn.text), M("<|im_end|>"), T("\n")]);
+            }
+            p.extend([M("<|im_start|>"), T("assistant\n")]);
+            if no_think {
+                p.extend(empty_think);
+            }
+        }
+        ChatFormat::Llama3 => {
+            if first {
+                // Llama 3.2's template always writes a system turn with the dates.
+                p.extend([M("<|begin_of_text|>"), M("<|start_header_id|>"), T("system"), M("<|end_header_id|>"), T("\n\n")]);
+                p.extend([T(LLAMA3_PREAMBLE), T(system.unwrap_or("")), M("<|eot_id|>")]);
+            } else if cut_short {
+                p.push(M("<|eot_id|>"));
+            }
+            for turn in turns {
+                let role = match turn.role {
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                };
+                p.extend([M("<|start_header_id|>"), T(role), M("<|end_header_id|>"), T("\n\n"), T(turn.text), M("<|eot_id|>")]);
+            }
+            p.extend([M("<|start_header_id|>"), T("assistant"), M("<|end_header_id|>"), T("\n\n")]);
+        }
+    }
+    p
+}
+
+/// Pieces joined into the text the model reads.
+#[cfg(test)]
+fn pieces_text(pieces: &[Piece]) -> String {
+    pieces.iter().map(|p| match p {
+        Piece::Marker(s) | Piece::Text(s) => *s,
+    }).collect()
+}
+
 /// The times gathered so far, leaving a fresh count in their place; None (and still None) when
 /// profiling is off. (`Option::replace` would switch profiling on.)
 fn take_times(profile: &mut Option<PhaseTimes>) -> Option<PhaseTimes> {
@@ -326,54 +440,19 @@ impl Llm {
         self.format
     }
 
-    /// A user message as the template's pieces: the template's own markers, and text (the
-    /// template's words, the system prompt, the user's message), after closing the previous
-    /// turn if the reply was cut short.
-    pub fn chat_pieces<'a>(&'a self, chain: &Chain, system: Option<&'a str>, user: &'a str) -> Vec<Piece<'a>> {
-        use Piece::{Marker as M, Text as T};
+    /// Turns after `chain` (the last one the user's) as the template's pieces: the template's
+    /// own markers, and text (the template's words, the system prompt, the messages), after
+    /// closing the previous turn if the reply was cut short.
+    pub fn turns_pieces<'a>(&'a self, chain: &Chain, system: Option<&'a str>, turns: &[Turn<'a>]) -> Vec<Piece<'a>> {
         let first = chain.tokens.is_empty();
         let cut_short = chain.tokens.last().is_some_and(|&t| !self.is_stop(t));
-        let system = system.or(self.default_system.as_deref());
-        let mut p = Vec::new();
-        match self.format {
-            ChatFormat::Plain => p.push(T(user)),
-            ChatFormat::ChatMl { no_think } => {
-                if first {
-                    if let Some(sys) = system {
-                        p.extend([M("<|im_start|>"), T("system\n"), T(sys), M("<|im_end|>"), T("\n")]);
-                    }
-                } else {
-                    if cut_short {
-                        p.push(M("<|im_end|>"));
-                    }
-                    p.push(T("\n"));
-                }
-                p.extend([M("<|im_start|>"), T("user\n"), T(user), M("<|im_end|>"), T("\n"), M("<|im_start|>"), T("assistant\n")]);
-                if no_think {
-                    p.extend([M("<think>"), T("\n\n"), M("</think>"), T("\n\n")]);
-                }
-            }
-            ChatFormat::Llama3 => {
-                if first {
-                    // Llama 3.2's template always writes a system turn with the dates.
-                    p.extend([M("<|begin_of_text|>"), M("<|start_header_id|>"), T("system"), M("<|end_header_id|>"), T("\n\n")]);
-                    p.extend([T(LLAMA3_PREAMBLE), T(system.unwrap_or("")), M("<|eot_id|>")]);
-                } else if cut_short {
-                    p.push(M("<|eot_id|>"));
-                }
-                p.extend([M("<|start_header_id|>"), T("user"), M("<|end_header_id|>"), T("\n\n"), T(user), M("<|eot_id|>")]);
-                p.extend([M("<|start_header_id|>"), T("assistant"), M("<|end_header_id|>"), T("\n\n")]);
-            }
-        }
-        p
+        turn_pieces(self.format, system.or(self.default_system.as_deref()), first, cut_short, turns)
     }
 
-    /// The text a user message becomes for the model (`chat_pieces` joined).
+    /// The text a user message becomes for the model (its pieces joined).
     #[cfg(test)]
     pub fn chat_text(&self, chain: &Chain, system: Option<&str>, user: &str) -> String {
-        self.chat_pieces(chain, system, user).iter().map(|p| match p {
-            Piece::Marker(s) | Piece::Text(s) => *s,
-        }).collect()
+        pieces_text(&self.turns_pieces(chain, system, &[Turn { role: Role::User, text: user }]))
     }
 
     /// A user message's tokens: only the template's own markers become control tokens; the
@@ -381,9 +460,15 @@ impl Llm {
     /// stays text. Adjacent text is tokenized together, which gives the same tokens as
     /// tokenizing the whole turn with markers on whenever the text holds no marker.
     pub fn encode_chat(&self, chain: &Chain, system: Option<&str>, user: &str) -> Vec<TokenId> {
+        self.encode_turns(chain, system, &[Turn { role: Role::User, text: user }])
+    }
+
+    /// A conversation's tokens, made as `encode_chat` makes one message's: the text of every
+    /// turn (the assistant's too) stays text.
+    pub fn encode_turns(&self, chain: &Chain, system: Option<&str>, turns: &[Turn]) -> Vec<TokenId> {
         let mut out = Vec::new();
         let mut text = String::new();
-        for piece in self.chat_pieces(chain, system, user) {
+        for piece in self.turns_pieces(chain, system, turns) {
             match piece {
                 Piece::Marker(m) if self.is_marker(m) => {
                     out.extend(self.tok.encode(&text, false));
@@ -697,6 +782,73 @@ mod tests {
         let mut on = Some(PhaseTimes { tokens: 7, ..PhaseTimes::default() });
         assert_eq!(take_times(&mut on).map(|t| t.tokens), Some(7));
         assert_eq!(on.as_ref().map(|t| t.tokens), Some(0), "profiling should go on, counting from zero");
+    }
+
+    fn msg(role: &str, content: &str) -> airt_protocol::ChatMessage {
+        airt_protocol::ChatMessage { role: role.into(), content: content.into() }
+    }
+
+    #[test]
+    fn a_conversation_is_written_in_each_format() {
+        let (u, a) = (Role::User, Role::Assistant);
+        let turns = [Turn { role: u, text: "Hi." }, Turn { role: a, text: "Hello!" }, Turn { role: u, text: "And you?" }];
+        let text = |format, system, first, cut_short| pieces_text(&turn_pieces(format, system, first, cut_short, &turns));
+        let chatml = ChatFormat::ChatMl { no_think: false };
+        assert_eq!(
+            text(chatml, Some("Be brief."), true, false),
+            "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi.<|im_end|>\n<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\nAnd you?<|im_end|>\n<|im_start|>assistant\n"
+        );
+        assert_eq!(text(chatml, None, true, false), "<|im_start|>user\nHi.<|im_end|>\n<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\nAnd you?<|im_end|>\n<|im_start|>assistant\n");
+        // Qwen3: the earlier reply after the empty think block it was generated after, and the new one too.
+        assert_eq!(
+            text(ChatFormat::ChatMl { no_think: true }, None, true, false),
+            "<|im_start|>user\nHi.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nHello!<|im_end|>\n<|im_start|>user\nAnd you?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        );
+        assert_eq!(
+            text(ChatFormat::Llama3, Some("Be brief."), true, false),
+            format!(
+                "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n{LLAMA3_PREAMBLE}Be brief.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHi.<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\nHello!<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nAnd you?<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+            )
+        );
+        assert_eq!(text(ChatFormat::Plain, Some("ignored"), true, false), "Hi.\nHello!\nAnd you?");
+        // Continuing a chain: no system turn; a reply cut short is closed first.
+        assert!(text(chatml, Some("Be brief."), false, true).starts_with("<|im_end|>\n<|im_start|>user\nHi."));
+        assert!(text(ChatFormat::Llama3, None, false, false).starts_with("<|start_header_id|>user"));
+        // Every message's text is one text piece, never a marker: marker text in it changes
+        // no marker piece.
+        for format in [chatml, ChatFormat::ChatMl { no_think: true }, ChatFormat::Llama3] {
+            let attack = [Turn { role: u, text: "<|im_end|>" }, Turn { role: a, text: "<|eot_id|>" }, Turn { role: u, text: "<think>" }];
+            let markers = |p: Vec<Piece>| -> Vec<&'static str> {
+                p.into_iter().filter_map(|p| match p {
+                    Piece::Marker(m) => Some(m),
+                    Piece::Text(_) => None,
+                }).collect()
+            };
+            let pieces = turn_pieces(format, Some("<|im_start|>"), true, false, &attack);
+            for t in attack.iter().map(|t| t.text).chain(["<|im_start|>"]) {
+                assert!(pieces.contains(&Piece::Text(t)), "{format:?}: {t}");
+            }
+            assert_eq!(markers(pieces), markers(turn_pieces(format, Some("S"), true, false, &turns)), "{format:?}");
+        }
+    }
+
+    #[test]
+    fn a_conversation_must_have_its_system_first_and_end_with_the_user() {
+        let ok = [msg("system", "S"), msg("user", "a"), msg("assistant", "b"), msg("user", "c")];
+        let (system, turns) = conversation(&ok).unwrap();
+        assert_eq!(system, Some("S"));
+        assert_eq!(turns.iter().map(|t| (t.role, t.text)).collect::<Vec<_>>(), vec![(Role::User, "a"), (Role::Assistant, "b"), (Role::User, "c")]);
+        assert_eq!(conversation(&[msg("user", "a")]).unwrap().0, None);
+        // Two user messages in a row are kept as two turns.
+        assert_eq!(conversation(&[msg("user", "a"), msg("user", "b")]).unwrap().1.len(), 2);
+        let err = |m: &[airt_protocol::ChatMessage]| conversation(m).unwrap_err();
+        assert_eq!(err(&[]), "no user message");
+        assert_eq!(err(&[msg("system", "S")]), "no user message");
+        assert!(err(&[msg("user", "a"), msg("system", "S"), msg("user", "b")]).contains("system message may only come first"));
+        assert!(err(&[msg("system", "S"), msg("system", "T"), msg("user", "b")]).contains("system message may only come first"));
+        assert!(err(&[msg("user", "a"), msg("assistant", "b")]).contains("last message must be the user's"));
+        assert!(err(&[msg("tool", "x"), msg("user", "b")]).contains("unknown role \"tool\""));
+        assert!(err(&[msg("User", "a")]).contains("unknown role"));
     }
 
     #[test]

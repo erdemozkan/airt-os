@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pure native macOS bootable AIRT-OS UEFI image builder (ZERO Docker!).
-# Uses only: rustup + rust-lld + curl + bsdtar + cpio + gzip + macOS hdiutil.
+# Uses only: rustup + rust-lld + curl + bsdtar + cpio + gzip + python3 + macOS hdiutil.
 set -euo pipefail
 
 ARCH="${1:-arm64}"
@@ -13,7 +13,7 @@ case "$ARCH" in
     ALPINE_ARCH="aarch64"
     EFI_NAME="bootaa64.efi"
     EFI_UPPER="BOOTAA64.EFI"
-    OUT_IMG="dist/airt-os-arm64.img"
+    OUT_NAME="airt-os-arm64.img"
     CONSOLES="console=tty0 console=ttyS0,115200 console=ttyAMA0,115200"
     ;;
   amd64|x86_64)
@@ -21,7 +21,7 @@ case "$ARCH" in
     ALPINE_ARCH="x86_64"
     EFI_NAME="bootx64.efi"
     EFI_UPPER="BOOTX64.EFI"
-    OUT_IMG="dist/airt-os-x86_64.img"
+    OUT_NAME="airt-os-x86_64.img"
     # The last console is /dev/console, where init and the shell run: the
     # screen (tty0) on a PC or in UTM's window, with the serial port as well.
     CONSOLES="console=ttyS0,115200 console=tty0"
@@ -33,7 +33,7 @@ esac
 # the main console so a headless VM's log holds the whole report.
 QUIET="quiet"
 if [ -n "${AIRT_SELFTEST:-}" ]; then
-  OUT_IMG="${OUT_IMG%.img}-selftest.img"
+  OUT_NAME="${OUT_NAME%.img}-selftest.img"
   # The serial port the machine has goes last (an absent one there would leave
   # /dev/console on the screen), and the kernel log is kept, from its first
   # lines on (earlycon), so a hang shows where it stopped.
@@ -62,26 +62,37 @@ MUSL_LIBC="libc.musl-${ALPINE_ARCH}.so.1"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
+# Where the image goes (AIRT_OUT_DIR, default dist) and where downloads are
+# cached (AIRT_CACHE_DIR, default dist/cache); relative paths are taken from
+# the repository's top directory.
+OUT_DIR="${AIRT_OUT_DIR:-dist}"
+CACHE_DIR="${AIRT_CACHE_DIR:-dist/cache}"
+case "$OUT_DIR" in /*) ;; *) OUT_DIR="$ROOT_DIR/$OUT_DIR" ;; esac
+case "$CACHE_DIR" in /*) ;; *) CACHE_DIR="$ROOT_DIR/$CACHE_DIR" ;; esac
+OUT_IMG="$OUT_DIR/$OUT_NAME"
+
 # Models packed into the image under /models (airtd loads the first at boot).
 # AIRT_MODELS="a.gguf b.gguf" names them; unset, the test model is used if
 # ./os-image/fetch-model.sh has downloaded it; AIRT_MODELS=none packs none.
 # A packed model lives in RAM, so the machine needs its size twice over at
-# boot: keep this for small models.
-DEFAULT_MODEL="$ROOT_DIR/dist/cache/models/SmolLM2-135M-Instruct-Q8_0.gguf"
+# boot: keep this for small models. With a models disk
+# (os-image/make-models-disk.sh), build with AIRT_MODELS=none.
+DEFAULT_MODEL="$CACHE_DIR/models/SmolLM2-135M-Instruct-Q8_0.gguf"
 if [ -z "${AIRT_MODELS+set}" ]; then
   AIRT_MODELS=""
   [ -f "$DEFAULT_MODEL" ] && AIRT_MODELS="$DEFAULT_MODEL"
 fi
 [ "$AIRT_MODELS" = "none" ] && AIRT_MODELS=""
 
-CACHE_DIR="$ROOT_DIR/dist/cache"
-WORK_DIR="$ROOT_DIR/dist/_work_${ARCH}"
-mkdir -p "$CACHE_DIR" "$ROOT_DIR/dist"
+WORK_DIR="$OUT_DIR/_work_${ARCH}"
+mkdir -p "$CACHE_DIR" "$OUT_DIR"
 rm -rf "$WORK_DIR"
 mkdir -p "$WORK_DIR/alpine" "$WORK_DIR/initramfs/bin" "$WORK_DIR/initramfs/usr/bin" \
          "$WORK_DIR/initramfs/lib" \
          "$WORK_DIR/initramfs/proc" "$WORK_DIR/initramfs/sys" "$WORK_DIR/initramfs/dev" \
          "$WORK_DIR/initramfs/tmp" "$WORK_DIR/initramfs/run" \
+         "$WORK_DIR/initramfs/models" "$WORK_DIR/initramfs/data" \
+         "$WORK_DIR/initramfs/usr/share/udhcpc" \
          "$WORK_DIR/esp/EFI/BOOT" "$WORK_DIR/esp/boot/grub"
 
 # 1. Cross-compile static Linux musl binaries natively on macOS using bundled rust-lld
@@ -147,7 +158,7 @@ echo "$KEYMAPS_SHA256  $KEYMAPS_PATH" | shasum -a 256 -c - >/dev/null \
 AIRT_KEYMAP="${AIRT_KEYMAP:-us}"
 
 # Extract kernel, GRUB EFI binary, and stock initramfs (for busybox) using macOS bsdtar
-tar -xf "$ISO_PATH" -C "$WORK_DIR/alpine" boot/vmlinuz-virt boot/initramfs-virt "efi/boot/${EFI_NAME}"
+tar -xf "$ISO_PATH" -C "$WORK_DIR/alpine" boot/vmlinuz-virt boot/initramfs-virt boot/modloop-virt "efi/boot/${EFI_NAME}"
 
 # Extract busybox and the musl loader it needs from Alpine's initramfs-virt
 # (tar fails here if either is missing, which stops the build).
@@ -162,7 +173,9 @@ cp "$WORK_DIR/stock_initrd/lib/${MUSL_LD}" "$WORK_DIR/initramfs/lib/${MUSL_LD}"
 chmod +x "$WORK_DIR/initramfs/lib/${MUSL_LD}"
 ln -sf "${MUSL_LD}" "$WORK_DIR/initramfs/lib/${MUSL_LIBC}"
 for cmd in sh mount mkdir ls cat echo clear sleep awk uname ps kill poweroff reboot \
-           grep cut head tail cp mv rm setsid dmesg free loadkmap zcat gunzip; do
+           grep cut head tail cp mv rm setsid dmesg free loadkmap zcat gunzip \
+           umount sync df stat chown chmod id su findfs blkid \
+           ip hostname udhcpc wget ping nslookup nc; do
   ln -sf busybox "$WORK_DIR/initramfs/bin/$cmd"
 done
 
@@ -177,6 +190,16 @@ fi
 mkdir -p "$WORK_DIR/initramfs/etc"
 echo "$AIRT_KEYMAP" > "$WORK_DIR/initramfs/etc/keymap"
 
+# Users (root, and airt, which runs airtd and the gateway when the gateway is
+# on), the host name, and udhcpc's hook for DHCP.
+printf 'root:x:0:0:root:/root:/bin/sh\nairt:x:1000:1000:airt:/var/empty:/sbin/nologin\n' \
+  > "$WORK_DIR/initramfs/etc/passwd"
+printf 'root:x:0:\nairt:x:1000:\n' > "$WORK_DIR/initramfs/etc/group"
+echo "airt-os" > "$WORK_DIR/initramfs/etc/hostname"
+printf '127.0.0.1\tlocalhost airt-os\n::1\tlocalhost\n' > "$WORK_DIR/initramfs/etc/hosts"
+cp "os-image/udhcpc.script" "$WORK_DIR/initramfs/usr/share/udhcpc/default.script"
+chmod 0755 "$WORK_DIR/initramfs/usr/share/udhcpc/default.script"
+
 # Kernel modules for a screen and a keyboard (Alpine's kernel builds them as
 # modules): the firmware's framebuffer (simpledrm) shows the console on a
 # VM's or PC's screen, and the USB and virtio drivers bring in a keyboard. /init
@@ -186,9 +209,32 @@ tar -xf "$WORK_DIR/alpine/boot/initramfs-virt" -C "$WORK_DIR/stock_initrd" lib/m
 for mdir in "$WORK_DIR"/stock_initrd/lib/modules/*; do
   kver="$(basename "$mdir")"
   mkdir -p "$WORK_DIR/initramfs/lib/modules/$kver/kernel/drivers"
-  cp "$mdir"/modules.* "$WORK_DIR/initramfs/lib/modules/$kver/"
   for sub in gpu video i2c usb hid virtio input; do
     [ -d "$mdir/kernel/drivers/$sub" ] && cp -R "$mdir/kernel/drivers/$sub" "$WORK_DIR/initramfs/lib/modules/$kver/kernel/drivers/"
+  done
+  # Disks (virtio, SCSI, NVMe, SATA), ext4 for the models and data disks, and
+  # network cards (virtio, Intel e1000/e1000e) with af_packet, which DHCP
+  # needs. initramfs-virt lacks some of these (af_packet, e1000), so they come
+  # from the modloop in the same pinned ISO (every module of this kernel, in a
+  # squashfs that os-image/squashfs-extract.py reads), with its modules.dep and
+  # what each module depends on. Ones built into this kernel are skipped.
+  ML_DIR="$WORK_DIR/modloop"
+  python3 -I os-image/squashfs-extract.py "$WORK_DIR/alpine/boot/modloop-virt" "$ML_DIR" \
+    "modules/$kver/modules.dep" "modules/$kver/modules.alias" "modules/$kver/modules.softdep" \
+    "modules/$kver/modules.symbols" "modules/$kver/modules.builtin" "modules/$kver/modules.order"
+  cp "$ML_DIR/modules/$kver"/modules.* "$WORK_DIR/initramfs/lib/modules/$kver/"
+  ko_files=""
+  for mod in virtio_blk virtio_scsi sd_mod nvme ahci ext4 crc32c_generic crc32c-intel \
+             virtio_net e1000 e1000e af_packet; do
+    dep_line="$(grep -E "(^|/)${mod}\.ko(\.[a-z]+)?:" "$ML_DIR/modules/$kver/modules.dep" || true)"
+    [ -n "$dep_line" ] || continue
+    for f in ${dep_line%%:*} ${dep_line#*:}; do ko_files="$ko_files modules/$kver/$f"; done
+  done
+  # shellcheck disable=SC2086
+  python3 -I os-image/squashfs-extract.py "$WORK_DIR/alpine/boot/modloop-virt" "$ML_DIR" $ko_files
+  (cd "$ML_DIR/modules/$kver" && find kernel -name '*.ko*' -type f) | while read -r f; do
+    mkdir -p "$WORK_DIR/initramfs/lib/modules/$kver/$(dirname "$f")"
+    cp "$ML_DIR/modules/$kver/$f" "$WORK_DIR/initramfs/lib/modules/$kver/$f"
   done
 done
 mkdir -p "$WORK_DIR/initramfs/sbin"
@@ -198,11 +244,21 @@ cp "target/${RUST_TARGET}/release/airtd" "$WORK_DIR/initramfs/usr/bin/airtd"
 cp "target/${RUST_TARGET}/release/airt-cli" "$WORK_DIR/initramfs/usr/bin/airt-cli"
 cp "target/${RUST_TARGET}/release/examples/quality" "$WORK_DIR/initramfs/usr/bin/airt-quality"
 cp "os-image/init" "$WORK_DIR/initramfs/init"
+# The HTTP gateway (crates/airt-gateway), when it has been built for this
+# target; AIRT_GATEWAY_BIN names another file.
+GATEWAY_BIN="${AIRT_GATEWAY_BIN:-target/${RUST_TARGET}/release/airt-gateway}"
+if [ -f "$GATEWAY_BIN" ]; then
+  cp "$GATEWAY_BIN" "$WORK_DIR/initramfs/usr/bin/airt-gateway"
+  chmod 0755 "$WORK_DIR/initramfs/usr/bin/airt-gateway"
+  echo "      + airt-gateway ($GATEWAY_BIN)"
+elif [ -n "${AIRT_GATEWAY_BIN:-}" ]; then
+  echo "error: AIRT_GATEWAY_BIN=$AIRT_GATEWAY_BIN not found" >&2
+  exit 1
+fi
 chmod +x "$WORK_DIR/initramfs/init" "$WORK_DIR/initramfs/usr/bin/airtd" "$WORK_DIR/initramfs/usr/bin/airt-cli" "$WORK_DIR/initramfs/usr/bin/airt-quality"
 
 for model in $AIRT_MODELS; do
   [ -f "$model" ] || { echo "error: model $model not found" >&2; exit 1; }
-  mkdir -p "$WORK_DIR/initramfs/models"
   cp "$model" "$WORK_DIR/initramfs/models/"
   echo "      + model $(basename "$model") ($(du -m "$model" | cut -f1) MiB)"
 done
@@ -246,7 +302,7 @@ mv "${OUT_IMG}.dmg" "$OUT_IMG"
 rm -rf "$WORK_DIR"
 
 echo ""
-echo "Built bootable UEFI image (ZERO Docker): $ROOT_DIR/$OUT_IMG"
+echo "Built bootable UEFI image (ZERO Docker): $OUT_IMG"
 ls -lh "$OUT_IMG"
 echo ""
 if [ "$ARCH" = "arm64" ]; then

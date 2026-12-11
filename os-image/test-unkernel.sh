@@ -22,7 +22,8 @@
 #
 # Environment: AIRT_TEST_MEM (guest MiB; default 1024 with a model, else 512),
 # AIRT_TEST_TIMEOUT (seconds; default 400 with a model, else 60),
-# UNKERNEL_VERSION (npm version to install).
+# UNKERNEL_VERSION (npm version to install), AIRT_CACHE_DIR (where unkernel is
+# installed; default dist/cache).
 set -euo pipefail
 
 UNKERNEL_VERSION="${UNKERNEL_VERSION:-0.2.0-261127-3b71fa5}"
@@ -33,7 +34,7 @@ IMG="$ROOT_DIR/dist/airt-os-arm64.img"
 for arg in "$@"; do
   case "$arg" in
     --shell) SHELL_MODE=1 ;;
-    -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) IMG="$arg" ;;
   esac
 done
@@ -78,11 +79,11 @@ else
 fi
 
 # 2. Install unkernel once (no install scripts run; it has no dependencies).
-UNK_DIR="$ROOT_DIR/dist/cache/unkernel"
+UNK_DIR="${AIRT_CACHE_DIR:-$ROOT_DIR/dist/cache}/unkernel"
 CLI="$UNK_DIR/node_modules/unkernel/dist/cli.mjs"
 HAVE="$(node -p "try{require('$UNK_DIR/node_modules/unkernel/package.json').version}catch(e){''}" 2>/dev/null || true)"
 if [ "$HAVE" != "$UNKERNEL_VERSION" ]; then
-  echo "[test] installing unkernel@$UNKERNEL_VERSION into dist/cache/unkernel ..."
+  echo "[test] installing unkernel@$UNKERNEL_VERSION into $UNK_DIR ..."
   mkdir -p "$UNK_DIR"
   npm install --ignore-scripts --no-audit --no-fund --loglevel=error \
     --prefix "$UNK_DIR" "unkernel@$UNKERNEL_VERSION" >/dev/null

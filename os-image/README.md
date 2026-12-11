@@ -3,6 +3,8 @@
 Builds a self-contained, bootable UEFI disk image (`.img`) directly on macOS using only:
 - `rustup` + Rust's bundled `rust-lld` (static musl cross-compilation)
 - `curl` + macOS `bsdtar`, `cpio`, `gzip`, and `hdiutil`
+- `python3` (standard library only) for `os-image/squashfs-extract.py`, which takes the kernel modules that
+  Alpine's `initramfs-virt` lacks (`af_packet` for DHCP, `e1000`/`e1000e`) out of the ISO's modloop
 
 ## Build Commands
 
@@ -69,8 +71,113 @@ threads (default: all its cores). Only `m3` and `i7-7567u` are calibrated on the
 `orin-nano` are estimates from their specifications.
 
 `AIRT_MODELS="a.gguf"` packs other files instead. A packed model sits in RAM, so this suits small models;
-a large one needs a model disk, which the image does not have yet. To check the engine against llama.cpp on
+a large one belongs on a models disk (next section). To check the engine against llama.cpp on
 the Mac: `cargo run --release --no-default-features -p airt-engine --example infer -- MODEL.gguf "prompt"`.
+
+`AIRT_OUT_DIR` (default `dist`) is where the image is written and `AIRT_CACHE_DIR` (default `dist/cache`) where
+the Alpine ISO, the keyboard layouts and the default model are cached, so another checkout can build into a
+directory of its own while reading an existing cache.
+
+## Disks and network
+
+The image still runs from RAM and needs no disk. Two optional disks, both ext4 and found by their label at
+boot (any slot: virtio, SCSI, NVMe or SATA), add room for large models and a place for files that last:
+
+| label | mounted at | options | holds |
+|---|---|---|---|
+| `airt-models` | `/models` | `ro,nodev,nosuid,noexec` | GGUF files; airtd loads the first `*.gguf` (by name) at boot, `airt-cli load NAME` the others |
+| `airt-data` | `/data` | `rw,nodev,nosuid,noexec` | `/data/airt/settings`, `/data/airt/gateway-keys`, and `/data/airt/run`: airtd's swap file and audit log |
+
+```bash
+./os-image/make-models-disk.sh models.img dist/cache/models/Qwen3-0.6B-Q8_0.gguf    # the files plus a small margin
+./os-image/make-data-disk.sh data.img 2048 settings.txt gateway-keys.txt            # 2 GiB; both files optional
+AIRT_MODELS=none ./os-image/build-image.sh arm64                                   # a small image: the model comes from the disk
+```
+
+Both scripts need e2fsprogs (`brew install e2fsprogs`; the keg is found without being on `PATH`), use no
+mount and no root, and refuse to overwrite an existing file. Every file on the disks belongs to root; models
+are mode 0444 and the keys file 0600. The models disk has no journal, since it is only ever mounted read-only.
+
+With a data disk, `/init` makes `/data/airt/run` (mode 0700, owned by the user airtd runs as) and points
+`AIRT_RUNTIME_DIR` at it, so the swap file really frees memory and the audit log lasts; the socket stays in
+`/run`. The boot screen says `Swap   : on the data disk (/data/airt/run, mode 0700)`. `/init` never formats
+or repairs a disk: one that does not mount is reported and skipped. `poweroff -f` does not unmount `/data`;
+ext4's journal covers that, but run `sync` first if the last writes matter.
+
+### The settings file
+
+`/data/airt/settings` holds `KEY=VALUE` lines (no spaces, no quotes; `#` starts a comment line). `/init`
+reads only these keys, checks every value, and never runs the file (no `source`, no `eval`). An unknown key
+or a bad value is reported by line number and ignored.
+
+| key | values | default |
+|---|---|---|
+| `NET` | `dhcp`, `off`, `static` | `off` |
+| `NET_ADDR` | `ADDR/PREFIX`, e.g. `192.168.1.50/24` (for `static`) | |
+| `NET_GW` | an IPv4 address (for `static`) | none |
+| `NET_DNS` | up to three IPv4 addresses, comma-separated (for `static`) | none |
+| `GATEWAY` | `on`, `off` | `off` |
+| `GATEWAY_PORT` | 1-65535 | `8080` |
+
+### Network
+
+Off unless asked for. The kernel command line wins over the settings file:
+`airt.net=dhcp`, `airt.net=off` or `airt.net=static:ADDR/PREFIX,GW[,DNS]`, and `airt.gateway=on|off`.
+Loopback is always up. With the network on, `/init` loads `af_packet` and the drivers for virtio, Intel e1000 and e1000e network
+cards (other cards need their module added to `build-image.sh`), then runs busybox
+`udhcpc` with its own small hook (`os-image/udhcpc.script`), which sets the address, the default route and
+`/etc/resolv.conf` and accepts only plain IPv4 values from the server. Without an answer within about 10 s
+boot goes on and the screen says `Network: no address`; with one, udhcpc stays to renew the lease. The boot
+screen shows the result, e.g. `Network: eth0 10.0.2.15/24, gateway 10.0.2.2, dns 10.0.2.3 (dhcp)`, or `off`.
+
+### The HTTP gateway
+
+When the image has `/usr/bin/airt-gateway` (`build-image.sh` copies `target/<target>/release/airt-gateway`
+if it has been built, or the file `AIRT_GATEWAY_BIN` names), the gateway is on (`GATEWAY=on` or
+`airt.gateway=on`), the network is up and `/data/airt/gateway-keys` exists, `/init` starts it once airtd
+answers, listening on `0.0.0.0:GATEWAY_PORT` with `AIRT_GATEWAY_KEYS=/data/airt/gateway-keys`. It runs as the
+unprivileged user `airt` (uid 1000, through busybox `su`), and so does airtd in that case: the daemon's socket
+(`/run/airt/airtd.sock`, mode 0600 in a 0700 directory) is then the gateway's own, and nothing is opened to
+other users. root's `airt-cli` on the console still reaches it. The keys file is handed to `airt` (mode 0600)
+and the gateway's output goes to `/data/airt/run/gateway.log`. If any condition is missing, the boot screen
+says which and the gateway is not started.
+
+### What does not change
+
+Without disks and without `airt.net`, the boot is as before: models packed into the image, the swap file on
+`/tmp` (RAM), airtd as root on `/run/airtd.sock`; the boot screen only gains the line `Network: off`.
+unkernel (the boot test and the browser tab) has no modules, so `/init` looks for disks once and moves on.
+
+## Booting in QEMU on the Mac
+
+```bash
+./os-image/run-qemu.sh dist/airt-os-arm64.img                                  # serial console here; Ctrl-A X quits
+./os-image/run-qemu.sh --models models.img --data data.img --net dist/airt-os-arm64.img
+./os-image/run-qemu.sh --append "airt.net=dhcp" dist/airt-os-arm64.img         # kernel and initramfs booted directly
+```
+
+arm64 runs on the Mac's CPU (`-accel hvf -cpu host -machine virt`, UEFI from QEMU's edk2), 2048 MiB and 4
+CPUs unless `--mem`/`--cpus` say otherwise. x86_64 images are emulated (TCG): they boot, but far more slowly;
+their shell is on the screen, so use `--direct` (or the selftest image) for a serial shell. `--models` attaches
+read-only, `--data` read-write; `--net` gives QEMU's user network (the guest gets 10.0.2.15 by DHCP and
+reaches the Mac at 10.0.2.2) and forwards `127.0.0.1:18080` (`--port`) on the Mac to the guest's port 8080.
+`--direct`/`--append` boot the image's kernel without UEFI and GRUB, with extra kernel arguments.
+`--headless --log FILE` writes the serial console to a file. No root needed; the image file is attached
+read-only.
+
+```bash
+AIRT_SELFTEST=1 AIRT_MODELS=none ./os-image/build-image.sh arm64        # dist/airt-os-arm64-selftest.img
+./os-image/test-qemu.sh dist/airt-os-arm64-selftest.img                  # PASSED / FAILED
+```
+
+`test-qemu.sh` boots a selftest image three times, headless: with both disks and DHCP (the models disk is
+read-only and the model comes from it, the data disk holds the 0700 runtime directory, the settings are read
+and a bad line is reported, the guest has a 10.0.2.x address and fetches a file from a `python3 -m http.server`
+on the Mac's loopback, a chat answers, the data disk is clean afterwards); with no disk and no network (as
+before; `--plain IMAGE` boots another image there, e.g. a selftest image with the model packed); and with
+`airt.net=static:...` on the command line, which wins over the settings file. `--gateway` (for an image with
+`airt-gateway`) also turns the gateway on and asks it for an HTTP answer through the forwarded port.
+`--only-disks` runs the first boot only, for the slow x86_64 image.
 
 ## Boot test without a VM (arm64)
 
@@ -81,7 +188,8 @@ the Mac: `cargo run --release --no-default-features -p airt-engine --example inf
 
 Runs the image's own initramfs on [unkernel](https://unkernel.dev) (Linux compiled to WebAssembly) under Node 24+.
 It covers `/init`, busybox, `airtd` and `airt-cli`; it does not cover GRUB, UEFI or Alpine's kernel, so a release
-still needs one real boot in UTM. The first run installs the `unkernel` npm package into `dist/cache/unkernel`.
+still needs one real boot in UTM (or QEMU, below). The first run installs the `unkernel` npm package into
+`dist/cache/unkernel` (`AIRT_CACHE_DIR` names another cache directory).
 
 ## Running in a browser tab (arm64)
 

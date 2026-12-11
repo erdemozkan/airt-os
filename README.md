@@ -41,6 +41,14 @@ The first unkernel run installs the `unkernel` npm package into `dist/cache/unke
 
 `./os-image/build-image.sh amd64` builds the x86_64 image. `AIRT_MODELS=$PWD/dist/cache/models/Qwen3-0.6B-Q8_0.gguf ./os-image/build-image.sh arm64` packs another model. Give the machine 1 GiB of memory or more. Booting in UTM and from USB is described in [`os-image/README.md`](os-image/README.md).
 
+Large models and lasting files go on two optional disks, both ext4 and found by label: `airt-models`
+(mounted read-only at `/models`, made with `./os-image/make-models-disk.sh`) and `airt-data` (`/data`, for
+airtd's swap file and audit log, a settings file and the gateway's keys, made with
+`./os-image/make-data-disk.sh`). Networking is off unless `airt.net=dhcp|static:...` or the settings file asks
+for it. `./os-image/run-qemu.sh` boots an image in QEMU with both disks and a network card, and
+`./os-image/test-qemu.sh` checks it; see [`os-image/README.md`](os-image/README.md#disks-and-network).
+Without the disks nothing changes.
+
 The engine alone, compiled to WebAssembly, in any browser with WebAssembly SIMD:
 
 ```bash
@@ -108,7 +116,7 @@ An early project (version 0.1.0). What is checked and what is not, as `os-image/
 
 - The boot test on unkernel covers `/init`, busybox, `airtd` and `airt-cli`; it does not cover GRUB, UEFI or the Linux kernel, so a release still needs one real boot in UTM.
 - The x86_64 image has booted in UTM on a 2017 MacBook Pro, where `airt-quality` passed for the scalar and AVX2 kernels.
-- A packed model sits in RAM, so images suit small models; there is no model disk yet.
+- A packed model sits in RAM, so images suit small models; larger ones go on a models disk. The disks and the network have been checked in QEMU (`os-image/test-qemu.sh`), not yet on real hardware or in UTM.
 - The simulated `pi5` and `orin-nano` have not been checked against real devices.
 
 ## License

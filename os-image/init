@@ -41,14 +41,289 @@ if [ -n "$KEYMAP" ] && [ "$KEYMAP" != "us" ]; then
     fi
 fi
 
+# is_ipv4 A: A is a dotted quad with each part 0-255.
+is_ipv4() {
+    case "$1" in ''|*[!0-9.]*|.*|*.|*..*) return 1 ;; esac
+    old_ifs="$IFS"; IFS=.
+    set -- $1
+    IFS="$old_ifs"
+    [ "$#" -eq 4 ] || return 1
+    for part in "$@"; do
+        [ "${#part}" -le 3 ] && [ "$part" -le 255 ] || return 1
+    done
+    return 0
+}
+# is_cidr A/P: an IPv4 address with a prefix length 0-32.
+is_cidr() {
+    case "$1" in */*) ;; *) return 1 ;; esac
+    is_ipv4 "${1%/*}" || return 1
+    case "${1#*/}" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#1}" -le 18 ] && [ "${1#*/}" -le 32 ]
+}
+# is_port N: a TCP port 1-65535.
+is_port() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#1}" -le 5 ] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+# is_dns_list A[,B...]: one to three IPv4 addresses, comma-separated.
+is_dns_list() {
+    case "$1" in ''|*,,*|,*|*,) return 1 ;; esac
+    old_ifs="$IFS"; IFS=,
+    set -- $1
+    IFS="$old_ifs"
+    [ "$#" -le 3 ] || return 1
+    for d in "$@"; do is_ipv4 "$d" || return 1; done
+    return 0
+}
+
+# Kernel command line: airt.net=dhcp|off|static:ADDR/PREFIX,GW[,DNS] and
+# airt.gateway=on|off. They win over /data/airt/settings.
+CMD_NET=""; CMD_GATEWAY=""
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in
+        airt.net=*) CMD_NET="${arg#airt.net=}" ;;
+        airt.gateway=*) CMD_GATEWAY="${arg#airt.gateway=}" ;;
+    esac
+done
+
+# Disks, found by label: airt-models (read-only at /models) and airt-data
+# (read-write at /data). Nothing is formatted or repaired here; a disk that
+# does not mount is reported and left alone. unkernel has no modules (and its
+# own block driver), so there it is one quick look.
+MODELS_DEV=""; DATA_DEV=""; MODELS_DISK=0; DATA_DISK=0
+if [ -d "/lib/modules/$(uname -r)" ]; then
+    for mod in virtio_blk virtio_scsi sd_mod nvme ahci crc32c_generic crc32c-intel ext4; do
+        /sbin/modprobe "$mod" 2>/dev/null
+    done
+    tries=20
+else
+    tries=1
+fi
+while [ "$tries" -gt 0 ]; do
+    [ -n "$MODELS_DEV" ] || MODELS_DEV="$(findfs LABEL=airt-models 2>/dev/null)"
+    [ -n "$DATA_DEV" ] || DATA_DEV="$(findfs LABEL=airt-data 2>/dev/null)"
+    [ -n "$MODELS_DEV" ] && [ -n "$DATA_DEV" ] && break
+    tries=$((tries - 1))
+    [ "$tries" -gt 0 ] && sleep 0.1
+done
+if [ -n "$MODELS_DEV" ]; then
+    mkdir -p /models
+    if mount -t ext4 -o ro,nodev,nosuid,noexec "$MODELS_DEV" /models 2>/dev/null; then
+        MODELS_DISK=1
+        echo "[init] Models : disk airt-models ($MODELS_DEV, read-only at /models)"
+    else
+        echo "[init] Models : disk airt-models ($MODELS_DEV) did not mount; skipped"
+    fi
+fi
+if [ -n "$DATA_DEV" ]; then
+    mkdir -p /data
+    if mount -t ext4 -o rw,nodev,nosuid,noexec "$DATA_DEV" /data 2>/dev/null; then
+        DATA_DISK=1
+        echo "[init] Data   : disk airt-data ($DATA_DEV at /data)"
+    else
+        echo "[init] Data   : disk airt-data ($DATA_DEV) did not mount; skipped"
+    fi
+fi
+
+# /data/airt/settings: KEY=VALUE lines, '#' comments. Only the keys below are
+# read, each value is checked, and nothing in the file is run (no eval, no
+# source). A bad line is reported and ignored.
+S_NET=""; S_NET_ADDR=""; S_NET_GW=""; S_NET_DNS=""; S_GATEWAY=""; S_GATEWAY_PORT=""
+SETTINGS=/data/airt/settings
+if [ "$DATA_DISK" = 1 ] && [ -f "$SETTINGS" ] && [ ! -L "$SETTINGS" ]; then
+    n=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        [ "$n" -le 200 ] || { echo "[init] settings: more than 200 lines; the rest is ignored"; break; }
+        line="${line%"$(printf '\r')"}"
+        case "$line" in ''|'#'*) continue ;; esac
+        key="${line%%=*}"; val="${line#*=}"
+        ok=0
+        case "$line" in *=*) ;; *) key="" ;; esac
+        case "$key" in
+            NET) case "$val" in dhcp|off|static) S_NET="$val"; ok=1 ;; esac ;;
+            NET_ADDR) is_cidr "$val" && { S_NET_ADDR="$val"; ok=1; } ;;
+            NET_GW) is_ipv4 "$val" && { S_NET_GW="$val"; ok=1; } ;;
+            NET_DNS) is_dns_list "$val" && { S_NET_DNS="$val"; ok=1; } ;;
+            GATEWAY) case "$val" in on|off) S_GATEWAY="$val"; ok=1 ;; esac ;;
+            GATEWAY_PORT) is_port "$val" && { S_GATEWAY_PORT="$val"; ok=1; } ;;
+            *) echo "[init] settings line $n: unknown key, ignored"; continue ;;
+        esac
+        [ "$ok" = 1 ] || echo "[init] settings line $n: bad value for $key, ignored"
+    done < "$SETTINGS"
+    echo "[init] Settings: $SETTINGS read (NET=${S_NET:-unset} GATEWAY=${S_GATEWAY:-unset})"
+fi
+
+# Network: off unless airt.net= or NET= asks for it. Loopback is always up.
+hostname -F /etc/hostname 2>/dev/null
+ip link set lo up 2>/dev/null
+NET_MODE=off; NET_ADDR=""; NET_GW=""; NET_DNS=""
+if [ -n "$CMD_NET" ]; then
+    case "$CMD_NET" in
+        dhcp|off) NET_MODE="$CMD_NET" ;;
+        static:*)
+            rest="${CMD_NET#static:}"
+            old_ifs="$IFS"; IFS=,
+            set -- $rest
+            IFS="$old_ifs"
+            if [ "$#" -ge 1 ] && [ "$#" -le 3 ] && is_cidr "$1" \
+                && { [ -z "${2:-}" ] || is_ipv4 "$2"; } && { [ -z "${3:-}" ] || is_ipv4 "$3"; }; then
+                NET_MODE=static; NET_ADDR="$1"; NET_GW="${2:-}"; NET_DNS="${3:-}"
+            else
+                echo "[init] airt.net=$CMD_NET: not ADDR/PREFIX,GW[,DNS]; network off"
+            fi
+            ;;
+        *) echo "[init] airt.net=$CMD_NET: not dhcp, off or static:...; network off" ;;
+    esac
+elif [ -n "$S_NET" ]; then
+    NET_MODE="$S_NET"
+    if [ "$NET_MODE" = static ]; then
+        if [ -n "$S_NET_ADDR" ]; then
+            NET_ADDR="$S_NET_ADDR"; NET_GW="$S_NET_GW"; NET_DNS="$S_NET_DNS"
+        else
+            echo "[init] settings: NET=static without a valid NET_ADDR; network off"
+            NET_MODE=off
+        fi
+    fi
+fi
+
+NET_UP=0; NET_IFACE=""
+if [ "$NET_MODE" != off ]; then
+    # Network cards (virtio, Intel e1000/e1000e) and af_packet, which udhcpc needs.
+    if [ -d "/lib/modules/$(uname -r)" ]; then
+        for mod in af_packet virtio_net e1000 e1000e; do
+            /sbin/modprobe "$mod" 2>/dev/null
+        done
+    fi
+    # The first interface that is not loopback (the driver may take a moment).
+    i=0
+    while [ -z "$NET_IFACE" ] && [ "$i" -lt 30 ]; do
+        for n in /sys/class/net/*; do
+            n="${n##*/}"
+            case "$n" in lo|'*'|sit*|tun*|dummy*) continue ;; esac
+            NET_IFACE="$n"; break
+        done
+        [ -n "$NET_IFACE" ] || { sleep 0.1; i=$((i + 1)); }
+    done
+fi
+if [ "$NET_MODE" != off ] && [ -z "$NET_IFACE" ]; then
+    echo "[init] Network: no network interface found"
+elif [ "$NET_MODE" = dhcp ]; then
+    # udhcpc stays in the background to renew the lease; without an answer
+    # after 4 tries (about 10 s) it gives up and boot goes on.
+    rm -f /run/airt-net
+    udhcpc -f -n -i "$NET_IFACE" -t 4 -T 2 -s /usr/share/udhcpc/default.script \
+        >/run/udhcpc.log 2>&1 </dev/null &
+    UDHCPC_PID=$!
+    i=0
+    while [ ! -f /run/airt-net ] && [ "$i" -lt 120 ] && kill -0 "$UDHCPC_PID" 2>/dev/null; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if [ -f /run/airt-net ]; then
+        NET_UP=1
+    else
+        echo "[init] Network: no address (no DHCP answer on $NET_IFACE)"
+    fi
+elif [ "$NET_MODE" = static ]; then
+    ip link set "$NET_IFACE" up
+    if ip addr add "$NET_ADDR" dev "$NET_IFACE"; then
+        [ -z "$NET_GW" ] || ip route add default via "$NET_GW" dev "$NET_IFACE"
+        : > /etc/resolv.conf
+        if [ -n "$NET_DNS" ]; then
+            old_ifs="$IFS"; IFS=,
+            for d in $NET_DNS; do echo "nameserver $d" >> /etc/resolv.conf; done
+            IFS="$old_ifs"
+        fi
+        {
+            echo "iface $NET_IFACE"
+            echo "addr $NET_ADDR"
+            echo "gw ${NET_GW:-none}"
+            echo "dns ${NET_DNS:-none}"
+            echo "via static"
+        } > /run/airt-net
+        NET_UP=1
+    else
+        echo "[init] Network: could not set $NET_ADDR on $NET_IFACE"
+    fi
+fi
+if [ "$NET_UP" = 1 ]; then
+    NET_LINE=""
+    while read -r k v; do
+        case "$k" in
+            iface) NET_LINE="$v" ;;
+            addr) NET_LINE="$NET_LINE $v" ;;
+            gw) NET_LINE="$NET_LINE, gateway $v" ;;
+            dns) NET_LINE="$NET_LINE, dns $v" ;;
+            via) NET_LINE="$NET_LINE ($v)" ;;
+        esac
+    done < /run/airt-net
+    echo "[init] Network: $NET_LINE"
+elif [ "$NET_MODE" = off ]; then
+    echo "[init] Network: off"
+fi
+
+# The gateway (an HTTP front for airtd): only with /usr/bin/airt-gateway in the
+# image, GATEWAY=on (airt.gateway=on wins), the network up and a keys file.
+GATEWAY_WANT="${CMD_GATEWAY:-${S_GATEWAY:-off}}"
+GATEWAY_PORT="${S_GATEWAY_PORT:-8080}"
+GATEWAY_KEYS=/data/airt/gateway-keys
+GATEWAY_GO=0
+if [ "$GATEWAY_WANT" = on ]; then
+    if [ ! -x /usr/bin/airt-gateway ]; then
+        echo "[init] Gateway: not started (this image has no /usr/bin/airt-gateway)"
+    elif [ "$NET_UP" != 1 ]; then
+        echo "[init] Gateway: not started (the network is not up)"
+    elif [ "$DATA_DISK" != 1 ] || [ ! -f "$GATEWAY_KEYS" ] || [ -L "$GATEWAY_KEYS" ]; then
+        echo "[init] Gateway: not started (no keys file $GATEWAY_KEYS on a data disk)"
+    else
+        GATEWAY_GO=1
+    fi
+fi
+
+# Who runs airtd: root, as before; with the gateway, the unprivileged user
+# airt runs both, so the gateway reaches airtd's socket (mode 0600 in a 0700
+# directory, owned by the daemon's user) with nothing opened up. root's
+# airt-cli on the console still reaches it.
+AIRTD_USER=root
+[ "$GATEWAY_GO" = 1 ] && AIRTD_USER=airt
+
 # Start the AI Runtime Daemon (airtd)
 export AIRT_SOCKET=/run/airtd.sock
-# The image has no disk: /tmp is tmpfs, so cache blocks evicted to this "swap" file
-# stay in memory (airtd says so when it starts). It only lets sessions outgrow
-# AIRT_RAM_BLOCKS; it frees no memory.
-export AIRT_SWAP=/tmp/airtd_kv.swap
+if [ "$AIRTD_USER" = airt ]; then
+    mkdir -p /run/airt
+    chown airt:airt /run/airt
+    chmod 0700 /run/airt
+    export AIRT_SOCKET=/run/airt/airtd.sock
+fi
 export AIRT_RAM_BLOCKS=128
-echo "[init] Swap   : none (no disk); evicted cache blocks stay in memory"
+
+# With a data disk, the swap file and the audit log go to /data/airt/run (the
+# daemon's runtime directory, 0700, owned by the daemon's user); the socket
+# stays in /run.
+SWAP_ON_DISK=0
+if [ "$DATA_DISK" = 1 ]; then
+    RUN_DIR=/data/airt/run
+    if [ -L /data/airt ] || [ -L "$RUN_DIR" ]; then
+        echo "[init] Data   : /data/airt or $RUN_DIR is a symlink; not used"
+    elif mkdir -p "$RUN_DIR" 2>/dev/null && chmod 0755 /data/airt \
+        && chown -hR "$AIRTD_USER:$AIRTD_USER" "$RUN_DIR" && chmod 0700 "$RUN_DIR"; then
+        export AIRT_RUNTIME_DIR="$RUN_DIR"
+        unset AIRT_SWAP AIRT_AUDIT_LOG
+        SWAP_ON_DISK=1
+    else
+        echo "[init] Data   : cannot prepare $RUN_DIR (read-only or full?); not used"
+    fi
+fi
+if [ "$SWAP_ON_DISK" = 1 ]; then
+    echo "[init] Swap   : on the data disk ($AIRT_RUNTIME_DIR, mode 0700)"
+else
+    # The image has no disk: /tmp is tmpfs, so cache blocks evicted to this "swap" file
+    # stay in memory (airtd says so when it starts). It only lets sessions outgrow
+    # AIRT_RAM_BLOCKS; it frees no memory.
+    export AIRT_SWAP=/tmp/airtd_kv.swap
+    echo "[init] Swap   : none (no disk); evicted cache blocks stay in memory"
+fi
 
 # The device airtd reports each chat's speed for (airt-cli device): AIRT_DEVICE
 # from this script's environment (the browser terminal sets it), or
@@ -61,13 +336,24 @@ done
 for m in /models/*.gguf; do
     if [ -f "$m" ]; then
         export AIRT_MODEL="$m"
-        echo "[init] Model  : $m"
+        if [ "$MODELS_DISK" = 1 ]; then
+            echo "[init] Model  : $m (models disk)"
+        else
+            echo "[init] Model  : $m"
+        fi
         break
     fi
 done
 
 echo "[init] Starting airtd on $AIRT_SOCKET ..."
-/usr/bin/airtd &
+if [ "$AIRTD_USER" = root ]; then
+    /usr/bin/airtd &
+else
+    # busybox su as root asks for no password and keeps the environment
+    # (it sets HOME, SHELL, USER and LOGNAME); the shell execs airtd, so $!
+    # is airtd's pid.
+    su -s /bin/sh -c 'exec /usr/bin/airtd' "$AIRTD_USER" &
+fi
 AIRTD_PID=$!
 
 # Wait for the socket (airtd loads the model before it listens)
@@ -82,6 +368,27 @@ if [ -S "$AIRT_SOCKET" ]; then
     /usr/bin/airt-cli stats
 else
     echo "[init] Warning: airtd socket did not appear yet."
+fi
+
+# The gateway, as the daemon's user, once airtd answers. Its output goes to
+# the runtime directory on the data disk, not to the console.
+GATEWAY_PID=""
+if [ "$GATEWAY_GO" = 1 ]; then
+    if [ ! -S "$AIRT_SOCKET" ]; then
+        echo "[init] Gateway: not started (airtd is not listening)"
+    else
+        # The keys file belongs to the gateway's user, mode 0600.
+        chown airt:airt "$GATEWAY_KEYS" && chmod 0600 "$GATEWAY_KEYS"
+        GATEWAY_LOG="${AIRT_RUNTIME_DIR:-/run/airt}/gateway.log"
+        : >> "$GATEWAY_LOG" && chown airt:airt "$GATEWAY_LOG" && chmod 0600 "$GATEWAY_LOG"
+        (
+            export AIRT_GATEWAY_ADDR="0.0.0.0:$GATEWAY_PORT"
+            export AIRT_GATEWAY_KEYS="$GATEWAY_KEYS"
+            exec su -s /bin/sh -c 'exec /usr/bin/airt-gateway' airt
+        ) >>"$GATEWAY_LOG" 2>&1 </dev/null &
+        GATEWAY_PID=$!
+        echo "[init] Gateway: airt-gateway on 0.0.0.0:$GATEWAY_PORT (user airt, pid $GATEWAY_PID, log $GATEWAY_LOG)"
+    fi
 fi
 
 # The keyboards (and other input devices) the kernel found, by name.
@@ -117,10 +424,59 @@ if grep -q 'airt.selftest' /proc/cmdline; then
     for f in avx2 fma asimddp; do
         if grep -q -w "$f" /proc/cpuinfo; then echo "feature $f: yes"; else echo "feature $f: no"; fi
     done
-    for m in /models/*.gguf; do /usr/bin/airt-quality "$m"; done
+    echo "--- disks"
+    grep -E ' /(models|data) ' /proc/mounts || echo "no disks mounted"
+    [ "$SWAP_ON_DISK" = 1 ] && echo "runtime dir: $(stat -c '%a %U:%G %n' "$AIRT_RUNTIME_DIR")"
+    echo "airtd user: $(stat -c '%U' /proc/$AIRTD_PID 2>/dev/null)"
+    echo "--- network"
+    ip -4 addr show 2>/dev/null | grep -E '^[0-9]+:|inet '
+    ip route show 2>/dev/null
+    [ "$NET_MODE" != dhcp ] || [ "$NET_UP" = 1 ] || { echo "udhcpc log:"; cat /run/udhcpc.log 2>/dev/null; }
+    # /data/airt/selftest, for test runs (os-image/test-qemu.sh) and read only
+    # here: "fetch http://IPv4:PORT/NAME" fetches that URL, "quality off"
+    # skips airt-quality.
+    QUALITY=on
+    if [ "$DATA_DISK" = 1 ] && [ -f /data/airt/selftest ] && [ ! -L /data/airt/selftest ]; then
+        while read -r k v; do
+            case "$k" in
+                quality) [ "$v" = off ] && QUALITY=off ;;
+                fetch)
+                    hostport="${v#http://}"; hostport="${hostport%%/*}"; name="${v#http://$hostport/}"
+                    case "$v" in http://*) ok=1 ;; *) ok=0 ;; esac
+                    case "$name" in *[!A-Za-z0-9._-]*) ok=0 ;; esac
+                    if [ "$ok" = 1 ] && is_ipv4 "${hostport%:*}" && is_port "${hostport##*:}"; then
+                        if [ "$NET_UP" = 1 ]; then
+                            echo "fetch $v: $(wget -q -T 10 -O - "$v" 2>&1 | head -c 200)"
+                        else
+                            echo "fetch $v: skipped, the network is not up"
+                        fi
+                    else
+                        echo "fetch: bad URL in /data/airt/selftest"
+                    fi
+                    ;;
+            esac
+        done < /data/airt/selftest
+    fi
+    if [ -n "$GATEWAY_PID" ]; then
+        sleep 1
+        echo "gateway pid $GATEWAY_PID user: $(stat -c '%U' /proc/$GATEWAY_PID 2>/dev/null || echo gone)"
+    fi
+    if [ "$QUALITY" = on ]; then
+        for m in /models/*.gguf; do /usr/bin/airt-quality "$m"; done
+    fi
     echo "--- chat"
     /usr/bin/airt-cli chat --max 12 What is the capital of France?
+    [ -n "$GATEWAY_PID" ] && [ -f "$GATEWAY_LOG" ] && { echo "--- gateway log"; head -n 20 "$GATEWAY_LOG"; }
     echo "=== AIRT SELFTEST DONE ==="
+    # Leave the data disk clean: stop what has files open on it, then unmount.
+    if [ "$DATA_DISK" = 1 ]; then
+        [ -z "$GATEWAY_PID" ] || kill "$GATEWAY_PID" 2>/dev/null
+        kill "$AIRTD_PID" 2>/dev/null
+        i=0
+        while kill -0 "$AIRTD_PID" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+        sync
+        umount /data && echo "data disk unmounted"
+    fi
     /bin/busybox poweroff -f
 fi
 

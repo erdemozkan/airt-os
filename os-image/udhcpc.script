@@ -1,0 +1,64 @@
+#!/bin/sh
+# udhcpc's hook (installed as /usr/share/udhcpc/default.script): sets the
+# address, the default route and /etc/resolv.conf from the DHCP answer and
+# notes them in /run/airt-net for /init. The server's values are used only
+# when they are plain IPv4 addresses.
+
+# is_ipv4 A: A is a dotted quad with each part 0-255.
+is_ipv4() {
+    case "$1" in ''|*[!0-9.]*|.*|*.|*..*) return 1 ;; esac
+    old_ifs="$IFS"; IFS=.
+    set -- $1
+    IFS="$old_ifs"
+    [ "$#" -eq 4 ] || return 1
+    for part in "$@"; do
+        [ "${#part}" -le 3 ] && [ "$part" -le 255 ] || return 1
+    done
+    return 0
+}
+
+case "$1" in
+    deconfig)
+        ip -4 addr flush dev "$interface" 2>/dev/null
+        ip link set "$interface" up
+        rm -f /run/airt-net
+        ;;
+    bound|renew)
+        is_ipv4 "$ip" || { echo "udhcpc.script: ignoring address '$ip'" >&2; exit 1; }
+        case "$mask" in ''|*[!0-9]*) mask=24 ;; esac
+        [ "$mask" -le 32 ] || mask=24
+        # Same address on renew: leave it (and open connections) alone.
+        if ! ip -4 addr show dev "$interface" | grep -q "inet $ip/$mask "; then
+            ip -4 addr flush dev "$interface"
+            ip addr add "$ip/$mask" dev "$interface"
+        fi
+        ip link set "$interface" up
+        gw=""
+        while ip route del default dev "$interface" 2>/dev/null; do :; done
+        for r in $router; do
+            if is_ipv4 "$r" && ip route add default via "$r" dev "$interface"; then
+                gw="$r"
+                break
+            fi
+        done
+        dns_list=""
+        : > /etc/resolv.conf.new
+        for d in $dns; do
+            is_ipv4 "$d" || continue
+            echo "nameserver $d" >> /etc/resolv.conf.new
+            dns_list="$dns_list${dns_list:+,}$d"
+        done
+        mv /etc/resolv.conf.new /etc/resolv.conf
+        {
+            echo "iface $interface"
+            echo "addr $ip/$mask"
+            echo "gw ${gw:-none}"
+            echo "dns ${dns_list:-none}"
+            echo "via dhcp"
+        } > /run/airt-net.new
+        mv /run/airt-net.new /run/airt-net
+        ;;
+    leasefail|nak)
+        ;;
+esac
+exit 0

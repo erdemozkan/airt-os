@@ -74,7 +74,7 @@ airt-cli help
 
 ## An OpenAI-style HTTP API: `airt-gateway`
 
-`airt-gateway` answers the OpenAI chat API over HTTP and passes each chat to `airtd` through its socket, as an ordinary client. It serves `POST /v1/chat/completions` (whole or streamed as server-sent events), `GET /v1/models` (the model `airtd` has loaded) and `GET /health` (200 when `airtd` answers, else 503; no key needed). Start it beside `airtd`, as the same user, so it finds the socket the way `airt-cli` does:
+`airt-gateway` answers the OpenAI chat API over HTTP and passes each chat to `airtd` through its socket, as an ordinary client. It serves `POST /v1/chat/completions` (whole or streamed as server-sent events), `GET /v1/models` (the model `airtd` has loaded) and `GET /health` (`{"status":"ok"}` with 200 when `airtd` answers, else 503; no key needed; asks `airtd` at most once a second). Start it beside `airtd`, as the same user, so it finds the socket the way `airt-cli` does:
 
 ```bash
 cargo build --release --no-default-features -p airtd -p airt-gateway
@@ -111,11 +111,12 @@ Each request carries the whole conversation (`chat_messages` in `airt-protocol`)
 | `AIRT_GATEWAY_MAX_GENERATIONS` | 4 | chats in flight over all keys (then 503); `airtd` runs them one at a time |
 | `AIRT_GATEWAY_MAX_CONNECTIONS` | 32 | connections at once |
 | `AIRT_GATEWAY_MAX_BODY` | 1 MiB | the largest request body (then 413) |
-| `AIRT_GATEWAY_MAX_TOKENS` | 1024 | a reply's length when the request gives none |
+| `AIRT_GATEWAY_MAX_TOKENS` | 1024 | a reply's length when the request gives none, and the most it may ask for (more is clamped to it) |
+| `AIRT_GATEWAY_MAX_CHAT_SECONDS` | 600 | the longest a chat may take, waiting included (then 504 `timeout`) |
 | `AIRT_GATEWAY_TLS_CERT` | none | with `AIRT_GATEWAY_TLS_KEY`: HTTPS only, with this certificate (PEM, the chain if there is one) |
 | `AIRT_GATEWAY_TLS_KEY` | none | the certificate's private key (PEM: PKCS#8, PKCS#1 or SEC1; EC or RSA), read once at start |
 
-Every `/v1/` request needs `Authorization: Bearer KEY`; a missing or wrong key gets 401. Keys are compared in constant time and never written to the log, which has one line per request on stderr: time, key name, method, path, status, prompt, completion and reused tokens, why the reply stopped, milliseconds (no prompt or reply text). The gateway speaks HTTP/1.1 with keep-alive and request bodies with Content-Length only; a client that goes away mid-reply ends its generation in `airtd`.
+Every `/v1/` request needs `Authorization: Bearer KEY`; a missing or wrong key gets 401. Keys are compared in constant time and never written to the log, which has one line per request on stderr: time, key name, method, path, status, prompt, completion and reused tokens, why the reply stopped, milliseconds (no prompt or reply text). The gateway speaks HTTP/1.1 with keep-alive and request bodies with Content-Length only; a client that goes away mid-reply, or while `airtd` reads its prompt, ends its chat in `airtd`. A key without a name is logged as `line-N`, its line in the key file.
 
 ### HTTPS
 

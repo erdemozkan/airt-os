@@ -477,6 +477,7 @@ impl PagedKvPool {
                     return Err(e.into());
                 }
                 self.scatter(slot, &buf);
+                self.wipe_swap(offset);
                 self.free_swap_offsets.push(offset);
 
                 if let Some(meta) = self.blocks.get_mut(&id) {
@@ -552,6 +553,7 @@ impl PagedKvPool {
                         self.ram_lru.retain(|&bid| bid != id);
                     }
                     BlockTier::Ssd(offset) => {
+                        self.wipe_swap(offset);
                         self.free_swap_offsets.push(offset);
                     }
                 }
@@ -710,6 +712,13 @@ impl PagedKvPool {
         }
     }
 
+    /// Overwrite the block-sized place at `offset` in the swap file with zeros: a block's
+    /// cache (chat state) does not stay on the disk once the pool lets it go. Best effort: a
+    /// failed write leaves the place as it was (it is still reused, and overwritten, later).
+    fn wipe_swap(&self, offset: u64) {
+        let _ = self.swap_file.write_all_at(&vec![0u8; self.cfg.block_bytes], offset);
+    }
+
     fn alloc_swap_offset(&mut self) -> Result<u64, KvError> {
         if let Some(off) = self.free_swap_offsets.pop() {
             return Ok(off);
@@ -729,6 +738,21 @@ impl PagedKvPool {
         }
         self.ram_lru.retain(|&bid| bid != id);
         self.ram_lru.push_back(id);
+    }
+}
+
+/// When the pool goes (a model load replaces it, or the daemon ends normally), every block
+/// still in the swap file is overwritten with zeros before the file is closed.
+impl Drop for PagedKvPool {
+    fn drop(&mut self) {
+        let held: Vec<u64> = self.blocks.values().filter_map(|m| match m.tier {
+            BlockTier::Ssd(off) => Some(off),
+            BlockTier::Ram(_) => None,
+        }).collect();
+        for off in held {
+            self.wipe_swap(off);
+        }
+        let _ = self.swap_file.sync_data();
     }
 }
 
@@ -1222,6 +1246,39 @@ mod tests {
         assert!(PagedKvPool::new(cfg(&link)).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"keep");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The swap file's bytes, read through the pool's handle (it has no name).
+    fn swap_bytes(file: &File) -> Vec<u8> {
+        let mut all = vec![0u8; file.metadata().unwrap().len() as usize];
+        file.read_exact_at(&mut all, 0).unwrap();
+        all
+    }
+
+    #[test]
+    fn a_block_let_go_is_wiped_from_the_swap_file() {
+        let mut pool = test_pool("wipe", 1);
+        let a = pool.alloc_block(Some(&[0xA1; 64])).unwrap();
+        let b = pool.alloc_block(Some(&[0xB2; 64])).unwrap();
+        let c = pool.alloc_block(Some(&[0xC3; 64])).unwrap();
+        // a and b are in the swap file now.
+        let BlockTier::Ssd(off_a) = pool.block_meta(a).unwrap().tier else { panic!() };
+        let BlockTier::Ssd(off_b) = pool.block_meta(b).unwrap().tier else { panic!() };
+        let at = |f: &File, off: u64| swap_bytes(f)[off as usize..off as usize + 64].to_vec();
+        assert_eq!(at(&pool.swap_file, off_a), [0xA1; 64]);
+        // Released while swapped out: its place is zeros.
+        pool.release_block(a);
+        assert_eq!(at(&pool.swap_file, off_a), [0u8; 64]);
+        // Paged back in: the copy left on the disk is zeros too.
+        assert_eq!(pool.read_block(b).unwrap(), [0xB2; 64]);
+        assert_eq!(at(&pool.swap_file, off_b), [0u8; 64]);
+        assert!(!swap_bytes(&pool.swap_file).iter().any(|&x| x == 0xA1 || x == 0xB2));
+        // When the pool goes, what is still swapped out is wiped before the file closes.
+        let BlockTier::Ssd(off_c) = pool.block_meta(c).unwrap().tier else { panic!() };
+        assert_eq!(at(&pool.swap_file, off_c), [0xC3; 64]);
+        let kept = pool.swap_file.try_clone().unwrap();
+        drop(pool);
+        assert!(swap_bytes(&kept).iter().all(|&x| x == 0));
     }
 
     #[test]

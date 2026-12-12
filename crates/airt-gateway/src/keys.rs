@@ -24,8 +24,8 @@ impl std::fmt::Debug for Key {
 }
 
 /// The keys in a key file's text: one per line, an optional name after white space, `#` lines
-/// and blank lines skipped. A key without a name is named by its first 4 characters. Errors
-/// give the line, never the key.
+/// and blank lines skipped. A key without a name is named `line-N` by its line number, so no
+/// part of a key is ever in a name, a log line or an error. Errors give the line, never the key.
 pub fn parse_keys(text: &str) -> Result<Vec<Key>, String> {
     let mut keys: Vec<Key> = Vec::new();
     for (i, line) in text.lines().enumerate() {
@@ -50,7 +50,7 @@ pub fn parse_keys(text: &str) -> Result<Vec<Key>, String> {
         if keys.iter().any(|k| k.secret == key.as_bytes()) {
             return Err(format!("line {n}: the same key as an earlier line"));
         }
-        let name = if name.is_empty() { format!("{}...", &key[..4]) } else { name.to_string() };
+        let name = if name.is_empty() { format!("line-{n}") } else { name.to_string() };
         keys.push(Key { name, secret: key.as_bytes().to_vec() });
     }
     if keys.is_empty() {
@@ -217,8 +217,12 @@ mod tests {
     #[test]
     fn a_key_file_has_keys_names_and_comments() {
         let keys = parse_keys("# the team\n\n  k-aaaaaaaaaaaaaaaa   alice smith \nk-bbbbbbbbbbbbbbbb\n\t# old: k-cccccccccccccccc\n").unwrap();
-        assert_eq!(keys.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["alice smith", "k-bb..."]);
+        assert_eq!(keys.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["alice smith", "line-4"]);
         assert_eq!(format!("{:?}", keys[0]), "Key(alice smith)");
+        // No part of a key in a name: not even its first characters.
+        let keys = parse_keys("sk-0123456789abcdef\n").unwrap();
+        assert_eq!(keys[0].name, "line-1");
+        assert!(!format!("{:?}", keys[0]).contains("sk-0"));
         for (text, want) in [
             ("short alice\n", "line 1: a key must be at least 16"),
             ("# c\nk-aaaaaaaaaaaaaaaa a\nk-aaaaaaaaaaaaaaaa b\n", "line 3: the same key"),

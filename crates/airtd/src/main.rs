@@ -116,6 +116,15 @@ fn my_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Ok if a client running as `uid` is the operator of a daemon running as `daemon_uid`: the
+/// daemon's own user, or root.
+fn operator_only(daemon_uid: u32, uid: u32, what: &str) -> Result<(), String> {
+    if uid == 0 || uid == daemon_uid {
+        return Ok(());
+    }
+    Err(format!("{what} is an operator action: only uid {daemon_uid} (the daemon's user) or root may do it"))
+}
+
 /// Whether a client running as `uid` may use `sess`: its owner, or root.
 fn visible(sess: &Session, uid: u32) -> bool {
     uid == 0 || sess.owner == uid
@@ -169,6 +178,9 @@ struct RuntimeState {
     models_dir: PathBuf,
     /// The daemon's own user id: clients running as it (or as root) are its operators.
     daemon_uid: u32,
+    /// While a request runs for a socket client: whether that client has gone (closed its
+    /// connection). A new session's prompt pass asks it between batches (`chat_turn`).
+    client_gone: Option<Box<dyn Fn() -> bool + Send>>,
     #[cfg(feature = "gpu")]
     gpu: Option<WgpuEngine>,
 }
@@ -489,6 +501,9 @@ impl RuntimeState {
                 }
             }
             Request::LoadModel { path } => {
+                if let Err(message) = operator_only(self.daemon_uid, uid, "loading a model") {
+                    return Response::Error { message };
+                }
                 if !self.sessions.is_empty() {
                     return Response::Error {
                         message: format!("{} session(s) are open; close them before loading a model (the cache blocks are sized for the model)", self.sessions.len()),
@@ -538,6 +553,10 @@ impl RuntimeState {
             }
             Request::Device { name } => {
                 if let Some(name) = name {
+                    // The device is global: changing it is the operator's; anyone may read it.
+                    if let Err(message) = operator_only(self.daemon_uid, uid, "setting the simulated device") {
+                        return Response::Error { message };
+                    }
                     match sim_device(&name, self.sim_threads) {
                         Ok(sim) => self.set_sim(sim),
                         Err(message) => return Response::Error { message },
@@ -552,11 +571,8 @@ impl RuntimeState {
                 let Some(sess) = self.sessions.get_mut(&session_id).filter(|s| visible(s, uid)) else {
                     return not_found(session_id);
                 };
-                // Granting domains is the operator's: the daemon's own user, or root.
-                if uid != 0 && uid != self.daemon_uid {
-                    return Response::Error {
-                        message: format!("granting browser domains is an operator action: only uid {} (the daemon's user) or root may do it", self.daemon_uid),
-                    };
+                if let Err(message) = operator_only(self.daemon_uid, uid, "granting browser domains") {
+                    return Response::Error { message };
                 }
                 if domains.is_empty() || domains.len() > MAX_DOMAINS || domains.iter().any(|d| d.is_empty() || d.len() > MAX_DOMAIN_BYTES) {
                     return Response::Error { message: format!("give 1 to {MAX_DOMAINS} domains of 1 to {MAX_DOMAIN_BYTES} bytes each") };
@@ -693,6 +709,7 @@ impl RuntimeState {
         emit: &mut dyn FnMut(&Response) -> bool,
     ) -> Response {
         let ChatOptions { max_tokens, temperature, top_p, seed, top_k, min_p, repeat_penalty, stop, json_schema } = opts;
+        let client_gone = self.client_gone.as_deref();
         let Some(llm) = self.llm.as_mut() else {
             return Response::Error { message: NO_MODEL.to_string() };
         };
@@ -749,7 +766,13 @@ impl RuntimeState {
             llm.plan(kv, chain, tokens.len() + max_tokens as usize);
             let sim_start = llm.sim_seconds;
             let prefill = Instant::now();
-            let grown = llm.extend(kv, chain, &tokens, true)?;
+            // A new session's prompt stops early when its client leaves: nothing else would
+            // see it. An existing session's prompt runs to the end, so the session never
+            // holds half a turn.
+            let grown = match client_gone.filter(|_| is_new) {
+                Some(gone) => llm.extend_until(kv, chain, &tokens, true, &mut || gone())?,
+                None => llm.extend(kv, chain, &tokens, true)?,
+            };
             let prefill_s = prefill.elapsed().as_secs_f64();
             let prefill_ms = (prefill_s * 1e3) as u64;
             let sim_prefill = llm.sim_seconds;
@@ -984,6 +1007,20 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
     (rc == 0).then_some(uid)
 }
 
+/// Whether the client on socket `fd` has gone: it closed the connection (or its sending side),
+/// or the socket failed. Checked without waiting and without taking a byte: bytes it sent
+/// ahead (a next request) read as a client still there.
+fn peer_left(fd: libc::c_int) -> bool {
+    let mut b = [0u8; 1];
+    // SAFETY: `b` is valid for writes of one byte; MSG_PEEK leaves the byte in the socket.
+    let n = unsafe { libc::recv(fd, b.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+    match n {
+        0 => true,
+        n if n > 0 => false,
+        _ => !matches!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted),
+    }
+}
+
 /// Queue a streamed frame for the client's writer thread. False when the client is gone, or
 /// has not taken a frame for `STALL_GRACE` with the queue full: the request should stop.
 fn queue_frame(tx: &SyncSender<Vec<u8>>, frame: &Response) -> bool {
@@ -1041,10 +1078,17 @@ fn handle_client(stream: UnixStream, state: &Mutex<RuntimeState>, cfg: &ServerCo
             Response::Pong { version: env!("CARGO_PKG_VERSION").to_string() }
         } else {
             let mut guard = lock(state);
-            run_request(&mut guard, uid, req, &mut |frame| {
+            let fd = stream.as_raw_fd();
+            guard.client_gone = Some(Box::new(move || peer_left(fd)));
+            let resp = run_request(&mut guard, uid, req, &mut |frame| {
                 listening = listening && queue_frame(&tx, frame);
                 listening
-            })
+            });
+            guard.client_gone = None;
+            if let Response::Error { message } = &resp {
+                listening = listening && message != llm::PROMPT_CANCELLED;
+            }
+            resp
         };
         if !listening {
             cut_off = true;
@@ -1236,13 +1280,15 @@ fn main() {
         ram_blocks,
         kv_ram_bytes,
         swap_path: swap_path.clone(),
-        audit: AuditLog::new(audit_path),
+        // AIRT_AUDIT_MAX_BYTES (16 MiB): past it the log moves to `.1` and a new one starts.
+        audit: AuditLog::new(audit_path).with_max_bytes(env_number("AIRT_AUDIT_MAX_BYTES", airt_sandbox::DEFAULT_AUDIT_MAX_BYTES).max(4096)),
         browser_dir: runtime_dir.join("browser"),
         sim,
         sim_threads,
         limits,
         models_dir,
         daemon_uid: my_uid(),
+        client_gone: None,
         #[cfg(feature = "gpu")]
         gpu,
     };
@@ -1307,10 +1353,19 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dist/cache/models")
     }
 
+    /// Make `dir` (and its parents) with mode 0700 set explicitly: bind_private changes the
+    /// process's umask for a moment, so a directory made by a test running at the same time
+    /// could otherwise lose its search bit.
+    fn private_dir(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     /// A daemon's state with nothing loaded, its cache files in a directory of its own.
     fn state(tag: &str) -> RuntimeState {
         let dir = std::env::temp_dir().join(format!("airtd-test-{tag}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        private_dir(&dir);
         let swap_path = dir.join("kv.swap");
         RuntimeState {
             next_session_id: 1,
@@ -1328,6 +1383,7 @@ mod tests {
             limits: Limits::default(),
             models_dir: models(),
             daemon_uid: me(),
+            client_gone: None,
             #[cfg(feature = "gpu")]
             gpu: None,
         }
@@ -1523,7 +1579,8 @@ mod tests {
         let mut s = state("load");
         let dir = std::env::temp_dir().join(format!("airtd-test-load-models-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        private_dir(&dir);
+        private_dir(&dir.join("sub"));
         std::fs::write(dir.join("bad.gguf"), b"not a model").unwrap();
         let outside = std::env::temp_dir().join(format!("airtd-test-load-outside-{}.gguf", std::process::id()));
         std::fs::write(&outside, b"not a model").unwrap();
@@ -1562,7 +1619,7 @@ mod tests {
     fn a_stale_socket_is_removed_and_a_live_one_refused() {
         let dir = std::env::temp_dir().join(format!("airtd-sock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        private_dir(&dir);
         let path = dir.join("s.sock");
         assert!(claim_socket_path(&path).is_ok());
         let live = bind_private(&path).unwrap();
@@ -1714,7 +1771,7 @@ mod tests {
     fn serving(s: RuntimeState, tag: &str) -> (PathBuf, Arc<Mutex<RuntimeState>>) {
         let dir = std::env::temp_dir().join(format!("airtd-srv-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        private_dir(&dir);
         let path = dir.join("s.sock");
         let listener = bind_private(&path).unwrap();
         let cfg = ServerConfig { max_connections: 4, idle_timeout: Duration::from_secs(30), max_frame: 1 << 16 };
@@ -1981,6 +2038,109 @@ mod tests {
         }
         assert!(s.sim.is_none());
         assert!(sim_device("pi9", None).is_err());
+    }
+
+    #[test]
+    fn loading_a_model_and_setting_the_device_are_for_the_operator() {
+        let mut s = state("operator");
+        let them = other();
+        let load = || Request::LoadModel { path: "SmolLM2-135M-Instruct-Q8_0.gguf".into() };
+        assert!(error_of(s.handle(them, load(), &mut |_| true)).contains("loading a model is an operator action"));
+        assert!(s.llm.is_none());
+        assert!(error_of(s.handle(them, Request::Device { name: Some("pi5".into()) }, &mut |_| true)).contains("setting the simulated device is an operator action"));
+        assert!(error_of(s.handle(them, Request::Device { name: Some("none".into()) }, &mut |_| true)).contains("operator action"));
+        assert!(s.sim.is_none());
+        // Reading the device and the stats stays open to every client.
+        assert!(matches!(s.handle(them, Request::Device { name: None }, &mut |_| true), Response::Device { current: None, .. }));
+        assert!(matches!(s.handle(them, Request::Stats, &mut |_| true), Response::Stats(_)));
+        // Root and the daemon's own user may.
+        assert!(matches!(s.handle(0, Request::Device { name: Some("pi5".into()) }, &mut |_| true), Response::Device { current: Some(_), .. }));
+        assert!(matches!(s.handle(me(), Request::Device { name: Some("none".into()) }, &mut |_| true), Response::Device { current: None, .. }));
+        // The operator's load goes on to the path checks (refused here: not in the models directory).
+        assert!(error_of(s.handle(me(), Request::LoadModel { path: "/etc/hosts".into() }, &mut |_| true)).contains("not a model file"));
+    }
+
+    /// A conversation whose prompt is long: about `words` tokens, starting with `first`.
+    fn long_messages(first: &str, words: usize) -> Request {
+        let text = format!("{first} {}", "the quick brown fox jumps over the lazy dog ".repeat(words / 9));
+        messages_req(&[("user", &text)], 4)
+    }
+
+    #[test]
+    fn a_prompt_stops_when_its_client_leaves_and_runs_the_same_when_it_stays() {
+        let Some(mut s) = with_model("gone") else { return };
+        let blocks = total_blocks(&s);
+        // The client leaves after the third check: the pass stops there, and nothing is left.
+        let checks = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&checks);
+        s.client_gone = Some(Box::new(move || c.fetch_add(1, Ordering::SeqCst) >= 2));
+        assert_eq!(error_of(s.handle(me(), long_messages("Alpha", 600), &mut |_| true)), llm::PROMPT_CANCELLED);
+        assert_eq!(checks.load(Ordering::SeqCst), 3, "the pass did not stop at the first check after the client left");
+        assert!(s.sessions.is_empty());
+        assert_eq!(kept_blocks(&mut s), 0);
+        assert_eq!(total_blocks(&s), blocks);
+        assert_consistent(&s);
+        // A client that stays: the same reply, token for token, as with nothing watching.
+        let reply = |s: &mut RuntimeState| match s.handle(me(), long_messages("Beta", 300), &mut |_| true) {
+            Response::ChatDone { text, prompt_tokens, generated_tokens, .. } => (text, prompt_tokens, generated_tokens),
+            other => panic!("{other:?}"),
+        };
+        let checks = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&checks);
+        s.client_gone = Some(Box::new(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            false
+        }));
+        let watched = reply(&mut s);
+        assert!(checks.load(Ordering::SeqCst) >= watched.1 / TOKENS_PER_BLOCK, "{} checks", checks.load(Ordering::SeqCst));
+        let mut fresh = with_model("gone2").unwrap();
+        assert_eq!(watched, reply(&mut fresh));
+        // An existing session's prompt is not cut short: the session never holds half a turn.
+        let id = match chat(&mut s, "Hello there.", 2) {
+            Response::ChatDone { session_id, .. } => session_id,
+            other => panic!("{other:?}"),
+        };
+        s.client_gone = Some(Box::new(|| true));
+        assert!(matches!(s.handle(me(), chat_req(Some(id), &"more words here ".repeat(40), 2), &mut |_| true), Response::ChatDone { .. }));
+        assert_consistent(&s);
+    }
+
+    #[test]
+    fn a_client_that_leaves_during_its_prompt_frees_the_daemon_early() {
+        let path = models().join("SmolLM2-135M-Instruct-Q8_0.gguf");
+        if !path.exists() {
+            eprintln!("no {}: skipped", path.display());
+            return;
+        }
+        // Room in RAM for both prompts.
+        let mut s = state("leave");
+        s.ram_blocks = 512;
+        assert!(matches!(s.load_model(path.to_str().unwrap(), "smollm2"), Response::ModelLoaded { .. }));
+        let (sock, state) = serving(s, "leave");
+        // How long the whole prompt takes for a client that stays.
+        let t = Instant::now();
+        assert!(matches!(ask(&sock, &long_messages("Gamma", 1800)), Response::ChatDone { .. }));
+        let whole = t.elapsed();
+        // Another prompt as long (sharing no block with the first), its client gone once it runs.
+        let mut c = UnixStream::connect(&sock).unwrap();
+        write_message(&mut c, &long_messages("Delta", 1800)).unwrap();
+        let t = Instant::now();
+        while !busy(&state) {
+            assert!(t.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(c);
+        let left = Instant::now();
+        // The daemon is free again well before the whole prompt's time.
+        assert!(matches!(ask(&sock, &Request::Stats), Response::Stats(st) if st.active_sessions == 0));
+        let freed = left.elapsed();
+        eprintln!("whole prompt {whole:?}; freed {freed:?} after the client left");
+        assert!(freed < whole / 2, "freed after {freed:?}, the whole prompt takes {whole:?}");
+    }
+
+    /// Whether a request holds the state's lock.
+    fn busy(state: &Mutex<RuntimeState>) -> bool {
+        state.try_lock().is_err()
     }
 
     #[test]

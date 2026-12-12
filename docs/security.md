@@ -59,6 +59,7 @@ So only the daemon's user and root can open the socket. The console shell is roo
 | One write to the client | 60 s, then the connection is dropped | fixed (`WRITE_TIMEOUT`) | `handle_client` |
 | Streamed frames waiting for a slow client | 128 frames; if the queue stays full for 1 s the request is cancelled | fixed (`FRAME_QUEUE`, `STALL_GRACE`) | `queue_frame` |
 | A client that goes away during a reply | the reply stops (`stop: "cancelled"`) | | `queue_frame`, `handle_client` |
+| A client that goes away during the prompt of a new session (`chat` without `session_id`, every `chat_messages`) | the prompt pass stops at its next batch (at most 16 tokens later), the session and its blocks are let go. A client counts as gone when its socket reads end-of-file (it closed the connection or its sending side) or fails; checked without taking a byte. An existing session's prompt runs to the end, so a session never holds half a turn | | `peer_left`, `handle_client`, `chat_turn`, `Llm::extend_until` |
 
 Every request except `ping` runs under one lock, so requests run one at a time. A request that
 panics is undone and answered with `internal error`; the daemon goes on (`run_request`,
@@ -83,10 +84,10 @@ anyone else the answer is "session N not found" (`visible`, `not_found`).
 | `chat` | any client (new session); owner or root (existing session) | `max_tokens` and prompt tokens ≤ `AIRT_MAX_REQUEST_TOKENS`; at most 16 stop strings of at most 256 bytes (`MAX_STOPS`, `MAX_STOP_BYTES`); sampling values checked (`Sampling::check`: temperature ≥ 0, 0 < top_p ≤ 1, 0 ≤ min_p < 1, repeat_penalty > 0); JSON schema limits (below); `raw: true` lets marker text such as `<\|im_end\|>` become control tokens (`chat_turn`) |
 | `chat_messages` | any client | the same limits as `chat`; at most one system message, and only first; roles `system`, `user`, `assistant` only; the last message must be the user's (`llm::conversation`). Message text never becomes control tokens (`Llm::encode_turns`). The session is closed at the end; only its cache blocks may be kept for reuse (`keep_prefix`) |
 | `tokenize` | any client | result ≤ `AIRT_MAX_REQUEST_TOKENS`; marker text becomes control tokens (a debugging call) |
-| `load_model` | any client, only while no session is open | the path must resolve inside `AIRT_MODELS_DIR`; opened with `O_NOFOLLOW` and `O_NONBLOCK` (a FIFO cannot block), must be a regular file, then loaded by its descriptor; every refusal has the same text, so it does not show whether a path exists (`open_client_model`) |
-| `device` | any client | the name must be a known preset, `none` or `off` (`sim_device`); the setting is global |
-| `grant_browser_domains` | the session's owner, **and** only the daemon's own user or root | 1 to 64 domains of 1 to 253 bytes (`MAX_DOMAINS`, `MAX_DOMAIN_BYTES`); written to the audit log |
-| `browser_navigate` | owner, root | the URL check of [section 5](#5-the-browser-sandbox); written to the audit log. Returns a launch plan only; nothing is started |
+| `load_model` | the daemon's operator only (its own user or root; others: "an operator action"), and only while no session is open | the path must resolve inside `AIRT_MODELS_DIR`; opened with `O_NOFOLLOW` and `O_NONBLOCK` (a FIFO cannot block), must be a regular file, then loaded by its descriptor; every refusal has the same text, so it does not show whether a path exists (`open_client_model`) |
+| `device` | reading: any client; setting: the operator only (the daemon's user or root) | the name must be a known preset, `none` or `off` (`sim_device`); the setting is global |
+| `grant_browser_domains` | the session's owner, **and** only the daemon's own user or root | 1 to 64 domains of 1 to 253 bytes (`MAX_DOMAINS`, `MAX_DOMAIN_BYTES`); written to the audit log (the list cut to 256 bytes there, see below) |
+| `browser_navigate` | owner, root | the URL check of [section 5](#5-the-browser-sandbox); written to the audit log, accepted or refused, the URL cut to 256 bytes. Returns a launch plan only; nothing is started |
 | `gpu_check` | any client | runs two fixed tiny test kernels |
 
 Limits on a JSON schema (`json_schema` in a chat, `response_format` in the gateway), in
@@ -114,6 +115,7 @@ Limits on a JSON schema (`json_schema` in a chat, `response_format` in the gatew
 | `AIRT_MODELS_DIR` | the directory of `AIRT_MODEL`, else `/models` | where `load_model` may load from | airtd `main` |
 | `AIRT_MODEL` | unset | a model loaded at start; the operator's choice, from any path | airtd `main` |
 | `AIRT_SOCKET`, `AIRT_SWAP`, `AIRT_AUDIT_LOG`, `AIRT_RUNTIME_DIR` | in the private runtime directory | file places | airtd `main` |
+| `AIRT_AUDIT_MAX_BYTES` | 16 MiB (at least 4096) | the audit log's size; past it the file becomes `<log>.1` (replacing an older one) and a new one starts, so at most about twice this on disk | `AuditLog::with_max_bytes` |
 
 A setting that is not a number is reported and its default is used (`env_number`).
 
@@ -121,8 +123,13 @@ Files airtd writes:
 
 | File | Protection | Code |
 |---|---|---|
-| Swap file | created new (`create_new`), mode 0600, `O_NOFOLLOW`, then unlinked at once: it lives only as an open handle | `crates/airt-kv/src/lib.rs`, `open_swap` |
-| Audit log (JSON lines) | created mode 0600, `O_NOFOLLOW`, append only | `crates/airt-sandbox/src/lib.rs`, `AuditLog::record` |
+| Swap file | created new (`create_new`), mode 0600, `O_NOFOLLOW`, then unlinked at once: it lives only as an open handle. A block's place in it is overwritten with zeros when the block is let go while swapped out, and when it is paged back into RAM; when the pool goes (a model load replaces it, or it is dropped at a normal end) every block still swapped out is overwritten too | `crates/airt-kv/src/lib.rs`, `open_swap`, `wipe_swap`, `Drop for PagedKvPool` |
+| Audit log (JSON lines) | created mode 0600, `O_NOFOLLOW`, append only. Each entry's `target` and `detail` keep at most 256 bytes (`MAX_AUDIT_FIELD`, cut at a character boundary, with `... [cut: N bytes in all]`), so one entry is a few hundred bytes to about 2 KiB; rotated at `AIRT_AUDIT_MAX_BYTES` | `crates/airt-sandbox/src/lib.rs`, `AuditLog::record`, `audit_field` |
+
+What the swap wipe guarantees: chat state that airtd has let go is not left in the swap file's
+blocks on the file system. It does not cover a daemon that is killed or a machine that loses
+power (the unlinked file's blocks are then freed as they are), and on an SSD the drive may keep
+old copies in cells it remaps; overwriting cannot reach those.
 
 ---
 
@@ -135,7 +142,7 @@ chat is stateless: the gateway sends the whole conversation as one `chat_message
 
 | Method and path | Who can send it | What it does |
 |---|---|---|
-| `GET /health` | anyone, no key | sends `ping` to airtd; 200 with airtd's version, or 503 |
+| `GET /health` | anyone, no key | `{"status":"ok"}` (200) or `{"status":"unavailable"}` (503), nothing else: no version, no error text. The answer comes from a `ping` to airtd kept for 1 s (`HEALTH_FOR`), so any number of checks open at most one airtd connection a second |
 | `GET /v1/models` | key holders | the loaded model's name (from `stats`, kept for 60 s) |
 | `GET /v1/models/{id}` | key holders | the model if `id` is its name, else 404 |
 | `POST /v1/chat/completions` | key holders | one chat, whole or streamed (server-sent events) |
@@ -160,7 +167,7 @@ all the limits of `chat_messages` from [section 1](#requests).
 | Keys file | `AIRT_GATEWAY_KEYS`; without it the gateway does not start | `main.rs`, `auth` |
 | Format | one key per line, an optional name after white space; `#` lines and blank lines skipped | `keys.rs`, `parse_keys` |
 | Key | printable ASCII, at least 16 characters (`MIN_KEY_LEN`); no duplicates | `parse_keys` |
-| Name | no control characters; without a name, the key's first 4 characters and `...` | `parse_keys` |
+| Name | no control characters; without a name, `line-N` (its line in the file): no part of a key is in any name, log line or error | `parse_keys` |
 | File | a regular file (not a symlink, opened with `O_NOFOLLOW`), owned by the gateway's user, no rights for group or others, at most 1 MiB (`MAX_FILE_BYTES`) | `load_keys` |
 | Errors | give the line number, never the key | `parse_keys` |
 | How a request is checked | exactly one `Authorization: Bearer KEY` header; every key is compared whole, in a time that depends only on the key's length | `Gateway::authenticate`, `keys::find` |
@@ -179,15 +186,19 @@ The key is checked before the body is read and before the body size is checked.
 | Requests in flight per key | 2 (at least 1); more: 429 with `Retry-After: 1` | `AIRT_GATEWAY_KEY_CONCURRENCY` | `keys.rs`, `Limiter::admit` |
 | Requests per minute per key (a bucket that holds one minute's worth); 0: no limit | 60; more: 429 with `Retry-After` | `AIRT_GATEWAY_KEY_RPM` | `Limiter::admit` |
 | Chats running over all keys | 4 (at least 1); more: 503 with `Retry-After: 1` | `AIRT_GATEWAY_MAX_GENERATIONS` | `Limiter::generation` |
-| Reply length when the request gives none | 1024 tokens (at least 1). This is a default, not a cap | `AIRT_GATEWAY_MAX_TOKENS` | `parse_chat` |
+| Reply length: the default when the request gives none, and the cap. A request asking for more (`max_tokens` or `max_completion_tokens`) is clamped to it without an error, as OpenAI-style clients expect; its `finish_reason` is then `length` if the reply reaches it | 1024 tokens (at least 1) | `AIRT_GATEWAY_MAX_TOKENS` | `parse_chat` |
+| A whole chat, from sending it to airtd to its last frame; then 504 `timeout` (or an error event in a stream that has started) and the airtd connection closed, which cancels it | 600 s (at least 1) | `AIRT_GATEWAY_MAX_CHAT_SECONDS` | `Gateway::chat`, `await_frame` |
 | Time to the first byte of the next request | 15 s | fixed | `main.rs`, `Conn::read_head` |
 | Whole request head, from its first byte | 10 s, then 408 | fixed | `Conn::read_head` |
 | Whole body | 30 s, then 408 | fixed | `Conn::read_body` |
 | Each write to a client | 30 s | fixed | `connection` |
-| Each frame from airtd during a chat | 600 s | fixed | `Gateway::chat` |
+| Each frame from airtd during a chat | 600 s, then 504 | fixed | `Gateway::chat`, `await_frame` |
 | `ping` and `stats` to airtd | 3 s | fixed (`DAEMON_QUICK`) | `Gateway::ask` |
 
-Both per-key limits apply to `/v1/models` too. `/health` has no key and no rate limit.
+Both per-key limits apply to `/v1/models` too. `/health` needs no key (for load balancers) and has
+no rate limit of its own: it costs airtd at most one connection a second, and connections to the
+gateway are bounded by `AIRT_GATEWAY_MAX_CONNECTIONS`. A rate limit there would let a flood of
+checks make the gateway look down to the real load balancer.
 
 ### HTTP rules
 
@@ -219,9 +230,11 @@ prompt, the reply and the key are never logged. A failed TLS handshake logs the 
 
 ### When the client goes away
 
-After each streamed piece, the gateway checks whether the client closed its side or reset the
-connection (`Conn::client_gone`). If so, or if a write fails, it closes its connection to airtd,
-which cancels the generation; the log line shows status 499 and `stop=client_gone`
+After each streamed piece, and every 250 ms while it waits for airtd's next frame (during the
+prompt, or while the chat waits behind others), the gateway checks whether the client closed its
+side or reset the connection (`Conn::client_gone`, `Gateway::await_frame`). If so, or if a write
+fails, it closes its connection to airtd, which cancels the generation, or the prompt pass
+([section 1](#connection-limits)); the log line shows status 499 and `stop=client_gone`
 (`Gateway::chat`).
 
 ### HTTPS
@@ -245,7 +258,10 @@ both it speaks plain HTTP, and access keys and chats cross the network readable.
 
 Loading an EC key and every handshake take random numbers from the kernel (`getrandom`). A machine
 just booted without a hardware source may make the gateway wait for them; it listens before it
-loads the key, so clients wait in the queue rather than being refused.
+loads the key, so clients wait in the queue rather than being refused. The image loads
+`virtio_rng` (`os-image/init`), and `run-qemu.sh` gives the guest a `virtio-rng-pci` device fed
+from the Mac's `/dev/urandom`; libkrun attaches a virtio-rng device of its own. With it the pool
+is ready early in boot.
 
 `os-image/make-tls-cert.sh` makes the certificate with `openssl`: a small authority signs one EC
 P-256 server certificate (`CA:FALSE`, `serverAuth`, the names given plus `localhost`, `127.0.0.1`,
@@ -408,7 +424,13 @@ From `HardenedBrowserSpec::chromium_args`:
 | `--disable-quic`, `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` | no UDP around the proxy |
 | extensions, sync, background networking, component update, pings and others disabled | less traffic of its own |
 
-No flag turns any Chromium sandbox off. A fetch is killed after 30 s (`DEFAULT_FETCH_TIMEOUT`);
+No flag turns any Chromium sandbox off. Memory (`max_memory_mb`, 512 in airtd's plan): on Linux,
+every process the fetch starts gets `RLIMIT_DATA` of that size (private writable memory, a limit
+per process, not for the browser in all; `RLIMIT_AS` is not used, as Chromium reserves far more
+address space than it uses), set between fork and exec (`run_limited`). On macOS it is not
+enforced: neither limit holds for `mmap` there. `sandbox_mode` says which applies. The Linux
+limit was not tried with a real Chromium (there is none in the image; the real-browser tests run
+on macOS). A fetch is killed after 30 s (`DEFAULT_FETCH_TIMEOUT`);
 it keeps at most the asked number of bytes of the page and the last 64 KiB of error output
 (`run_limited`). `sandbox_mode` says honestly that no OS confinement profile is applied.
 
@@ -433,7 +455,9 @@ In the page (`os-image/web/index.html`):
 - The models disk is attached read-only.
 - The data disk's changes are kept in the browser's IndexedDB under the name `airt-data`, not in the
   file. One tab at a time keeps them (a Web Lock named `airt-data-disk`); another tab gets a copy in
-  memory. `?data=reset` forgets the saved changes.
+  memory. `?data=reset` forgets the saved changes. **Not encrypted:** the settings, the keys file,
+  the logs and the swap file's blocks in it can be read by anyone with access to the browser
+  profile.
 - Model output and terminal text are written as text, not HTML.
 - The chat box talks to airtd over vsock ([section 3](#3-the-vsock-bridge)); `?max=N` is clamped to
   1-4096 tokens.
@@ -480,41 +504,33 @@ What the code does not do today:
 1. **HTTPS is optional.** Without a certificate (`GATEWAY_TLS=off`, the default) access keys and
    chats cross the network in plain text. The certificate is not reloaded while the gateway runs,
    and nothing tracks its expiry (825 days from `make-tls-cert.sh`).
-2. **`AIRT_GATEWAY_MAX_TOKENS` is a default, not a cap.** A key holder can ask for up to airtd's
-   `AIRT_MAX_REQUEST_TOKENS` (131072) tokens in one request. There is no overall time limit on a
-   chat, only 600 s between frames.
-3. **airtd runs one request at a time.** One long chat holds the lock, and other chats (from any
-   key) wait behind it. The gateway's limits bound how many wait, not how long.
-4. **A client that leaves during the prompt** is only noticed at the first reply token: the gateway
-   checks on each token, and airtd notices when it writes. The prompt is computed to the end.
-5. **`/health` needs no key and has no rate limit.** Each call opens a connection to airtd. It also
-   shows airtd's version.
-6. **A key without a name is logged by its first 4 characters.** Give every key a name.
-7. **The audit log has no size limit, and a refused URL is written whole.** `browser_navigate`
-   writes the URL to the audit log even when it is refused for being longer than 8192 bytes, so one
-   request can add up to `AIRT_MAX_FRAME_BYTES` (4 MiB) to the log. Accepted URLs are written with
-   their query strings.
-8. **Some ops are not limited to the operator.** Any client that can reach airtd's socket can
-   `load_model` (from the models directory, when no session is open), change the global simulated
-   `device`, and read global `stats`. In the image only root and `airt` can reach the socket.
-9. **The browser is not launched by the daemon.** `browser_navigate` returns a plan only. The full
+2. **airtd runs one request at a time.** One long chat holds the lock, and other chats (from any
+   key) wait behind it. The gateway's limits bound how many wait; `AIRT_GATEWAY_MAX_CHAT_SECONDS`
+   bounds how long each gateway chat, its wait included, may take.
+3. **Some prompts are still computed after their client left.** The prompt of an existing session
+   (`chat` with `session_id`) runs to the end. The vsock bridge does not watch the host while
+   airtd computes the prompt, so a host that leaves then is noticed at the first reply token.
+4. **`stats` is open to every socket client.** It shows global counts and the model's name. In the
+   image only root and `airt` can reach the socket.
+5. **The browser is not launched by the daemon.** `browser_navigate` returns a plan only. The full
    fetch path exists in `airt-sandbox` but is not wired into airtd.
-10. **No OS confinement for the browser.** On macOS, `sandbox-exec` around Chromium breaks
-    Chromium's own sandbox, so none is applied. The Linux `bwrap` prefix is generated but not used
-    and not tested.
-11. **`max_memory_mb` is not enforced.** The browser spec carries it (512), but no memory limit is
-    set on the process.
-12. **Any local process can use the egress proxy port during a fetch.** It gets only what the
-    session is allowed: tunnels to port 443 of the granted names.
-13. **One Chromium UDP connect to a public DNS address** (its IPv6 route probe) shows in Chromium's
-    network log. It should send no packet; this was not confirmed with a packet capture.
-14. **The swap file is not wiped.** It is unlinked at once and private, but evicted cache blocks
-    (chat state) stay in plain form on the disk's free space. In the browser, that disk is the data
-    disk kept in IndexedDB.
-15. **Data in the browser is not encrypted.** The data disk's changes in IndexedDB (settings, keys
+6. **No OS confinement for the browser.** On macOS, `sandbox-exec` around Chromium breaks
+   Chromium's own sandbox, so none is applied. The Linux `bwrap` prefix is generated but not used
+   and not tested.
+7. **The browser's memory limit holds on Linux only, per process, and is untried with Chromium.**
+   On macOS `max_memory_mb` is not enforced (see [section 5](#chromium-flags-that-matter)).
+8. **Any local process can use the egress proxy port during a fetch.** It gets only what the
+   session is allowed: tunnels to port 443 of the granted names.
+9. **One Chromium UDP connect to a public DNS address** (its IPv6 route probe) shows in Chromium's
+   network log. It should send no packet; this was not confirmed with a packet capture.
+10. **The swap wipe has limits.** A killed daemon or a power loss leaves swapped-out blocks on the
+    disk's free space; an SSD may keep remapped copies (see [Files airtd writes](#settings-for-airtd)).
+    Blocks in RAM are never written to the disk.
+11. **Data in the browser is not encrypted.** The data disk's changes in IndexedDB (settings, keys
     file, logs, swap blocks) can be read by anyone with access to the browser profile.
-16. **The guest can reach the Mac's loopback** under `run-qemu.sh --net`: QEMU's user network maps
+12. **The guest can reach the Mac's loopback** under `run-qemu.sh --net`: QEMU's user network maps
     `10.0.2.2` to the Mac. Anything listening on the Mac's loopback is reachable from the guest.
-17. **The `unkernel` npm package is pinned by version, not by hash.**
-18. **The gateway listens on `0.0.0.0` in the image.** Anything that can reach the machine's network
+13. **The `unkernel` npm package is pinned by version, not by hash.**
+14. **The gateway listens on `0.0.0.0` in the image.** Anything that can reach the machine's network
     can try keys; failed keys are not rate limited per address (the per-key limits need a valid key).
+15. **Accepted URLs are written to the audit log with their query strings** (cut to 256 bytes).

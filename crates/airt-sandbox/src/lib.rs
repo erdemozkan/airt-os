@@ -306,6 +306,12 @@ pub struct PageFetch {
 pub struct HardenedBrowserSpec {
     pub chromium_bin: PathBuf,
     pub session_profile_dir: PathBuf,
+    /// Memory for each browser process, in MiB (0: no limit). Enforced on Linux only: every
+    /// process the fetch starts gets `RLIMIT_DATA` of this size (its private writable memory;
+    /// a limit per process, not for the browser in all; `RLIMIT_AS` is not used, as Chromium
+    /// reserves far more address space than it uses). Not enforced on macOS, which has no
+    /// working per-process memory limit for this (`RLIMIT_DATA` and `RLIMIT_AS` do not hold
+    /// for `mmap`). `sandbox_mode` says which applies.
     pub max_memory_mb: u32,
     /// The only way out to the network, as `http://127.0.0.1:PORT` (an [`EgressProxy`];
     /// `fetch_page` starts one and sets this). `None`: the browser has no network at all.
@@ -337,7 +343,21 @@ impl HardenedBrowserSpec {
         };
         // On macOS `sandbox-exec` around Chromium stops Chromium's own sandbox from starting
         // (see `macos_seatbelt_profile`); `bwrap` is not applied either.
-        format!("chromium own sandbox, no debug port, {egress}; no OS confinement profile applied")
+        format!("chromium own sandbox, no debug port, {egress}; {}; no OS confinement profile applied", self.memory_mode())
+    }
+
+    /// The memory limit a fetch applies, as `sandbox_mode` reports it.
+    fn memory_mode(&self) -> String {
+        match self.memory_limit_bytes() {
+            None if self.max_memory_mb == 0 => "no memory limit".to_string(),
+            None => format!("memory limit {} MiB not enforced on this OS", self.max_memory_mb),
+            Some(_) => format!("RLIMIT_DATA {} MiB per browser process", self.max_memory_mb),
+        }
+    }
+
+    /// The `RLIMIT_DATA` a fetch sets on the browser, where it can be enforced (Linux).
+    fn memory_limit_bytes(&self) -> Option<u64> {
+        (cfg!(target_os = "linux") && self.max_memory_mb > 0).then(|| u64::from(self.max_memory_mb) << 20)
     }
 
     /// One headless fetch (`--headless=new --dump-dom`) with the flags of `chromium_args`,
@@ -424,7 +444,7 @@ impl HardenedBrowserSpec {
         args.push("--dump-dom".into());
         args.push(url.to_string());
 
-        let result = run_limited(&self.chromium_bin, &args, max_bytes, 64 * 1024, timeout);
+        let result = run_limited(&self.chromium_bin, &args, max_bytes, 64 * 1024, timeout, self.memory_limit_bytes());
         let _ = std::fs::remove_dir_all(dir);
         let run = result?;
 
@@ -679,20 +699,35 @@ fn read_tail(mut r: impl Read, limit: usize) -> Vec<u8> {
 /// Run `bin` in a process group of its own, keep at most `out_limit` bytes of its standard
 /// output and the last `err_limit` of its standard error, and kill the whole group when it is still
 /// running after `timeout` (and in any case once it has finished, for helpers left behind).
+/// `data_limit`: `RLIMIT_DATA` (soft and hard) for it and every process it starts (Linux).
 fn run_limited(
     bin: &Path,
     args: &[String],
     out_limit: usize,
     err_limit: usize,
     timeout: Duration,
+    data_limit: Option<u64>,
 ) -> Result<LimitedRun, SandboxError> {
-    let mut child = Command::new(bin)
-        .args(args)
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()?;
+        .process_group(0);
+    if let Some(bytes) = data_limit {
+        let lim = libc::rlimit { rlim_cur: bytes as libc::rlim_t, rlim_max: bytes as libc::rlim_t };
+        // SAFETY: the closure runs in the child between fork and exec and only calls
+        // setrlimit, which is async-signal-safe; `lim` is a plain copy.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setrlimit(libc::RLIMIT_DATA, &lim) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd.spawn()?;
     let pgid = child.id() as libc::pid_t;
     let kill_group = || {
         // SAFETY: kill(2) with a negative pid signals the process group the child leads.
@@ -733,17 +768,56 @@ pub struct AuditEntry {
 
 pub struct AuditLog {
     path: PathBuf,
+    max_bytes: u64,
+}
+
+/// The most bytes of an entry's `target` and `detail` kept in the audit log; a longer value
+/// keeps its first bytes (cut at a character boundary) and a note of its whole length.
+pub const MAX_AUDIT_FIELD: usize = 256;
+/// The audit log's default size limit (`AuditLog::with_max_bytes`): 16 MiB.
+pub const DEFAULT_AUDIT_MAX_BYTES: u64 = 16 << 20;
+
+/// `value` for the audit log: whole when it has at most `MAX_AUDIT_FIELD` bytes, else its
+/// first bytes and how long it was.
+pub fn audit_field(value: &str) -> String {
+    if value.len() <= MAX_AUDIT_FIELD {
+        return value.to_string();
+    }
+    let mut cut = value.to_string();
+    truncate_at_char_boundary(&mut cut, MAX_AUDIT_FIELD);
+    format!("{cut}... [cut: {} bytes in all]", value.len())
 }
 
 impl AuditLog {
+    /// An audit log at `path` of at most `DEFAULT_AUDIT_MAX_BYTES`.
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
             path: path.as_ref().to_path_buf(),
+            max_bytes: DEFAULT_AUDIT_MAX_BYTES,
         }
     }
 
+    /// The same log with its size limit: an entry that would take the file past `max_bytes`
+    /// first moves the file to `<path>.1` (replacing an older one) and starts a new file, so
+    /// the log takes at most about twice `max_bytes` on disk.
+    pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    fn open(&self) -> std::io::Result<std::fs::File> {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&self.path)
+    }
+
     /// Append one entry. The file is created readable by its owner only, and a symbolic
-    /// link at its path is refused rather than followed.
+    /// link at its path is refused rather than followed. `target` and `detail` are kept to
+    /// `MAX_AUDIT_FIELD` bytes each (`audit_field`), so one entry is at most a few KiB, and the
+    /// file is rotated at the size limit (`with_max_bytes`).
     pub fn record(
         &self,
         session_id: u64,
@@ -759,18 +833,23 @@ impl AuditLog {
         let entry = AuditEntry {
             timestamp_ms: ts,
             session_id,
-            tool: tool.to_string(),
-            target: target.to_string(),
+            tool: audit_field(tool),
+            target: audit_field(target),
             allowed,
-            detail: detail.to_string(),
+            detail: audit_field(detail),
         };
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&self.path)?;
-        writeln!(f, "{}", serde_json::to_string(&entry).unwrap())?;
+        let mut line = serde_json::to_string(&entry).unwrap();
+        line.push('\n');
+        let mut f = self.open()?;
+        let size = f.metadata()?.len();
+        if size > 0 && size + line.len() as u64 > self.max_bytes {
+            // The full file becomes `.1`; the link check holds for the new file too.
+            let mut old = self.path.clone().into_os_string();
+            old.push(".1");
+            std::fs::rename(&self.path, &old)?;
+            f = self.open()?;
+        }
+        f.write_all(line.as_bytes())?;
         Ok(())
     }
 }
@@ -1127,6 +1206,24 @@ mod tests {
     }
 
     #[test]
+    fn the_memory_limit_is_set_where_it_holds_and_reported() {
+        // `ulimit -d` prints the data limit in KiB, or "unlimited".
+        let bin = fake_browser("ulimit", "ulimit -d");
+        let mut s = fetch_spec(bin.clone(), "ulimit");
+        s.max_memory_mb = 64;
+        let out = s.fetch_ephemeral_dom("https://docs.rs/", 100).unwrap();
+        if cfg!(target_os = "linux") {
+            assert_eq!(out.trim(), "65536");
+            assert!(s.sandbox_mode().contains("RLIMIT_DATA 64 MiB per browser process"), "{}", s.sandbox_mode());
+        } else {
+            assert!(s.sandbox_mode().contains("memory limit 64 MiB not enforced on this OS"), "{}", s.sandbox_mode());
+        }
+        s.max_memory_mb = 0;
+        assert!(s.sandbox_mode().contains("no memory limit"));
+        std::fs::remove_file(bin).unwrap();
+    }
+
+    #[test]
     fn truncation_keeps_whole_characters() {
         let mut s = "aé€😀".to_string(); // 1 + 2 + 3 + 4 bytes
         truncate_at_char_boundary(&mut s, 5);
@@ -1154,6 +1251,36 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(AuditLog::new(&link).record(3, "t", "z", true, "d").is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn audit_entries_are_bounded_and_the_log_rotates() {
+        let dir = std::env::temp_dir().join(format!("airt-sandbox-test-{}-audit-cap", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+        // A 4 MiB URL adds a few hundred bytes, cut at a character boundary, its length noted.
+        let huge = format!("https://{}é{}", "a".repeat(MAX_AUDIT_FIELD - 9), "b".repeat(4 << 20));
+        let log = AuditLog::new(&path).with_max_bytes(4096);
+        log.record(1, "browser_navigate", &huge, false, &huge).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.len() < 2 * MAX_AUDIT_FIELD + 400, "{} bytes", text.len());
+        let e: AuditEntry = serde_json::from_str(text.trim_end()).unwrap();
+        assert!(e.target.starts_with("https://aaaa") && !e.target.contains('é'), "{}", e.target);
+        assert!(e.target.ends_with(&format!("... [cut: {} bytes in all]", huge.len())), "{}", e.target);
+        assert_eq!(audit_field("short"), "short");
+        // Past 4096 bytes the file moves to .1 and a new one starts: never more than two files
+        // of at most 4096 bytes each.
+        for i in 0..200 {
+            log.record(i, "browser_navigate", &huge, false, "refused").unwrap();
+            assert!(std::fs::metadata(&path).unwrap().len() <= 4096);
+        }
+        let old = dir.join("audit.jsonl.1");
+        assert!(std::fs::metadata(&old).unwrap().len() <= 4096);
+        let last: Vec<AuditEntry> = std::fs::read_to_string(&path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(last.last().unwrap().session_id, 199);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

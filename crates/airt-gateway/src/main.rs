@@ -91,7 +91,8 @@ fn main() {
         idle_timeout: Duration::from_secs(15),
         write_timeout: Duration::from_secs(30),
         daemon_timeout: Duration::from_secs(600),
-        default_max_tokens: env_number("AIRT_GATEWAY_MAX_TOKENS", 1024u32).max(1),
+        max_chat: Duration::from_secs(env_number("AIRT_GATEWAY_MAX_CHAT_SECONDS", 600u64).max(1)),
+        max_tokens: env_number("AIRT_GATEWAY_MAX_TOKENS", 1024u32).max(1),
         limits: keys::Limits {
             concurrency: env_number("AIRT_GATEWAY_KEY_CONCURRENCY", 2usize).max(1),
             rpm: env_number("AIRT_GATEWAY_KEY_RPM", 60u32),

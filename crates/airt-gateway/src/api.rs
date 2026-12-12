@@ -137,8 +137,11 @@ fn whole(obj: &Map<String, Value>, k: &str, min: u64) -> Result<Option<u64>, Api
 
 /// A `POST /v1/chat/completions` body as the daemon's request. `model` must be a string (any
 /// name: the loaded model answers). Missing sampling fields: greedy decoding (temperature 0),
-/// top_p 1, and `default_max_tokens` tokens at most. Unknown fields are ignored.
-pub fn parse_chat(body: &[u8], default_max_tokens: u32) -> Result<ChatCall, ApiError> {
+/// top_p 1, and `max_tokens_cap` tokens at most. `max_tokens_cap` (`AIRT_GATEWAY_MAX_TOKENS`)
+/// is also the cap: a request asking for more is clamped to it, without an error (OpenAI-style
+/// clients often ask for a large number and take what comes; `finish_reason` then says
+/// `length`). Unknown fields are ignored.
+pub fn parse_chat(body: &[u8], max_tokens_cap: u32) -> Result<ChatCall, ApiError> {
     let v: Value = serde_json::from_slice(body).map_err(|e| ApiError::new(400, "invalid_request_error", None, format!("the body is not valid JSON: {e}")))?;
     let obj = v.as_object().ok_or_else(|| ApiError::new(400, "invalid_request_error", None, "the body must be a JSON object"))?;
     if !obj.get("model").is_some_and(Value::is_string) {
@@ -150,7 +153,7 @@ pub fn parse_chat(body: &[u8], default_max_tokens: u32) -> Result<ChatCall, ApiE
         Some(n) => Some(n),
         None => whole(obj, "max_tokens", 1)?,
     };
-    let max_tokens = max_tokens.map_or(default_max_tokens, |n| n.min(u64::from(u32::MAX)) as u32);
+    let max_tokens = max_tokens.map_or(max_tokens_cap, |n| n.min(u64::from(max_tokens_cap)) as u32);
     let seed = match obj.get("seed").filter(|v| !v.is_null()) {
         None => 0,
         Some(v) => v.as_i64().map(|s| s as u64).or_else(|| v.as_u64()).ok_or_else(|| ApiError::invalid("seed", "seed must be a whole number"))?,
@@ -390,6 +393,15 @@ mod tests {
         match call.request {
             Request::ChatMessages { max_tokens, temperature, top_p, stop, .. } => assert_eq!((max_tokens, temperature, top_p, stop), (1024, 0.0, 1.0, vec!["a".to_string(), "b".to_string()])),
             other => panic!("{other:?}"),
+        }
+        // AIRT_GATEWAY_MAX_TOKENS is a cap too: more is clamped to it, less is kept.
+        for (asked, got) in [(json!(5000), 1024), (json!(u64::MAX), 1024), (json!(1024), 1024), (json!(3), 3)] {
+            for field in ["max_tokens", "max_completion_tokens"] {
+                match parse(json!({"model": "m", "messages": [{"role": "user", "content": "Hi"}], field: asked})).unwrap().request {
+                    Request::ChatMessages { max_tokens, .. } => assert_eq!(max_tokens, got, "{field}: {asked}"),
+                    other => panic!("{other:?}"),
+                }
+            }
         }
     }
 

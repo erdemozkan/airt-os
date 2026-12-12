@@ -112,6 +112,9 @@ pub struct Turn<'a> {
     pub text: &'a str,
 }
 
+/// The error of a prompt pass stopped because its client left (`Llm::extend_until`).
+pub const PROMPT_CANCELLED: &str = "cancelled: the client left during the prompt";
+
 /// A `chat_messages` request's messages as a system prompt and turns: at most one system
 /// message, and only first; then user and assistant messages, the last one the user's.
 pub fn conversation(messages: &[airt_protocol::ChatMessage]) -> Result<(Option<&str>, Vec<Turn<'_>>), String> {
@@ -546,6 +549,13 @@ impl Llm {
     /// `want_logits` the scores for the token after the last one are left in
     /// `self.logits()` (so the block holding that last token is always computed).
     pub fn extend(&mut self, kv: &mut PagedKvPool, chain: &mut Chain, new: &[TokenId], want_logits: bool) -> Result<Grow, String> {
+        self.extend_until(kv, chain, new, want_logits, &mut || false)
+    }
+
+    /// `extend`, asking `cancelled` before each batch of the pass (one block's tokens at most):
+    /// true stops it with `PROMPT_CANCELLED`. The chain is then consistent up to the tokens
+    /// computed so far. The batches are the same as `extend`'s, so the numbers are too.
+    pub fn extend_until(&mut self, kv: &mut PagedKvPool, chain: &mut Chain, new: &[TokenId], want_logits: bool, cancelled: &mut dyn FnMut() -> bool) -> Result<Grow, String> {
         let tpb = kv.config().tokens_per_block;
         let (n_ctx, n_vocab) = (self.model.cfg.n_ctx, self.model.cfg.n_vocab);
         if let Some(bad) = new.iter().find(|t| **t as usize >= n_vocab) {
@@ -555,11 +565,14 @@ impl Llm {
         let mut tail_is_ours = false;
         let mut i = 0;
         while i < new.len() {
+            if cancelled() {
+                return Err(PROMPT_CANCELLED.to_string());
+            }
             let pos = chain.tokens.len();
             if pos >= n_ctx {
                 return Err(format!("the session is full ({n_ctx} tokens, the model's context length)"));
             }
-            if pos % tpb == 0 {
+            if pos.is_multiple_of(tpb) {
                 let left = new.len() - i;
                 if left >= tpb && !(want_logits && left == tpb) {
                     let hash = PagedKvPool::hash_prefix(chain.rolling_hash, &new[i..i + tpb]);
@@ -596,7 +609,7 @@ impl Llm {
             i += run;
 
             let n = chain.tokens.len();
-            if n % tpb == 0 {
+            if n.is_multiple_of(tpb) {
                 let hash = PagedKvPool::hash_prefix(chain.rolling_hash, &chain.tokens[n - tpb..]);
                 chain.rolling_hash = hash;
                 if !kv.has_prefix(hash) {
@@ -643,6 +656,7 @@ impl Llm {
     /// current), appending them to it. `on_text` gets each piece of text as it is ready and
     /// returns whether anyone still wants more: false ends generation ("cancelled").
     /// Returns the tokens, the text, and why it stopped.
+    #[allow(clippy::too_many_arguments)]
     pub fn generate(
         &mut self,
         kv: &mut PagedKvPool,

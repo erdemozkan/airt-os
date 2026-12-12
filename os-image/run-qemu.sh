@@ -114,6 +114,9 @@ else
   # The boot image is read-only to the guest, so the file never changes.
   ARGS+=(-drive "if=none,id=boot,format=raw,readonly=on,file=$IMG" -device virtio-blk-pci,drive=boot,bootindex=0)
 fi
+# Random numbers from the Mac: without them the guest's random pool may take seconds to
+# fill after a UEFI boot (the gateway's TLS key load waits for it).
+ARGS+=(-object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0)
 [ -z "$MODELS" ] || ARGS+=(-drive "if=none,id=models,format=raw,readonly=on,file=$MODELS" -device virtio-blk-pci,drive=models)
 [ -z "$DATA" ] || ARGS+=(-drive "if=none,id=data,format=raw,file=$DATA" -device virtio-blk-pci,drive=data)
 if [ "$NET" = 1 ]; then

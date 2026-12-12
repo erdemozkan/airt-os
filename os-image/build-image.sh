@@ -228,6 +228,8 @@ for mdir in "$WORK_DIR"/stock_initrd/lib/modules/*; do
   # from the modloop in the same pinned ISO (every module of this kernel, in a
   # squashfs that os-image/squashfs-extract.py reads), with its modules.dep and
   # what each module depends on. Ones built into this kernel are skipped.
+  # virtio-rng: the host's random numbers (QEMU's virtio-rng-pci, libkrun's
+  # virtio-rng), so the kernel's random pool is ready early in boot.
   ML_DIR="$WORK_DIR/modloop"
   python3 -I os-image/squashfs-extract.py "$WORK_DIR/alpine/boot/modloop-virt" "$ML_DIR" \
     "modules/$kver/modules.dep" "modules/$kver/modules.alias" "modules/$kver/modules.softdep" \
@@ -235,7 +237,7 @@ for mdir in "$WORK_DIR"/stock_initrd/lib/modules/*; do
   cp "$ML_DIR/modules/$kver"/modules.* "$WORK_DIR/initramfs/lib/modules/$kver/"
   ko_files=""
   for mod in virtio_blk virtio_scsi sd_mod nvme ahci ext4 crc32c_generic crc32c-intel \
-             virtio_net e1000 e1000e af_packet; do
+             virtio_net e1000 e1000e af_packet virtio-rng; do
     dep_line="$(grep -E "(^|/)${mod}\.ko(\.[a-z]+)?:" "$ML_DIR/modules/$kver/modules.dep" || true)"
     [ -n "$dep_line" ] || continue
     for f in ${dep_line%%:*} ${dep_line#*:}; do ko_files="$ko_files modules/$kver/$f"; done

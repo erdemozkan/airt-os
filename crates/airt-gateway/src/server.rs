@@ -19,6 +19,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const MODEL_NAME_FOR: Duration = Duration::from_secs(60);
 /// How long a health check or a `stats` waits for the daemon.
 const DAEMON_QUICK: Duration = Duration::from_secs(3);
+/// How long a health check's answer serves for: at most one daemon connection per this time,
+/// however many clients ask.
+const HEALTH_FOR: Duration = Duration::from_secs(1);
+/// While a chat waits for the daemon's next frame, how often it checks whether its client
+/// has gone and whether its time is up.
+const WATCH_EVERY: Duration = Duration::from_millis(250);
 
 pub struct Config {
     /// The daemon's socket; None: `airt_protocol::socket_path()` at each request.
@@ -36,8 +42,11 @@ pub struct Config {
     pub write_timeout: Duration,
     /// For each frame from the daemon (a chat waits its turn behind the others).
     pub daemon_timeout: Duration,
-    /// `AIRT_GATEWAY_MAX_TOKENS`: a reply's length when the request gives none.
-    pub default_max_tokens: u32,
+    /// `AIRT_GATEWAY_MAX_CHAT_SECONDS`: for a whole chat, from the request to the last frame.
+    pub max_chat: Duration,
+    /// `AIRT_GATEWAY_MAX_TOKENS`: a reply's length when the request gives none, and the most
+    /// it may ask for (more is clamped).
+    pub max_tokens: u32,
     pub limits: keys::Limits,
     /// HTTPS with this certificate and key (`AIRT_GATEWAY_TLS_CERT`, `AIRT_GATEWAY_TLS_KEY`);
     /// None: plain HTTP.
@@ -59,6 +68,8 @@ pub struct Gateway {
     limiter: Arc<Limiter>,
     /// The loaded model's name and when it was asked for.
     model: Mutex<Option<(String, Instant)>>,
+    /// The last health check: whether the daemon answered, and when.
+    health: Mutex<Option<(bool, Instant)>>,
 }
 
 /// What one request did, for its log line.
@@ -156,7 +167,7 @@ impl Gateway {
             Auth::Open => 1,
         };
         let limiter = Limiter::new(keys, cfg.limits);
-        Arc::new(Self { cfg, auth, limiter, model: Mutex::new(None) })
+        Arc::new(Self { cfg, auth, limiter, model: Mutex::new(None), health: Mutex::new(None) })
     }
 
     /// A connection to the daemon, its reads waiting at most `wait`.
@@ -397,7 +408,7 @@ impl Gateway {
         };
         // The body is read: the connection may go on whatever the answer.
         let keep = head.keep_alive;
-        let call = match api::parse_chat(&body, self.cfg.default_max_tokens) {
+        let call = match api::parse_chat(&body, self.cfg.max_tokens) {
             Ok(c) => c,
             Err(e) => return send_error(conn, e, keep, ex),
         };
@@ -408,11 +419,48 @@ impl Gateway {
         self.chat(conn, head, call, keep, ex)
     }
 
+    /// `/health`, for anyone: only whether the daemon answers (no version, no error text).
+    /// The answer is kept for `HEALTH_FOR`, so many checks open at most one daemon connection
+    /// a second; checks that come while one is asking wait for its answer.
     fn health(&self) -> Answer {
-        match self.ask(&Request::Ping, DAEMON_QUICK) {
-            Ok(Response::Pong { version }) => Answer::json(200, json!({"status": "ok", "airtd": version})),
-            Ok(_) => Answer::json(503, json!({"status": "unavailable", "error": "the daemon answered ping with something else"})),
-            Err(e) => Answer::json(503, json!({"status": "unavailable", "error": e.message})),
+        let mut last = self.health.lock().unwrap_or_else(PoisonError::into_inner);
+        let up = match *last {
+            Some((up, at)) if at.elapsed() < HEALTH_FOR => up,
+            _ => {
+                let up = matches!(self.ask(&Request::Ping, DAEMON_QUICK), Ok(Response::Pong { .. }));
+                *last = Some((up, Instant::now()));
+                up
+            }
+        };
+        if up {
+            Answer::json(200, json!({"status": "ok"}))
+        } else {
+            Answer::json(503, json!({"status": "unavailable"}))
+        }
+    }
+
+    /// Wait for the daemon's next frame to start, checking every `WATCH_EVERY` whether the
+    /// client has gone (Err(true)) or the chat's time is up: `frame_by` for this frame,
+    /// `chat_by` for the whole chat (Err(false)). Ok: a frame's bytes are there.
+    fn await_frame(conn: &mut Conn, daemon: &UnixStream, frame_by: Instant, chat_by: Instant) -> Result<(), bool> {
+        use std::os::unix::io::AsRawFd;
+        loop {
+            let now = Instant::now();
+            let by = frame_by.min(chat_by);
+            if now >= by {
+                return Err(false);
+            }
+            let wait = (by - now).min(WATCH_EVERY);
+            let mut p = libc::pollfd { fd: daemon.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd, for the call's duration.
+            let n = unsafe { libc::poll(&mut p, 1, wait.as_millis().max(1) as libc::c_int) };
+            if n > 0 {
+                // Readable, closed or failed: the read that follows tells which.
+                return Ok(());
+            }
+            if conn.client_gone() {
+                return Err(true);
+            }
         }
     }
 
@@ -431,6 +479,7 @@ impl Gateway {
         let id = completion_id();
         let reply = Reply { id: &id, created: unix_now(), model: &model };
         let mut frames = BufReader::new(&daemon);
+        let chat_by = Instant::now() + self.cfg.max_chat;
         // Streaming: the response head goes with the first frame, so an error before any text
         // still gets its own status.
         let chunked = head.minor == 1;
@@ -451,6 +500,33 @@ impl Gateway {
             conn.write_all(&out).is_ok()
         };
         loop {
+            // Between frames (in the prompt, or waiting behind other chats) the client and the
+            // time are watched too, not only when a token comes.
+            if frames.buffer().is_empty() {
+                if let Err(gone) = Self::await_frame(conn, &daemon, Instant::now() + self.cfg.daemon_timeout, chat_by) {
+                    let _ = daemon.shutdown(Shutdown::Both);
+                    if gone {
+                        ex.stop = Some("client_gone".into());
+                        if ex.status == 0 {
+                            ex.status = 499;
+                        }
+                        return false;
+                    }
+                    let message = if Instant::now() >= chat_by {
+                        format!("the chat took longer than {} s (AIRT_GATEWAY_MAX_CHAT_SECONDS)", self.cfg.max_chat.as_secs())
+                    } else {
+                        "the daemon sent nothing for too long".to_string()
+                    };
+                    ex.stop = Some("timeout".into());
+                    let e = ApiError::new(504, "server_error", Some("timeout"), message);
+                    if !started {
+                        return send_error(conn, e, false, ex);
+                    }
+                    let body = json!({"error": {"message": e.message, "type": e.kind, "param": null, "code": e.code}});
+                    let _ = event(conn, &mut started, Some(body), ex) && finish_stream(conn, chunked);
+                    return false;
+                }
+            }
             let frame = read_message::<_, Response>(&mut frames);
             match frame {
                 Ok(Response::Token { text }) => {
@@ -602,6 +678,21 @@ mod tests {
                 })],
                 Request::ChatMessages { messages, .. } => match messages.last().map(|m| m.content.as_str()) {
                     Some("fail") => vec![Response::Error { message: "the JSON schema does not parse: x".into() }],
+                    // A long prompt: nothing for up to 5 s, unless the gateway hangs up first.
+                    Some("quiet") => {
+                        use std::os::unix::io::AsRawFd;
+                        for _ in 0..250 {
+                            let mut b = [0u8; 1];
+                            // SAFETY: `b` is valid for one byte; the peek takes nothing.
+                            let n = unsafe { libc::recv(out.as_raw_fd(), b.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+                            if n == 0 {
+                                cut.fetch_add(1, Ordering::SeqCst);
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        vec![done("late", 1)]
+                    }
                     Some("slow") => {
                         for _ in 0..200 {
                             if write_message(&mut out, &Response::Token { text: "x".into() }).is_err() {
@@ -633,7 +724,11 @@ mod tests {
     }
 
     fn start_tls(socket: PathBuf, auth: Auth, limits: keys::Limits, max_connections: usize, tls: Option<Arc<rustls::ServerConfig>>) -> std::net::SocketAddr {
-        let cfg = Config {
+        start_with(socket, auth, limits, max_connections, tls, |_| {})
+    }
+
+    fn start_with(socket: PathBuf, auth: Auth, limits: keys::Limits, max_connections: usize, tls: Option<Arc<rustls::ServerConfig>>, edit: impl FnOnce(&mut Config)) -> std::net::SocketAddr {
+        let mut cfg = Config {
             socket: Some(socket),
             max_connections,
             max_body: 4096,
@@ -642,11 +737,13 @@ mod tests {
             idle_timeout: Duration::from_secs(2),
             write_timeout: Duration::from_secs(5),
             daemon_timeout: Duration::from_secs(10),
-            default_max_tokens: 64,
+            max_chat: Duration::from_secs(10),
+            max_tokens: 64,
             limits,
             tls,
             handshake_timeout: Duration::from_secs(1),
         };
+        edit(&mut cfg);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let gw = Gateway::new(cfg, auth);
@@ -971,11 +1068,67 @@ mod tests {
     }
 
     #[test]
+    fn a_client_that_leaves_during_the_prompt_ends_it() {
+        let fake = fake_daemon("leaveprompt");
+        let addr = start(fake.path.clone(), keyed(), limits(2, 0, 4), 8);
+        for stream in ["", r#","stream":true"#] {
+            let before = fake.cut.load(Ordering::SeqCst);
+            let mut c = Client::new(addr);
+            c.send(&request("POST", "/v1/chat/completions", Some(KEY), &chat_body("quiet", stream), ""));
+            std::thread::sleep(Duration::from_millis(200));
+            drop(c);
+            let t = Instant::now();
+            while fake.cut.load(Ordering::SeqCst) == before {
+                assert!(t.elapsed() < Duration::from_secs(2), "the daemon was not told");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
+    fn a_chat_has_a_time_limit_in_all() {
+        let fake = fake_daemon("chattime");
+        let addr = start_with(fake.path.clone(), keyed(), limits(2, 0, 4), 8, None, |c| c.max_chat = Duration::from_secs(1));
+        let t = Instant::now();
+        let r = once(addr, &request("POST", "/v1/chat/completions", Some(KEY), &chat_body("quiet", ""), ""));
+        assert_eq!((r.status, r.json()["error"]["code"].as_str()), (504, Some("timeout")));
+        assert!(r.json()["error"]["message"].as_str().unwrap().contains("AIRT_GATEWAY_MAX_CHAT_SECONDS"));
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        // Tokens that keep coming do not stretch it: "slow" streams for 4 s.
+        let t = Instant::now();
+        let r = once(addr, &request("POST", "/v1/chat/completions", Some(KEY), &chat_body("slow", r#","stream":true"#), ""));
+        assert_eq!(r.status, 200);
+        assert!(r.events().iter().any(|e| e.contains("AIRT_GATEWAY_MAX_CHAT_SECONDS")), "{:?}", r.events());
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn health_shows_only_a_status_and_asks_the_daemon_at_most_once_a_second() {
+        let fake = fake_daemon("health");
+        let addr = start(fake.path.clone(), keyed(), limits(2, 0, 4), 64);
+        let pings = || fake.seen.lock().unwrap().iter().filter(|r| matches!(r, Request::Ping)).count();
+        let t = Instant::now();
+        let mut c = Client::new(addr);
+        for _ in 0..50 {
+            c.send(&request("GET", "/health", None, "", ""));
+            let r = c.response();
+            assert_eq!(r.status, 200);
+            assert_eq!(r.json(), serde_json::json!({"status": "ok"}));
+        }
+        let secs = t.elapsed().as_secs() as usize;
+        assert!(pings() <= secs + 1, "{} pings in {secs} s", pings());
+        std::thread::sleep(HEALTH_FOR);
+        assert_eq!(once(addr, &request("GET", "/health", None, "", "")).status, 200);
+        assert_eq!(pings(), secs + 2);
+    }
+
+    #[test]
     fn without_the_daemon_health_is_503_and_chats_too() {
         let missing = std::env::temp_dir().join(format!("airt-gw-none-{}/d.sock", std::process::id()));
         let addr = start(missing, keyed(), limits(2, 0, 4), 8);
         let r = once(addr, &request("GET", "/health", None, "", ""));
-        assert_eq!((r.status, r.json()["status"].as_str()), (503, Some("unavailable")));
+        assert_eq!(r.json(), serde_json::json!({"status": "unavailable"}));
+        assert_eq!(r.status, 503);
         let r = once(addr, &request("POST", "/v1/chat/completions", Some(KEY), &chat_body("Hi", ""), ""));
         assert_eq!((r.status, r.json()["error"]["code"].as_str()), (503, Some("daemon_unavailable")));
     }

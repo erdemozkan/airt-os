@@ -51,7 +51,7 @@ outputs are an artifact, `airt-kernel-arm64` and `airt-kernel-x86_64`, kept
 |---|---|
 | `vmlinuz-airt` | arm64: EFI zboot image. x86_64: bzImage. For QEMU, UTM, PCs and the image's UEFI boot. |
 | `Image-airt` | arm64 only: the raw Image, for libkrun (`krun_set_kernel`). |
-| `modules-airt-<arch>.tar.gz` | `lib/modules/<release>/`: the modules (stripped, signed, gzip), `modules.dep`, `modules.builtin` and the rest of depmod's files. |
+| `modules-airt-<arch>.tar.gz` | `lib/modules/<release>/`: the modules (stripped, signed, uncompressed), `modules.dep`, `modules.builtin` and the rest of depmod's files. |
 | `modules.builtin`, `modules.builtin.modinfo` | What is built in. busybox `modprobe` treats these as already loaded. |
 | `config-airt-<arch>` | The final `.config`. |
 | `diffconfig-airt-<arch>.txt` | `scripts/diffconfig` from Alpine's config to ours. Keep the latest one in the repo next to the fragments. |

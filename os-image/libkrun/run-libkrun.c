@@ -9,6 +9,11 @@
  *                         0 = raw Image). Without -k: libkrunfw's own kernel.
  *   -i INITRAMFS          initramfs (with -k only)
  *   -c CMDLINE            kernel command line (with -k only)
+ *   -K                    with -k: append " airt.kaslr_seed=<16 hex digits>"
+ *                         to the command line, a fresh random seed for this
+ *                         boot (for the AIRT kernel's KASLR, which finds no
+ *                         other seed under libkrun on macOS; the kernel
+ *                         overwrites it with zeros). Never printed.
  *   -r DIR                DIR as the root file system (virtio-fs)
  *   -x PATH               with -r: run PATH under libkrun's own init
  *   -n                    with -r: no libkrun init in the root (the root's
@@ -26,6 +31,7 @@
  *   -D FILE               write libkrunfw's kernel (raw Image) to FILE, exit
  *   -v LEVEL              libkrun log level 0-5 (default 1)
  */
+#define __STDC_WANT_LIB_EXT1__ 1 /* memset_s */
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -75,15 +81,17 @@ int main(int argc, char **argv) {
     const char *kernel = NULL, *initramfs = NULL, *cmdline = NULL, *root = NULL;
     const char *exec_path = NULL, *logfile = NULL, *net_stream = NULL;
     int format = 2, no_init = 0, serial = 0, mem = 2048, cpus = 4, loglevel = 1;
+    int kaslr_seed = 0;
     const char *disks[MAX_LIST]; int ndisks = 0;
     const char *ports[MAX_LIST + 1]; int nports = 0;
     int opt;
-    while ((opt = getopt(argc, argv, "k:f:i:c:r:x:nd:m:p:P:S:l:sD:v:")) != -1) {
+    while ((opt = getopt(argc, argv, "k:f:i:c:Kr:x:nd:m:p:P:S:l:sD:v:")) != -1) {
         switch (opt) {
         case 'k': kernel = optarg; break;
         case 'f': format = atoi(optarg); break;
         case 'i': initramfs = optarg; break;
         case 'c': cmdline = optarg; break;
+        case 'K': kaslr_seed = 1; break;
         case 'r': root = optarg; break;
         case 'x': exec_path = optarg; break;
         case 'n': no_init = 1; break;
@@ -102,6 +110,7 @@ int main(int argc, char **argv) {
     ports[nports] = NULL;
     if (!kernel && !root) { fprintf(stderr, "run-libkrun: need -k KERNEL or -r DIR\n"); return 2; }
     if (cpus < 1 || cpus > 255 || mem < 128) { fprintf(stderr, "run-libkrun: bad -m or -p\n"); return 2; }
+    if (kaslr_seed && !kernel) { fprintf(stderr, "run-libkrun: -K needs -k\n"); return 2; }
 
     check(krun_set_log_level((uint32_t)loglevel), "krun_set_log_level");
     int32_t ctx = krun_create_ctx();
@@ -112,8 +121,29 @@ int main(int argc, char **argv) {
         if (no_init) check(krun_disable_implicit_init((uint32_t)ctx), "krun_disable_implicit_init");
         check(krun_set_root((uint32_t)ctx, root), "krun_set_root");
     }
-    if (kernel)
+    if (kernel) {
+        char *full = NULL;
+        size_t full_len = 0;
+        if (kaslr_seed) {
+            /* A seed of 0 means "no seed" to the kernel: draw again. */
+            uint64_t seed = 0;
+            while (seed == 0) arc4random_buf(&seed, sizeof seed);
+            full_len = (cmdline ? strlen(cmdline) : 0) + sizeof " airt.kaslr_seed=" + 16;
+            full = malloc(full_len);
+            if (!full) { fprintf(stderr, "run-libkrun: out of memory\n"); return 2; }
+            snprintf(full, full_len, "%s%sairt.kaslr_seed=%016llx", cmdline ? cmdline : "",
+                     cmdline && *cmdline ? " " : "", (unsigned long long)seed);
+            seed = 0;
+            cmdline = full;
+        }
         check(krun_set_kernel((uint32_t)ctx, kernel, (uint32_t)format, initramfs, cmdline), "krun_set_kernel");
+        if (full) {
+            /* libkrun has its own copy now. */
+            memset_s(full, full_len, 0, full_len);
+            free(full);
+            cmdline = NULL;
+        }
+    }
     if (exec_path) {
         const char *const args[] = { NULL };
         const char *const env[] = { "PATH=/usr/bin:/bin:/sbin", NULL };

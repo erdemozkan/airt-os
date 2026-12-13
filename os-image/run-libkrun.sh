@@ -12,7 +12,10 @@
 #                        root (that kernel cannot load an initramfs). airt: our
 #                        own kernel (os-image/kernel) as a raw Image with the
 #                        image's initramfs; the image must be an airt one
-#                        (AIRT_KERNEL=airt build-image.sh, *-airtk.img)
+#                        (AIRT_KERNEL=airt build-image.sh, *-airtk.img).
+#                        The launcher adds a fresh random KASLR seed to its
+#                        command line (airt.kaslr_seed=, which that kernel
+#                        reads and overwrites with zeros)
 #   --airt-kernel FILE   with --kernel airt: the raw arm64 Image (Image-airt
 #                        from the same kernel build as the image; default
 #                        $AIRT_KERNEL_IMAGE). Without either, the image's own
@@ -43,7 +46,7 @@
 # same one run-qemu.sh --net uses), its port forward on 127.0.0.1 only.
 set -euo pipefail
 
-usage() { sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 KERNEL=alpine; MODELS=""; DATA=""; PORT=""; MEM=2048; CPUS=4
 APPEND=""; LOG=""; PIDFILE=""; IMG=""; AIRT_IMAGE="${AIRT_KERNEL_IMAGE:-}"
@@ -140,7 +143,9 @@ elif [ "$KERNEL" = airt ]; then
   else
     ARGS+=(-s -k "$WORK/vmlinuz" -f 2)
   fi
-  ARGS+=(-i "$WORK/initramfs.cpio.gz" -c "console=ttyAMA0 quiet $APPEND")
+  # -K: the launcher appends airt.kaslr_seed=<random> to the command line
+  # (libkrun gives the guest no other KASLR seed); never on its argv.
+  ARGS+=(-i "$WORK/initramfs.cpio.gz" -c "console=ttyAMA0 quiet $APPEND" -K)
 else
   # libkrunfw's kernel as a raw Image (what libkrun itself would load), so
   # the command line is ours; the initramfs, fresh for each boot, as the root.

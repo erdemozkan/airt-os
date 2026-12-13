@@ -5,6 +5,7 @@ Alpine's `linux-virt` config, so every machine that boots Alpine's kernel
 today should boot this one, and changes only what `airt.config` lists: the
 virtio drivers every AIRT boot needs are built in, virtio-fs can use DAX,
 KASLR is on, and sound, KVM, debug info and some unused file systems are off.
+On top of the source, a few small patches of our own (`patches/`).
 The plan and the reasons are in `docs/kernel-plan.md`.
 
 ## Files
@@ -15,7 +16,8 @@ The plan and the reasons are in `docs/kernel-plan.md`.
 | `base/config-alpine-6.12.13-virt-aarch64`, `base/config-alpine-6.12.13-virt-x86_64` | Alpine's configs, unchanged: `boot/config-6.12.13-0-virt` from `alpine-virt-3.21.3-aarch64.iso` and `alpine-virt-3.21.3-x86_64.iso` (the ISOs `build-image.sh` pins). |
 | `airt.config` | Our changes, for both architectures. Each group is commented. |
 | `airt-arm64.config`, `airt-x86_64.config` | Per-architecture lines (boot format options the outputs depend on). |
-| `build-kernel.sh` | Fetches, checks, configures and builds. |
+| `patches/*.patch` | Our changes to the kernel source (see below). |
+| `build-kernel.sh` | Fetches, checks, patches, configures and builds. |
 
 ## Building
 
@@ -23,7 +25,7 @@ On Linux (the build needs about 5 GB and a case-sensitive file system):
 
 ```sh
 sudo apt-get install build-essential bc bison flex libssl-dev libelf-dev \
-  dwarves cpio kmod python3 rsync openssl perl xz-utils curl
+  dwarves cpio kmod python3 rsync openssl perl xz-utils curl patch
 os-image/kernel/build-kernel.sh --arch arm64 --out /tmp/airt-kernel-out --jobs "$(nproc)"
 ```
 
@@ -35,6 +37,21 @@ review a change to `airt.config`.
 The script stops with an error if the tarball's SHA-256 is not the one in
 `VERSION`, or if any line of the fragments did not end up in the final config
 with the asked value (`config-check.txt` lists each line).
+
+## Patches
+
+`build-kernel.sh` applies every `patches/*.patch` in name order right after
+unpacking, with `patch -p1 --forward --fuzz=0`: a hunk that does not apply
+exactly stops the build. A patch whose files are all under `arch/arm64/` is
+applied for arm64 only (all under `arch/x86/`: x86_64 only); any other patch
+for both. `build-info.txt` lists each patch, its SHA-256 and whether it was
+applied, and the applied patches are copied to the outputs as they are.
+Patches are git-style diffs (`a/` and `b/` paths) against the exact version
+in `VERSION`; moving to a newer 6.12.y means checking that each still applies.
+
+| Patch | What it does |
+|---|---|
+| `0001-arm64-kaslr-seed-from-cmdline.patch` | arm64 only. libkrun on macOS gives the guest no `/chosen/kaslr-seed` and Apple's CPUs have no `RNDR`, so KASLR found no seed there ("KASLR disabled due to lack of seed"). When neither gives one, the kernel's early boot code reads `airt.kaslr_seed=` followed by exactly 16 hex digits from the command line, then overwrites those digits with `0` in the device tree before the kernel copies the command line, so `/proc/cmdline` and the boot log show only zeros. A malformed value or 0 is no seed; `nokaslr` still turns KASLR off. `run-libkrun.sh --kernel airt` passes a fresh random seed for each boot (made inside the launcher, never on its command line or in a log). Under QEMU and on PCs nothing changes: the EFI stub gives the seed. |
 
 ## Building on GitHub
 
@@ -57,7 +74,8 @@ outputs are an artifact, `airt-kernel-arm64` and `airt-kernel-x86_64`, kept
 | `diffconfig-airt-<arch>.txt` | `scripts/diffconfig` from Alpine's config to ours. Keep the latest one in the repo next to the fragments. |
 | `config-check.txt` | Each fragment line and whether it held. |
 | `module-signing-cert-<arch>.pem` | The public certificate the modules are signed with. |
-| `build-info.txt` | Versions, input checksums, toolchain. |
+| `build-info.txt` | Versions, input checksums (patches included), toolchain. |
+| `<patch>.patch` | Each patch applied to this build, as it is in `patches/`. |
 | `SHA256SUMS` | Checksums of all of the above. |
 
 The release string is `<version>-airt` (for example `6.12.121-airt`).
@@ -80,8 +98,10 @@ tarball with fixed times and owners.
 
 Linux is GPL-2.0. Every AIRT-OS image that ships this kernel must come with
 its corresponding source: the final config (`config-airt-<arch>`), our
-fragments and any patches (this folder), and the exact source tarball's URL
-and SHA-256 (`VERSION`, also in `build-info.txt`). There are no patches yet.
+fragments and our patches (this folder; the applied patches are also in each
+build's outputs and listed with their SHA-256 in `build-info.txt`), and the
+exact source tarball's URL and SHA-256 (`VERSION`, also in `build-info.txt`).
+The patches must go out with every image that carries the kernel, like the config.
 
 ## Moving to a newer 6.12.y
 
@@ -90,6 +110,7 @@ and SHA-256 (`VERSION`, also in `build-info.txt`). There are no patches yet.
 2. Take the SHA-256 of `linux-6.12.<y>.tar.xz` from
    <https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc>.
 3. Change all five values in `VERSION`.
-4. Push to `kernel-build` (or run the workflow by hand), check that the config
+4. Push to `kernel-build` (or run the workflow by hand), check that every
+   patch applied (the build stops if one does not), that the config
    check passed and that the diffconfig changed only as expected, then run the
    image tests with the new kernel.

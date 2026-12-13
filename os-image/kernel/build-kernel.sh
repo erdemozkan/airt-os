@@ -248,7 +248,10 @@ MODDIR="$STAGE/lib/modules/$KREL"
 [ -d "$MODDIR" ] || die "modules not installed at $MODDIR"
 rm -f "$MODDIR/build" "$MODDIR/source"
 [ -f "$MODDIR/modules.builtin" ] || die "modules.builtin missing"
-[ -f "$MODDIR/modules.dep" ] || die "modules.dep missing (depmod did not run)"
+[ -s "$MODDIR/modules.dep" ] || die "modules.dep missing or empty (depmod did not run or could not read the modules)"
+nmods="$(find "$MODDIR" -name '*.ko*' | wc -l)"
+ndep="$(wc -l < "$MODDIR/modules.dep")"
+[ "$ndep" -eq "$nmods" ] || die "modules.dep lists $ndep modules, $nmods are installed"
 
 # ---------------------------------------------------------------- 4. outputs
 case "$ARCH" in

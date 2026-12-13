@@ -5,8 +5,10 @@
 #   os-image/kernel/build-kernel.sh --arch arm64|x86_64 --out DIR [--jobs N]
 #                                   [--work DIR] [--config-only]
 #
-# Steps: fetch the pinned source (VERSION), check its SHA-256, start from
-# Alpine's config (base/), merge airt.config (+ airt-<arch>.config if there is
+# Steps: fetch the pinned source (VERSION), check its SHA-256, apply our
+# patches (patches/*.patch, in name order; a patch that only touches
+# arch/arm64/ or only arch/x86/ is applied for that architecture only), start
+# from Alpine's config (base/), merge airt.config (+ airt-<arch>.config if there is
 # one), `make olddefconfig`, check every fragment line landed, build the kernel
 # and modules, sign the modules with a key made for this build only (the
 # private key is deleted afterwards), and write the outputs to --out:
@@ -17,11 +19,11 @@
 #           modules.builtin, modules.builtin.modinfo, config-airt-<arch>,
 #           diffconfig-airt-<arch>.txt (Alpine -> AIRT), config-check.txt,
 #           module-signing-cert-<arch>.pem (public half only), build-info.txt,
-#           SHA256SUMS
+#           the patches applied (as they are), SHA256SUMS
 #
 # --config-only stops after the config step (config, check and diffconfig).
 # Needs: gcc, make, bc, bison, flex, libssl-dev, libelf-dev, cpio, kmod (depmod),
-# python3, openssl, xz, curl, perl, tar, gzip.
+# python3, openssl, xz, curl, perl, tar, gzip, patch.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -59,7 +61,7 @@ case "$JOBS" in ''|*[!0-9]*) die "--jobs must be a number" ;; esac
 if [ "$(uname -m)" != "$HOST_M" ] && [ -z "${CROSS_COMPILE:-}" ]; then
   die "host is $(uname -m); building $ARCH needs CROSS_COMPILE (e.g. ${HOST_M}-linux-gnu-)"
 fi
-for tool in curl sha256sum tar xz gzip make gcc bc bison flex openssl python3 perl depmod; do
+for tool in curl sha256sum tar xz gzip make gcc bc bison flex openssl python3 perl depmod patch; do
   command -v "$tool" >/dev/null 2>&1 || die "missing tool: $tool"
 done
 
@@ -83,6 +85,25 @@ BASE_CONFIG="$HERE/base/$BASE_NAME"
 [ -f "$BASE_CONFIG" ] || die "missing $BASE_CONFIG"
 FRAGMENTS=("$HERE/airt.config")
 [ -f "$HERE/airt-$ARCH.config" ] && FRAGMENTS+=("$HERE/airt-$ARCH.config")
+
+# Which architecture a patch is for, from the files it touches: all under
+# arch/arm64/ -> arm64, all under arch/x86/ -> x86_64, anything else -> all.
+patch_arch() {
+  local files
+  files="$(sed -n -e 's|^--- a/||p' -e 's|^+++ b/||p' "$1" | sed 's/[[:space:]].*$//' | sort -u)"
+  [ -n "$files" ] || die "$(basename "$1"): no a/... b/... file names in it"
+  if ! printf '%s\n' "$files" | grep -qv '^arch/arm64/'; then
+    echo arm64
+  elif ! printf '%s\n' "$files" | grep -qv '^arch/x86/'; then
+    echo x86_64
+  else
+    echo all
+  fi
+}
+ALL_PATCHES=()
+for p in "$HERE"/patches/*.patch; do
+  [ -f "$p" ] && ALL_PATCHES+=("$p")
+done
 
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
@@ -131,6 +152,29 @@ log "Unpacking into $SRC"
 rm -rf "$SRC"
 tar -xf "$TARBALL" -C "$WORK"
 [ -f "$SRC/Makefile" ] || die "unpacked source not found at $SRC"
+
+# Our patches, in name order; any hunk that does not apply exactly (no fuzz)
+# stops the build.
+PATCH_INFO=()
+APPLIED_PATCHES=()
+for p in ${ALL_PATCHES[@]+"${ALL_PATCHES[@]}"}; do
+  name="$(basename "$p")"
+  sum="$(sha256sum "$p" | cut -d' ' -f1)"
+  for_arch="$(patch_arch "$p")"
+  if [ "$for_arch" != all ] && [ "$for_arch" != "$ARCH" ]; then
+    log "Skipping $name ($for_arch only)"
+    PATCH_INFO+=("patch=$name sha256=$sum applied=no for=$for_arch")
+    continue
+  fi
+  log "Applying $name"
+  (cd "$SRC" && patch -p1 --forward --fuzz=0 --batch --no-backup-if-mismatch < "$p") \
+    || die "$name did not apply cleanly to linux-$KVER"
+  if [ -n "$(find "$SRC" -name '*.rej' -print -quit)" ]; then
+    die "$name left .rej files in $SRC"
+  fi
+  PATCH_INFO+=("patch=$name sha256=$sum applied=yes for=$for_arch")
+  APPLIED_PATCHES+=("$p")
+done
 
 # ---------------------------------------------------------------- 2. config
 log "Merging config: $(basename "$BASE_CONFIG") + ${FRAGMENTS[*]##*/}"
@@ -193,6 +237,10 @@ write_build_info() {
     for frag in "${FRAGMENTS[@]}"; do
       echo "fragment=$(basename "$frag") sha256=$(sha256sum "$frag" | cut -d' ' -f1)"
     done
+    echo "patches=${#APPLIED_PATCHES[@]} applied of ${#ALL_PATCHES[@]}"
+    for line in ${PATCH_INFO[@]+"${PATCH_INFO[@]}"}; do
+      echo "$line"
+    done
     echo "version_file_sha256=$(sha256sum "$VERSION_FILE" | cut -d' ' -f1)"
     echo "build_script_sha256=$(sha256sum "${BASH_SOURCE[0]}" | cut -d' ' -f1)"
     echo "repo_commit=${GITHUB_SHA:-$(git -C "$HERE" rev-parse HEAD 2>/dev/null || echo unknown)}"
@@ -211,6 +259,10 @@ write_build_info() {
 }
 
 write_sums() {
+  # The patches go out with the kernel (GPL-2.0: they are part of its source).
+  for p in ${APPLIED_PATCHES[@]+"${APPLIED_PATCHES[@]}"}; do
+    cp "$p" "$OUT/"
+  done
   (cd "$OUT" && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort \
     | xargs sha256sum > SHA256SUMS)
 }

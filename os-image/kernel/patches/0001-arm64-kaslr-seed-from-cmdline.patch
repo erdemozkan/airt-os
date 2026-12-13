@@ -1,0 +1,93 @@
+From: AIRT-OS
+Subject: [PATCH] arm64: kaslr: take a seed from airt.kaslr_seed= on the command line
+
+Applies to: Linux v6.12.121
+
+libkrun on macOS gives the guest no /chosen/kaslr-seed, and Apple's CPUs
+have no RNDR, so an arm64 kernel booted there runs with "KASLR disabled due
+to lack of seed". When neither source gives a seed, read one from the
+command line in the FDT: "airt.kaslr_seed=" followed by exactly 16 hex
+digits (the launcher makes a fresh one for each boot). The digits are then
+overwritten with '0' in the FDT itself, before the kernel copies the command
+line, so /proc/cmdline and the boot log show only zeros. A malformed value
+or a seed of 0 is no seed (as before: KASLR off). "nokaslr" still wins, and
+a device-tree seed or RNDR still come first.
+
+diff --git a/arch/arm64/kernel/pi/kaslr_early.c b/arch/arm64/kernel/pi/kaslr_early.c
+--- a/arch/arm64/kernel/pi/kaslr_early.c
++++ b/arch/arm64/kernel/pi/kaslr_early.c
+@@ -39,6 +39,65 @@
+ 	return ret;
+ }
+ 
++static bool __init is_cmdline_space(char c)
++{
++	return c == ' ' || c == '\t' || c == '\n';
++}
++
++/*
++ * AIRT: a seed on the command line, for hosts whose device tree has no
++ * /chosen/kaslr-seed and whose CPUs have no RNDR (libkrun on macOS):
++ * "airt.kaslr_seed=" followed by exactly 16 hex digits. The digits are
++ * overwritten with '0' in the FDT, so the seed never reaches the kernel's
++ * copy of the command line. A malformed value or a seed of 0 is no seed.
++ */
++static u64 __init get_cmdline_kaslr_seed(void *fdt, int node)
++{
++	static char const bootargs_str[] __initconst = "bootargs";
++	static char const key[] __initconst = "airt.kaslr_seed=";
++	char *s, *d;
++	u64 seed = 0;
++	int len, i, k, v;
++
++	if (node < 0)
++		return 0;
++
++	s = fdt_getprop_w(fdt, node, bootargs_str, &len);
++	if (!s || len <= 0)
++		return 0;
++
++	for (i = 0; i < len && s[i]; i++) {
++		if (i > 0 && !is_cmdline_space(s[i - 1]))
++			continue;
++		for (k = 0; key[k] && i + k < len && s[i + k] == key[k]; k++)
++			;
++		if (key[k])
++			continue;
++
++		d = s + i + k;
++		len -= i + k;
++		for (k = 0; k < 16; k++) {
++			if (k >= len)
++				return 0;
++			if (d[k] >= '0' && d[k] <= '9')
++				v = d[k] - '0';
++			else if (d[k] >= 'a' && d[k] <= 'f')
++				v = d[k] - 'a' + 10;
++			else if (d[k] >= 'A' && d[k] <= 'F')
++				v = d[k] - 'A' + 10;
++			else
++				return 0;
++			seed = (seed << 4) | v;
++		}
++		if (k < len && d[k] && !is_cmdline_space(d[k]))
++			return 0;
++		for (k = 0; k < 16; k++)
++			d[k] = '0';
++		return seed;
++	}
++	return 0;
++}
++
+ u64 __init kaslr_early_init(void *fdt, int chosen)
+ {
+ 	u64 seed, range;
+@@ -50,6 +109,8 @@
+ 	if (!seed) {
+ 		if (!__early_cpu_has_rndr() ||
+ 		    !__arm64_rndr((unsigned long *)&seed))
++			seed = get_cmdline_kaslr_seed(fdt, chosen);
++		if (!seed)
+ 			return 0;
+ 	}
+ 

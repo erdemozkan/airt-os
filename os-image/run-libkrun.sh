@@ -5,11 +5,19 @@
 #
 #   ./os-image/run-libkrun.sh [options] IMAGE
 #
-#   --kernel alpine|krunfw  alpine (default): the image's own kernel and
-#                        initramfs. krunfw: libkrunfw's kernel (Linux 6.12,
+#   --kernel alpine|krunfw|airt  alpine (default): the image's own kernel
+#                        and initramfs. krunfw: libkrunfw's kernel (Linux 6.12,
 #                        everything built in, no modules) booting the image's
 #                        initramfs unpacked into a directory, as a virtio-fs
-#                        root (that kernel cannot load an initramfs)
+#                        root (that kernel cannot load an initramfs). airt: our
+#                        own kernel (os-image/kernel) as a raw Image with the
+#                        image's initramfs; the image must be an airt one
+#                        (AIRT_KERNEL=airt build-image.sh, *-airtk.img)
+#   --airt-kernel FILE   with --kernel airt: the raw arm64 Image (Image-airt
+#                        from the same kernel build as the image; default
+#                        $AIRT_KERNEL_IMAGE). Without either, the image's own
+#                        vmlinuz is booted instead (EFI zboot, which libkrun
+#                        unpacks first)
 #   --models DISK        a models disk (make-models-disk.sh), read-only
 #   --data DISK          a data disk (make-data-disk.sh), read-write
 #   --port PORT          a network card on QEMU's user network (the guest gets
@@ -35,13 +43,14 @@
 # same one run-qemu.sh --net uses), its port forward on 127.0.0.1 only.
 set -euo pipefail
 
-usage() { sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 KERNEL=alpine; MODELS=""; DATA=""; PORT=""; MEM=2048; CPUS=4
-APPEND=""; LOG=""; PIDFILE=""; IMG=""
+APPEND=""; LOG=""; PIDFILE=""; IMG=""; AIRT_IMAGE="${AIRT_KERNEL_IMAGE:-}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --kernel) KERNEL="$2"; shift 2 ;;
+    --airt-kernel) AIRT_IMAGE="$2"; shift 2 ;;
     --models) MODELS="$2"; shift 2 ;;
     --data) DATA="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
@@ -59,7 +68,10 @@ done
 [ -f "$IMG" ] || { echo "error: no image at $IMG" >&2; exit 2; }
 [ -z "$MODELS" ] || [ -f "$MODELS" ] || { echo "error: no models disk at $MODELS" >&2; exit 2; }
 [ -z "$DATA" ] || [ -f "$DATA" ] || { echo "error: no data disk at $DATA" >&2; exit 2; }
-case "$KERNEL" in alpine|krunfw) ;; *) echo "error: --kernel must be alpine or krunfw" >&2; exit 2 ;; esac
+case "$KERNEL" in alpine|krunfw|airt) ;; *) echo "error: --kernel must be alpine, krunfw or airt" >&2; exit 2 ;; esac
+if [ "$KERNEL" = airt ] && [ -n "$AIRT_IMAGE" ] && [ ! -f "$AIRT_IMAGE" ]; then
+  echo "error: no kernel at $AIRT_IMAGE (--airt-kernel / AIRT_KERNEL_IMAGE)" >&2; exit 2
+fi
 if [ -n "$PORT" ]; then
   case "$PORT" in *[!0-9]*) echo "error: --port needs a number" >&2; exit 2 ;; esac
   [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65535 ] || { echo "error: --port must be 1024-65535" >&2; exit 2; }
@@ -113,6 +125,22 @@ if [ "$KERNEL" = alpine ]; then
   # (ttyAMA0) and /init loads virtio_mmio before it looks for disks.
   ARGS+=(-s -k "$WORK/vmlinuz" -f 2 -i "$WORK/initramfs.cpio.gz"
          -c "console=ttyAMA0 quiet $APPEND")
+elif [ "$KERNEL" = airt ]; then
+  # Our kernel and the image's initramfs, whose modules must be that kernel's
+  # (same release string). Its virtio-mmio is built in, but the console stays
+  # on the serial port as with the others (libkrun's virtio console turns into
+  # log lines when its input is not a terminal).
+  REL="$(gzip -dc "$WORK/initramfs.cpio.gz" | bsdtar -tf - 2>/dev/null | sed -n 's|^\(\./\)\{0,1\}lib/modules/\([^/]*-airt\)/modules\.builtin$|\2|p' | head -n 1)"
+  [ -n "$REL" ] || { echo "error: $IMG has no airt kernel modules (build it with AIRT_KERNEL=airt)" >&2; exit 2; }
+  if [ -n "$AIRT_IMAGE" ]; then
+    # A raw arm64 Image: libkrun format 0, nothing to unpack.
+    KREL="$(LC_ALL=C grep -a -o -m 1 'Linux version [^ ]*' "$AIRT_IMAGE" | head -n 1 | cut -d' ' -f3)"
+    [ "$KREL" = "$REL" ] || { echo "error: $AIRT_IMAGE is release '${KREL:-unknown}', the image's modules are $REL" >&2; exit 2; }
+    ARGS+=(-s -k "$AIRT_IMAGE" -f 0)
+  else
+    ARGS+=(-s -k "$WORK/vmlinuz" -f 2)
+  fi
+  ARGS+=(-i "$WORK/initramfs.cpio.gz" -c "console=ttyAMA0 quiet $APPEND")
 else
   # libkrunfw's kernel as a raw Image (what libkrun itself would load), so
   # the command line is ours; the initramfs, fresh for each boot, as the root.

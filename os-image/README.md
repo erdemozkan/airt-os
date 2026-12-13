@@ -78,6 +78,14 @@ the Mac: `cargo run --release --no-default-features -p airt-engine --example inf
 the Alpine ISO, the keyboard layouts and the default model are cached, so another checkout can build into a
 directory of its own while reading an existing cache.
 
+`AIRT_KERNEL=airt AIRT_KERNEL_DIR=DIR` boots our own kernel (`os-image/kernel/`) instead of Alpine's, which
+stays the default. `DIR` is that kernel build's output for the image's architecture (`vmlinuz-airt`,
+`modules-airt-<arch>.tar.gz`, `SHA256SUMS`, all checked). The image is named `...-airtk.img` (for example
+`dist/airt-os-arm64-airtk.img`), so it never replaces an Alpine-kernel image. Its initramfs carries the same
+modules by name as Alpine's image, less the ones that kernel has built in, plus `modules.builtin` so that
+busybox `modprobe` treats those as loaded (`os-image/kernel/pick-modules.py`). On that kernel `/init` turns
+module loading off (`kernel.modules_disabled=1`) once the disk, screen and network drivers are loaded.
+
 ## Disks and network
 
 The image still runs from RAM and needs no disk. Two optional disks, both ext4 and found by their label at
@@ -221,6 +229,7 @@ brew install libkrun                                   # also brings libkrunfw
 ./os-image/run-libkrun.sh dist/airt-os-arm64.img      # serial console here; `poweroff -f` or Ctrl-C ends it
 ./os-image/run-libkrun.sh --models models.img --data data.img --port 18080 dist/airt-os-arm64.img
 ./os-image/run-libkrun.sh --kernel krunfw --models models.img --data data.img --port 18080 dist/airt-os-arm64.img
+./os-image/run-libkrun.sh --kernel airt --airt-kernel DIR/Image-airt --port 18080 dist/airt-os-arm64-airtk.img
 ```
 
 libkrun is a small VMM library on Hypervisor.framework, with no firmware and no emulated PC. The script
@@ -237,6 +246,9 @@ initramfs taken out of its FAT partition (read-only). Options as `run-qemu.sh`: 
   virtio-fs, with `init=/init`; the console is the serial port too. Each file gets the xattr
   `user.containers.override_stat` (`os-image/libkrun/root-owners.py`), so the guest sees the archive's owners
   (root) and modes rather than the Mac user's uid and umask.
+- `--kernel airt`: our own kernel with the initramfs of an image built with `AIRT_KERNEL=airt`. With
+  `--airt-kernel FILE` (or `AIRT_KERNEL_IMAGE=FILE`) libkrun boots that build's raw `Image-airt`, after a
+  check that its release matches the image's modules; without, the image's own `vmlinuz`. Serial console.
 - `--port PORT`: a network card on QEMU's user network, the same one `run-qemu.sh --net` gives (DHCP,
   10.0.2.15), with `127.0.0.1:PORT` forwarded to the guest's 8080. It is served by a second QEMU process
   that runs nothing but that network. libkrun's own TSI networking is not used: Alpine's kernel lacks it,
@@ -250,7 +262,9 @@ initramfs taken out of its FAT partition (read-only). Options as `run-qemu.sh`: 
 launch to `airtd ready`, the model's load time, chat speed through the gateway (temperature 0, fixed prompt and
 max tokens) and the VM process's peak RSS. Each round is gated on `crates/airt-engine/calibration/quiet.py`
 and marked unofficial when the machine is not quiet; the run's record (`record.py`) says whether it counts.
-QEMU boots with `--direct` (no UEFI and GRUB), so all three boot a kernel directly.
+QEMU boots with `--direct` (no UEFI and GRUB), so all three boot a kernel directly. `--vms` can add
+`qemu-airt` and `krun-airt`, which boot `--airt-image` (default `dist/airt-os-arm64-airtk.img`) and, for
+libkrun, `--airt-kernel FILE` (the raw `Image-airt`).
 
 ## Boot test without a VM (arm64)
 

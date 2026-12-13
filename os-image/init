@@ -269,6 +269,21 @@ elif [ "$NET_MODE" = off ]; then
     echo "[init] Network: off"
 fi
 
+# On our own kernel (release *-airt), no module can be loaded from here on
+# (kernel.modules_disabled=1, which cannot be undone until the next boot).
+# Every module init loads is loaded above; what comes later (the gateway's
+# TLS, vsock, the data disk) is built into that kernel. Alpine's kernel builds
+# vsock and more as modules the kernel loads on first use, so it stays open.
+case "$(uname -r)" in
+    *-airt)
+        if echo 1 > /proc/sys/kernel/modules_disabled 2>/dev/null; then
+            echo "[init] Modules: loading locked (kernel.modules_disabled=1)"
+        else
+            echo "[init] Modules: could not lock module loading"
+        fi
+        ;;
+esac
+
 # The gateway (an HTTP front for airtd): only with /usr/bin/airt-gateway in the
 # image, GATEWAY=on (airt.gateway=on wins), the network up and a keys file.
 # GATEWAY_TLS=on (airt.gateway.tls= wins): HTTPS only, with the certificate

@@ -1,6 +1,6 @@
 # The VM comparison behind os-image/bench-vm.sh (see there for the options): the same image and
-# disks booted under QEMU (HVF) and under libkrun (Alpine's kernel and libkrunfw's), N rounds in
-# alternating order. Per boot: launch -> "airtd ready", the model's load time (airtd's own line),
+# disks booted under QEMU (HVF) and under libkrun (Alpine's kernel and libkrunfw's), and, on request,
+# an image with our own kernel under both (qemu-airt, krun-airt), N rounds in alternating order. Per boot: launch -> "airtd ready", the model's load time (airtd's own line),
 # chat generation speed through the gateway from the Mac (streamed, temperature 0, fixed prompt
 # and max tokens; first to last token), and the VM process's peak RSS. Every round is gated on
 # crates/airt-engine/calibration/quiet.py; a round whose gate fails still runs but is marked
@@ -22,7 +22,8 @@ except ImportError:
     record = None
 
 PROMPT = "Count from 1 to 300, separated by commas."
-VMS = ("qemu", "krun-alpine", "krun-krunfw")
+VMS = ("qemu", "krun-alpine", "krun-krunfw", "qemu-airt", "krun-airt")
+DEFAULT_VMS = ("qemu", "krun-alpine", "krun-krunfw")
 E2 = "/opt/homebrew/opt/e2fsprogs/sbin"
 
 
@@ -119,10 +120,15 @@ def boot_once(a, vm, model, models_disk, data_tmpl, key, port, work):
     clone(data_tmpl, data)
     common = ["--models", models_disk, "--data", data, "--port", str(port), "--mem", str(a.mem), "--cpus", str(a.cpus),
               "--log", logf, "--pidfile", pidf]
-    if vm == "qemu":
-        cmd = [os.path.join(ROOT, "os-image", "run-qemu.sh"), "--direct", "--append", "quiet", "--net"] + common + [a.image]
+    # The *-airt VMs boot the airt image (our own kernel), the others the Alpine-kernel image.
+    image = a.airt_image if vm.endswith("-airt") else a.image
+    if vm.startswith("qemu"):
+        cmd = [os.path.join(ROOT, "os-image", "run-qemu.sh"), "--direct", "--append", "quiet", "--net"] + common + [image]
     else:
-        cmd = [os.path.join(ROOT, "os-image", "run-libkrun.sh"), "--kernel", vm.split("-", 1)[1]] + common + [a.image]
+        cmd = [os.path.join(ROOT, "os-image", "run-libkrun.sh"), "--kernel", vm.split("-", 1)[1]] + common
+        if vm == "krun-airt" and a.airt_kernel:
+            cmd += ["--airt-kernel", a.airt_kernel]
+        cmd += [image]
     m = {"vm": vm, "model": model, "port": port}
     miss = {}
     t_launch = time.time()
@@ -178,7 +184,7 @@ def boot_once(a, vm, model, models_disk, data_tmpl, key, port, work):
         m["gen_tok_s"] = round(statistics.median(rates), 2) if rates else None
         if not rates:
             miss["gen_tok_s"] = "no chat produced two or more tokens"
-        if vm != "qemu":
+        if vm.startswith("krun"):
             hp = helper_pid(port)
             m["net_helper_rss_mib"] = round(rss_kib(hp) / 1024, 1) if hp and rss_kib(hp) else None
         peak.stop_.set()
@@ -212,7 +218,9 @@ def main():
     p = argparse.ArgumentParser(prog="bench-vm.sh")
     p.add_argument("--image", default=os.path.join(ROOT, "dist", "airt-os-arm64.img"))
     p.add_argument("--rounds", type=int, default=3)
-    p.add_argument("--vms", default=",".join(VMS))
+    p.add_argument("--vms", default=",".join(DEFAULT_VMS))
+    p.add_argument("--airt-image", default=os.path.join(ROOT, "dist", "airt-os-arm64-airtk.img"))
+    p.add_argument("--airt-kernel", default=os.environ.get("AIRT_KERNEL_IMAGE") or None)
     p.add_argument("--model", action="append", default=None, metavar="NAME=GGUF")
     p.add_argument("--max-tokens", type=int, default=128)
     p.add_argument("--chats", type=int, default=2)
@@ -228,8 +236,14 @@ def main():
     for v in vms:
         if v not in VMS:
             p.error(f"--vms: {v} is not one of {', '.join(VMS)}")
-    if not os.path.isfile(a.image):
+    if any(not v.endswith("-airt") for v in vms) and not os.path.isfile(a.image):
         p.error(f"no image at {a.image} (AIRT_MODELS=none ./os-image/build-image.sh arm64)")
+    if any(v.endswith("-airt") for v in vms):
+        if not os.path.isfile(a.airt_image):
+            p.error(f"no airt image at {a.airt_image} (AIRT_MODELS=none AIRT_KERNEL=airt AIRT_KERNEL_DIR=... "
+                    "./os-image/build-image.sh arm64)")
+        if a.airt_kernel and not os.path.isfile(a.airt_kernel):
+            p.error(f"no kernel at {a.airt_kernel} (--airt-kernel)")
     models = a.model or [f"smollm2={ROOT}/dist/cache/models/SmolLM2-135M-Instruct-Q8_0.gguf",
                          f"qwen3-0.6b={ROOT}/dist/cache/models/Qwen3-0.6B-Q8_0.gguf"]
     models = [tuple(s.split("=", 1)) for s in models]
@@ -263,6 +277,8 @@ def main():
     subprocess.run([os.path.join(ROOT, "os-image", "make-data-disk.sh"), data_tmpl, "128", settings, keys], check=True,
                    stdout=subprocess.DEVNULL)
 
+    if "krun-airt" in vms and not a.airt_kernel:
+        log("krun-airt: no --airt-kernel (or AIRT_KERNEL_IMAGE): libkrun boots the image's own vmlinuz (EFI zboot)")
     rec = record.Record("bench-vm", sys.argv[1:], out) if record else None
     if rec:
         rec.require(a.rounds >= 3, f"too few rounds: {a.rounds} of the 3 needed")
@@ -301,7 +317,7 @@ def main():
                         if "error" not in m:
                             log(f"  {vm:12} {name:11} ready {m['launch_to_ready_s']:.2f} s (VM process {m['vm_start_to_ready_s']:.2f} s), "
                                 f"load {m['model_load_ms']} ms, {m['gen_tok_s']} tok/s, peak RSS {m['peak_rss_mib']} MiB"
-                                + (f" (+ net helper {m.get('net_helper_rss_mib')} MiB)" if vm != "qemu" else "")
+                                + (f" (+ net helper {m.get('net_helper_rss_mib')} MiB)" if vm.startswith("krun") else "")
                                 + ("" if m["round_official"] else "  [unofficial]"))
     finally:
         if rec:

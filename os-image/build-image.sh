@@ -28,6 +28,32 @@ case "$ARCH" in
     ;;
 esac
 
+# The kernel: AIRT_KERNEL=alpine (default) boots Alpine's linux-virt from the
+# pinned ISO, with its modules. AIRT_KERNEL=airt boots our own build
+# (os-image/kernel/README.md): AIRT_KERNEL_DIR names the unpacked build output
+# for this architecture (vmlinuz-airt, modules-airt-<arch>.tar.gz,
+# SHA256SUMS), and the image is named ...-airtk.img so it never replaces an
+# Alpine-kernel image.
+AIRT_KERNEL="${AIRT_KERNEL:-alpine}"
+case "$AIRT_KERNEL" in
+  alpine) ;;
+  airt)
+    [ -n "${AIRT_KERNEL_DIR:-}" ] || { echo "error: AIRT_KERNEL=airt needs AIRT_KERNEL_DIR (the kernel build's output for $ARCH)" >&2; exit 1; }
+    case "$ARCH" in arm64|aarch64) KARCH=arm64 ;; *) KARCH=x86_64 ;; esac
+    AIRT_KERNEL_DIR="$(cd "$AIRT_KERNEL_DIR" && pwd)"
+    for f in vmlinuz-airt "modules-airt-$KARCH.tar.gz" SHA256SUMS; do
+      [ -f "$AIRT_KERNEL_DIR/$f" ] || { echo "error: no $f in $AIRT_KERNEL_DIR (a $KARCH kernel build?)" >&2; exit 1; }
+    done
+    # Every file the build listed must still have its checksum.
+    (cd "$AIRT_KERNEL_DIR" && shasum -a 256 -c SHA256SUMS >/dev/null) \
+      || { echo "error: $AIRT_KERNEL_DIR does not match its SHA256SUMS" >&2; exit 1; }
+    AIRT_KREL="$(tar -tzf "$AIRT_KERNEL_DIR/modules-airt-$KARCH.tar.gz" | sed -n 's|^lib/modules/\([^/]*\)/modules\.builtin$|\1|p' | head -n 1)"
+    case "$AIRT_KREL" in *-airt) ;; *) echo "error: no lib/modules/<release>-airt/modules.builtin in modules-airt-$KARCH.tar.gz" >&2; exit 1 ;; esac
+    OUT_NAME="${OUT_NAME%.img}-airtk.img"
+    ;;
+  *) echo "error: AIRT_KERNEL must be alpine or airt" >&2; exit 1 ;;
+esac
+
 # AIRT_SELFTEST=1: an image that checks itself at boot (CPU features, every
 # kernel with airt-quality, one chat) and powers off, with the serial port as
 # the main console so a headless VM's log holds the whole report.
@@ -84,7 +110,7 @@ if [ -z "${AIRT_MODELS+set}" ]; then
 fi
 [ "$AIRT_MODELS" = "none" ] && AIRT_MODELS=""
 
-WORK_DIR="$OUT_DIR/_work_${ARCH}"
+WORK_DIR="$OUT_DIR/_work_${ARCH}_${AIRT_KERNEL}"
 mkdir -p "$CACHE_DIR" "$OUT_DIR"
 rm -rf "$WORK_DIR"
 mkdir -p "$WORK_DIR/alpine" "$WORK_DIR/initramfs/bin" "$WORK_DIR/initramfs/usr/bin" \
@@ -216,7 +242,26 @@ chmod 0755 "$WORK_DIR/initramfs/usr/share/udhcpc/default.script"
 # loads them with busybox modprobe. Taken from Alpine's initramfs, which has
 # the ones a VM needs, with modules.dep so modprobe finds what each depends on.
 tar -xf "$WORK_DIR/alpine/boot/initramfs-virt" -C "$WORK_DIR/stock_initrd" lib/modules
-for mdir in "$WORK_DIR"/stock_initrd/lib/modules/*; do
+# The modules beyond the screen's: disks (virtio, SCSI, NVMe, SATA), ext4 for
+# the models and data disks, network cards (virtio, Intel e1000/e1000e) with
+# af_packet, which DHCP needs, and virtio-rng (see below).
+EXTRA_MODULES="virtio_blk virtio_scsi sd_mod nvme ahci ext4 crc32c_generic crc32c-intel
+               virtio_net e1000 e1000e af_packet virtio-rng"
+if [ "$AIRT_KERNEL" = airt ]; then
+  # Our kernel: the same modules by name, from its own tarball. The ones it has
+  # built in (virtio's transports, disk, network, rng and console, ext4,
+  # af_packet, the virtio GPU) drop out; modules.builtin goes in, so busybox
+  # modprobe treats them as loaded. modules.dep is written for the modules
+  # kept, from each one's own dependency list.
+  STOCK_MODULES="$(cd "$WORK_DIR/stock_initrd/lib/modules"/* && for sub in gpu video i2c usb hid virtio input; do
+      if [ -d "kernel/drivers/$sub" ]; then find "kernel/drivers/$sub" -name '*.ko*' -type f; fi; done | sed 's|.*/||; s|\.ko.*||' | sort -u)"
+  # shellcheck disable=SC2086
+  python3 -I os-image/kernel/pick-modules.py "$AIRT_KERNEL_DIR/modules-airt-$KARCH.tar.gz" "$AIRT_KREL" \
+    "$WORK_DIR/initramfs" $STOCK_MODULES $EXTRA_MODULES > "$WORK_DIR/modules.txt"
+  echo "      kernel $AIRT_KREL: $(grep -c '^module ' "$WORK_DIR/modules.txt") modules kept, $(grep -c '^builtin ' "$WORK_DIR/modules.txt") built in"
+fi
+# Alpine's kernel: its modules from initramfs-virt and the modloop.
+[ "$AIRT_KERNEL" = airt ] || for mdir in "$WORK_DIR"/stock_initrd/lib/modules/*; do
   kver="$(basename "$mdir")"
   mkdir -p "$WORK_DIR/initramfs/lib/modules/$kver/kernel/drivers"
   for sub in gpu video i2c usb hid virtio input; do
@@ -236,8 +281,7 @@ for mdir in "$WORK_DIR"/stock_initrd/lib/modules/*; do
     "modules/$kver/modules.symbols" "modules/$kver/modules.builtin" "modules/$kver/modules.order"
   cp "$ML_DIR/modules/$kver"/modules.* "$WORK_DIR/initramfs/lib/modules/$kver/"
   ko_files=""
-  for mod in virtio_blk virtio_scsi sd_mod nvme ahci ext4 crc32c_generic crc32c-intel \
-             virtio_net e1000 e1000e af_packet virtio-rng; do
+  for mod in $EXTRA_MODULES; do
     dep_line="$(grep -E "(^|/)${mod}\.ko(\.[a-z]+)?:" "$ML_DIR/modules/$kver/modules.dep" || true)"
     [ -n "$dep_line" ] || continue
     for f in ${dep_line%%:*} ${dep_line#*:}; do ko_files="$ko_files modules/$kver/$f"; done
@@ -282,7 +326,11 @@ done
 
 # 4. Assemble UEFI FAT32 bootable disk image using macOS built-in hdiutil
 echo "[4/4] Building bootable UEFI image -> $OUT_IMG ..."
-cp "$WORK_DIR/alpine/boot/vmlinuz-virt" "$WORK_DIR/esp/boot/vmlinuz"
+if [ "$AIRT_KERNEL" = airt ]; then
+  cp "$AIRT_KERNEL_DIR/vmlinuz-airt" "$WORK_DIR/esp/boot/vmlinuz"
+else
+  cp "$WORK_DIR/alpine/boot/vmlinuz-virt" "$WORK_DIR/esp/boot/vmlinuz"
+fi
 cp "$WORK_DIR/alpine/efi/boot/${EFI_NAME}" "$WORK_DIR/esp/EFI/BOOT/${EFI_UPPER}"
 
 cat <<EOF > "$WORK_DIR/esp/boot/grub/grub.cfg"

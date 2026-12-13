@@ -1,0 +1,84 @@
+name: AIRT kernel
+
+# Builds os-image/kernel for arm64 and x86_64 on GitHub's Linux runners and
+# keeps the outputs as artifacts. See os-image/kernel/README.md.
+on:
+  push:
+    branches:
+      - kernel-build
+    paths:
+      - "os-image/kernel/**"
+      - ".github/workflows/kernel.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: airt-kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - arch: x86_64
+            runner: ubuntu-24.04
+    env:
+      AIRT_ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev dwarves \
+            cpio kmod python3 rsync openssl perl xz-utils curl ca-certificates
+
+      - name: Build kernel
+        run: |
+          os-image/kernel/build-kernel.sh \
+            --arch "$AIRT_ARCH" \
+            --out "$RUNNER_TEMP/airt-kernel-out" \
+            --work "$RUNNER_TEMP/airt-kernel-work" \
+            --jobs "$(nproc)"
+
+      - name: Show results
+        if: always()
+        run: |
+          out="$RUNNER_TEMP/airt-kernel-out"
+          [ -d "$out" ] || exit 0
+          ls -l "$out"
+          for f in build-info.txt SHA256SUMS "diffconfig-airt-$AIRT_ARCH.txt"; do
+            if [ -f "$out/$f" ]; then echo "---- $f"; cat "$out/$f"; fi
+          done
+          grep '^MISMATCH' "$out/config-check.txt" 2>/dev/null || true
+
+      - name: Upload outputs
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: airt-kernel-${{ matrix.arch }}
+          path: ${{ runner.temp }}/airt-kernel-out/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload what there is (failed build)
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: airt-kernel-${{ matrix.arch }}-failed
+          path: ${{ runner.temp }}/airt-kernel-out/
+          retention-days: 30
+          if-no-files-found: ignore

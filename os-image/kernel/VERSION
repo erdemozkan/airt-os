@@ -1,0 +1,14 @@
+# The Linux source the AIRT kernel is built from. build-kernel.sh reads it.
+# Format: KEY=VALUE, one per line, no spaces, no quotes; '#' starts a comment.
+#
+# Sources (read 2026-12-13):
+#   version and release date: https://www.kernel.org/releases.json (longterm 6.12)
+#   SHA-256: https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc
+#            (the line for linux-6.12.121.tar.xz)
+#
+# To move to a newer 6.12.y: change all five values from those two pages.
+KERNEL_VERSION=6.12.121
+KERNEL_RELEASED=2026-12-06
+KERNEL_TARBALL=linux-6.12.121.tar.xz
+KERNEL_URL=https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.121.tar.xz
+KERNEL_SHA256=7b2d2012e6ec4014dd5c4762100e110bc48ee03852ca687afde8a21e85d62608

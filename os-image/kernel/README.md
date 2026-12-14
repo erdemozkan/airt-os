@@ -8,7 +8,8 @@ Alpine's kernel today should boot this one, and changes only what
 virtio drivers every AIRT boot needs are built in, virtio-fs can use DAX,
 KASLR is on, and sound, KVM, debug info and some unused file systems are off.
 On top of the source, a few small patches of our own (`patches/`).
-The plan and the reasons are in `docs/kernel-plan.md`.
+What we changed and why, how to update it, the measured results and the GPL-2.0
+duties are in [`docs/kernel.md`](../../docs/kernel.md).
 
 ## Files
 

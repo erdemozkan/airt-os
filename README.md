@@ -40,7 +40,7 @@ Build a bootable image and boot it in a browser tab (arm64):
 
 The first unkernel run installs the `unkernel` npm package into `dist/cache/unkernel`.
 
-The image boots our kernel by default. `fetch-kernel.sh` checks the download against the SHA-256 values pinned in `os-image/kernel/PINNED`, and the build checks them again. The kernel can also be built on Linux (`os-image/kernel/build-kernel.sh`). `AIRT_KERNEL=alpine ./os-image/build-image.sh arm64` builds with Alpine's kernel instead, as `dist/airt-os-arm64-alpinek.img`. See [`os-image/README.md`](os-image/README.md#the-kernel).
+The image boots our kernel by default. `fetch-kernel.sh` checks the download against the SHA-256 values pinned in `os-image/kernel/PINNED`, and the build checks them again. The kernel can also be built on Linux (`os-image/kernel/build-kernel.sh`). `AIRT_KERNEL=alpine ./os-image/build-image.sh arm64` builds with Alpine's kernel instead, as `dist/airt-os-arm64-alpinek.img`. See [`os-image/README.md`](os-image/README.md#the-kernel), and [`docs/kernel.md`](docs/kernel.md) for what we changed in the kernel and why.
 
 `./os-image/build-image.sh amd64` builds the x86_64 image. `AIRT_MODELS=$PWD/dist/cache/models/Qwen3-0.6B-Q8_0.gguf ./os-image/build-image.sh arm64` packs another model. Give the machine 1 GiB of memory or more. Booting in UTM and from USB is described in [`os-image/README.md`](os-image/README.md).
 

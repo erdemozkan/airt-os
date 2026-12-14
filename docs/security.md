@@ -313,6 +313,11 @@ Read by `os-image/init`. Other arguments are ignored by `/init`.
 | `airt.keymap=` | a name; the keymap file is loaded only if it exists in `/usr/share/bkeymaps` | keyboard layout |
 | `airt.selftest` | present or not | test runs only: checks, reads `/data/airt/selftest`, powers off |
 
+One more key is read by our arm64 kernel itself, not by `/init`: `airt.kaslr_seed=` followed by exactly
+16 hex digits. It is used only when the device tree and the CPU give no KASLR seed (libkrun on a Mac),
+and the kernel overwrites the digits with zeros before it saves the command line. A malformed value
+is no seed. See [docs/kernel.md](kernel.md#the-patch-a-kaslr-seed-under-libkrun).
+
 ### Settings file `/data/airt/settings`
 
 Read by `os-image/init` only when the data disk is mounted and the file is a regular file and not
@@ -499,6 +504,19 @@ These are trusted by design. Nothing above protects against them.
   that file. A kernel built elsewhere is used only with `AIRT_KERNEL_UNPINNED=1`. The pinned build comes
   from a GitHub Actions run, so GitHub's runners and the pinned actions are trusted too.
   `AIRT_KERNEL=alpine` uses Alpine's kernel from the checked ISO instead.
+- **The kernel.** It is trusted, but our build adds a few limits of its own
+  ([docs/kernel.md](kernel.md)):
+  - KASLR is on. Under QEMU and UEFI the seed comes the normal way. Under libkrun on a Mac there is
+    none, so `run-libkrun.sh` gives each boot a fresh random seed on the command line
+    (`airt.kaslr_seed=`, made with `arc4random_buf`, never printed); our patch reads it and zeroes it.
+  - Module loading is locked after boot: on a `*-airt` kernel `/init` sets `kernel.modules_disabled=1`
+    once its drivers are loaded (`os-image/init`). No module can be loaded after that, even by root,
+    until the next boot. Alpine-kernel images are not locked.
+  - Modules are signed with a key made for each build; the private key is deleted after signing
+    (`build-kernel.sh`). The kernel does not refuse unsigned modules by itself (`MODULE_SIG_FORCE` is
+    off); the lock above is what stops them.
+  - It follows the 6.12.y releases by hand, about once a month: a new `VERSION`, a CI build, the tests,
+    then a new `PINNED`.
 
 ---
 
@@ -539,3 +557,6 @@ What the code does not do today:
 14. **The gateway listens on `0.0.0.0` in the image.** Anything that can reach the machine's network
     can try keys; failed keys are not rate limited per address (the per-key limits need a valid key).
 15. **Accepted URLs are written to the audit log with their query strings** (cut to 256 bytes).
+16. **Kernel updates are by hand.** Fixes released after the pinned 6.12.y are missing until the next
+    update, and nothing yet warns when the pin gets old. The pinned build's CI artifacts expire about
+    2027-01-12 ([docs/kernel.md](kernel.md#known-limits)).

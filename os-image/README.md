@@ -108,6 +108,9 @@ built in, plus `modules.builtin` so that busybox `modprobe` treats those as load
 (`os-image/kernel/pick-modules.py`). On that kernel `/init` turns module loading off
 (`kernel.modules_disabled=1`) once the disk, screen and network drivers are loaded.
 
+What we changed in the kernel and why, how it is updated, and the GPL-2.0 duties for anyone who gives
+out an image: [`docs/kernel.md`](../docs/kernel.md).
+
 ## Disks and network
 
 The image still runs from RAM and needs no disk. Two optional disks, both ext4 and found by their label at

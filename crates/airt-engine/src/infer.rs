@@ -7,7 +7,7 @@
 //! copy-on-write cache blocks.
 
 use crate::model::Model;
-use crate::pool::{Pool, SyncPtr};
+use crate::pool::{Padded, Pool, SyncPtr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::quant::Q8Vec;
 use crate::work::{self, Work};
@@ -518,7 +518,7 @@ fn each_token(pool: &Pool, n: usize, f: &(dyn Fn(usize, usize) + Sync)) {
         }
         return;
     }
-    let next = AtomicUsize::new(0);
+    let next = Padded(AtomicUsize::new(0));
     pool.run(&|i| loop {
         let t = next.fetch_add(1, Ordering::Relaxed);
         if t >= n {

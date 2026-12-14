@@ -13,7 +13,7 @@ pub use crate::blocks::DType;
 use crate::blocks::dequant_block;
 use crate::quant::{self, f16_scale, Kernel, Q8Batch, Q8Vec, Q8_BLOCK_BYTES, QK as Q8_BLOCK};
 use crate::kvcache::{KvFormat, KvLayout};
-use crate::pool::{Pool, SyncPtr};
+use crate::pool::{Padded, Pool, SyncPtr};
 use crate::weights::Weights;
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -413,7 +413,7 @@ impl Model {
         }
         let outs: [SyncPtr<f32>; MAX_JOBS] = std::array::from_fn(|j| SyncPtr(jobs.get_mut(j).map_or(std::ptr::null_mut(), |(_, y)| y.as_mut_ptr())));
         let mats: [Option<&Mat>; MAX_JOBS] = std::array::from_fn(|j| jobs.get(j).map(|(m, _)| *m));
-        let next = AtomicUsize::new(0);
+        let next = Padded(AtomicUsize::new(0));
         let n_jobs = jobs.len();
         pool.run(&|_| loop {
             let c = next.fetch_add(1, Ordering::Relaxed);

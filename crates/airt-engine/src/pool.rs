@@ -41,6 +41,20 @@ struct Shared {
 unsafe impl Sync for Shared {}
 unsafe impl Send for Shared {}
 
+/// A value alone on its own 128-byte cache line (Apple's cache line; twice
+/// x86's): aligned to 128 and padded to 128, so a counter the pool's threads
+/// all write does not share its line with anything they read.
+#[repr(align(128))]
+pub(crate) struct Padded<T>(pub T);
+const _: () = assert!(std::mem::size_of::<Padded<AtomicUsize>>() == 128);
+
+impl<T> std::ops::Deref for Padded<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 /// A pointer handed to the pool's threads, each of which writes its own part.
 pub(crate) struct SyncPtr<T>(pub *mut T);
 // Copy whatever `T` is (a derive would ask `T: Copy`).

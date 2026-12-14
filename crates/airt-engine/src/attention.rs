@@ -17,7 +17,7 @@
 
 use crate::infer::KvStore;
 use crate::kvcache::{KvFormat, KvLayout};
-use crate::pool::{Pool, SyncPtr};
+use crate::pool::{Padded, Pool, SyncPtr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Positions read at a time: 64 keys or values of a 128-wide head are 32 KiB.
@@ -60,7 +60,7 @@ pub(crate) fn attention(pool: &Pool, kv: &dyn KvStore, layout: &KvLayout, l: usi
     let per = queries_per_job(n * group, n_kv, pool.threads());
     let jobs_per_head = (n * group).div_ceil(per);
     let (sc, o) = (SyncPtr(scores.as_mut_ptr()), SyncPtr(out.as_mut_ptr()));
-    let next = AtomicUsize::new(0);
+    let next = Padded(AtomicUsize::new(0));
     pool.run(&|_| loop {
         let job = next.fetch_add(1, Ordering::Relaxed);
         if job >= jobs_per_head * n_kv {

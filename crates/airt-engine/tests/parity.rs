@@ -161,6 +161,30 @@ fn thread_count_does_not_change_the_logits() {
     }
 }
 
+/// The same for batches, whose per-token steps (norms, rotary positions,
+/// residuals, SwiGLU, quantizing) run on the pool's threads a token per job.
+#[test]
+fn thread_count_does_not_change_a_batch() {
+    let Some(model) = model() else { return };
+    let (tokens, _) = reference(BATCHED);
+    let run = |threads: usize| {
+        let mut engine = Engine::with_threads(&model, threads);
+        let mut kv = VecKv::new(&model);
+        let mut all = Vec::new();
+        let mut pos = 0;
+        for len in [1, 2, 7, 16, 22] {
+            engine.forward_batch(&model, &mut kv, &tokens[pos..pos + len], pos, Logits::All).expect("forward pass");
+            all.extend(engine.logits_all.iter().map(|v| v.to_bits()));
+            pos += len;
+        }
+        all
+    };
+    let one = run(1);
+    for threads in [2, 3, 8] {
+        assert!(run(threads) == one, "{threads} threads give a batch different logits than one");
+    }
+}
+
 // Larger models, as published (os-image/fetch-model.sh qwen3 / llama32):
 // Qwen3's per-head query/key norms, head size 128 and neox rotation, and
 // Llama 3's rotary frequency factors and digit grouping, on real Q4_K/Q6_K.

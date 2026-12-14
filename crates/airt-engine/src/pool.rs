@@ -42,8 +42,14 @@ unsafe impl Sync for Shared {}
 unsafe impl Send for Shared {}
 
 /// A pointer handed to the pool's threads, each of which writes its own part.
-#[derive(Clone, Copy)]
 pub(crate) struct SyncPtr<T>(pub *mut T);
+// Copy whatever `T` is (a derive would ask `T: Copy`).
+impl<T> Clone for SyncPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for SyncPtr<T> {}
 // SAFETY: users hand out disjoint ranges; see `Model::matvecs` and `Engine::forward`.
 unsafe impl<T> Send for SyncPtr<T> {}
 unsafe impl<T> Sync for SyncPtr<T> {}

@@ -26,7 +26,8 @@ pub const PHASE_NAMES: [&str; PHASES] = [
     "attention output",
     "ffn gate + up",
     "ffn down",
-    // Also the residual additions and the SwiGLU element-wise step.
+    // Also the residual additions, the SwiGLU element-wise step, and quantizing
+    // the norms' and SwiGLU's outputs for the next matrices.
     "norms, residuals, swiglu",
     // The final norm and the output projection over the whole vocabulary.
     "logits",
@@ -195,6 +196,7 @@ pub struct Engine {
     gate: Vec<f32>,
     up: Vec<f32>,
     scores: Vec<f32>,
+    /// Scratch for the query/key norms: `head_dim` values per thread.
     norm_tmp: Vec<f32>,
     /// Rotary frequencies, one per pair of a head's dimensions.
     inv_freq: Vec<f32>,
@@ -207,7 +209,7 @@ pub struct Engine {
     pub logits_all: Vec<f32>,
     /// The current matrix inputs, quantized (when the model's kernel is not `float`).
     qx: Vec<Q8Vec>,
-    /// Threads for the matrix-vector products.
+    /// Threads for the matrix-vector products, the attention and (in a batch) the per-token steps.
     pool: Pool,
     /// Some: every forward pass adds its time per phase here.
     pub profile: Option<PhaseTimes>,
@@ -318,39 +320,67 @@ impl Engine {
             self.rope_sin_cos.extend(self.inv_freq.iter().map(|&f| ((pos + t) as f32 * f).sin_cos()));
         }
 
+        // The per-token steps between the matrix products (norms, rotary
+        // positions, residual additions, SwiGLU, quantizing the next matrix
+        // input) run on the pool's threads, a token per job (`each_token`),
+        // with neighbouring steps of a token in one job. Each token's numbers
+        // go through the same functions in the same order as on one thread.
+        let threads = self.pool.threads();
+        self.norm_tmp.resize(threads * hd, 0.0);
         for (l, layer) in model.layers.iter().enumerate() {
-            // Attention.
-            for t in 0..n {
-                rmsnorm(&self.x[t * e..(t + 1) * e], &layer.attn_norm, c.rms_eps, &mut self.h[t * e..(t + 1) * e]);
+            // Attention. The previous layer's feed-forward output is added to
+            // the residual here, together with this layer's first norm.
+            {
+                let (x, h, qx, proj) = (SyncPtr(self.x.as_mut_ptr()), SyncPtr(self.h.as_mut_ptr()), SyncPtr(self.qx.as_mut_ptr()), &self.proj);
+                each_token(&self.pool, n, &|_, t| {
+                    // SAFETY: each token is run by one job only (`each_token`).
+                    let (xt, ht, qt) = unsafe { (part(x, t, e), part(h, t, e), &mut *qx.get().add(t)) };
+                    if l > 0 {
+                        for (x, p) in xt.iter_mut().zip(&proj[t * e..(t + 1) * e]) {
+                            *x += p;
+                        }
+                    }
+                    rmsnorm(xt, &layer.attn_norm, c.rms_eps, ht);
+                    quantize(model, ht, qt);
+                });
             }
             lap(&mut clock, &mut self.profile, work::NORMS);
-            quantize_all(model, &self.h, e, &mut self.qx);
             // The keys of every token, then their values.
             let (k, v) = self.kv.split_at_mut(n * kvd);
             model.matmuls(&self.pool, &mut [(&layer.wq, &mut self.q), (&layer.wk, k), (&layer.wv, v)], &self.h, &self.qx, n);
             lap(&mut clock, &mut self.profile, work::QKV);
-            if let Some(w) = &layer.q_norm {
-                for head in self.q.chunks_exact_mut(hd) {
-                    self.norm_tmp.copy_from_slice(head);
-                    rmsnorm(&self.norm_tmp, w, c.rms_eps, head);
-                }
+            {
+                let (q, kp, tmp) = (SyncPtr(self.q.as_mut_ptr()), SyncPtr(k.as_mut_ptr()), SyncPtr(self.norm_tmp.as_mut_ptr()));
+                let rope_sin_cos = &self.rope_sin_cos;
+                each_token(&self.pool, n, &|i, t| {
+                    // SAFETY: each token is run by one job only, and each
+                    // thread `i` has its own `head_dim` of scratch.
+                    let (qt, kt, tmp) = unsafe { (part(q, t, qd), part(kp, t, kvd), part(tmp, i, hd)) };
+                    if let Some(w) = &layer.q_norm {
+                        for head in qt.chunks_exact_mut(hd) {
+                            tmp.copy_from_slice(head);
+                            rmsnorm(tmp, w, c.rms_eps, head);
+                        }
+                    }
+                    if let Some(w) = &layer.k_norm {
+                        for head in kt.chunks_exact_mut(hd) {
+                            tmp.copy_from_slice(head);
+                            rmsnorm(tmp, w, c.rms_eps, head);
+                        }
+                    }
+                    let sc = &rope_sin_cos[t * half..(t + 1) * half];
+                    rope(sc, qt, hd, c.rope_neox);
+                    rope(sc, kt, hd, c.rope_neox);
+                    if model.kv.rotates() {
+                        model.kv.rotate(qt);
+                        model.kv.rotate(kt);
+                    }
+                });
             }
-            if let Some(w) = &layer.k_norm {
-                for head in k.chunks_exact_mut(hd) {
-                    self.norm_tmp.copy_from_slice(head);
-                    rmsnorm(&self.norm_tmp, w, c.rms_eps, head);
-                }
-            }
+            // The cache is written on this thread: `KvStore::slot_mut` takes
+            // the whole store mutably (and may grow it).
             for t in 0..n {
-                let (qt, kt) = (&mut self.q[t * qd..(t + 1) * qd], &mut k[t * kvd..(t + 1) * kvd]);
-                let sc = &self.rope_sin_cos[t * half..(t + 1) * half];
-                rope(sc, qt, hd, c.rope_neox);
-                rope(sc, kt, hd, c.rope_neox);
-                if model.kv.rotates() {
-                    model.kv.rotate(qt);
-                    model.kv.rotate(kt);
-                }
-                model.kv.write(kv.slot_mut(l, pos + t), kt, &v[t * kvd..(t + 1) * kvd]);
+                model.kv.write(kv.slot_mut(l, pos + t), &k[t * kvd..(t + 1) * kvd], &v[t * kvd..(t + 1) * kvd]);
             }
             lap(&mut clock, &mut self.profile, work::ROPE_CACHE);
 
@@ -358,7 +388,7 @@ impl Engine {
             // `per` query heads that share a key/value head.
             let n_ctx = pos + n;
             self.scores.resize(n * c.n_head * n_ctx, 0.0);
-            let per = heads_per_job(n * c.n_head, group, self.pool.threads());
+            let per = heads_per_job(n * c.n_head, group, threads);
             {
                 let (scores, att) = (SyncPtr(self.scores.as_mut_ptr()), SyncPtr(self.att_out.as_mut_ptr()));
                 let (kv_read, q_all): (&dyn KvStore, &[f32]) = (&*kv, &self.q);
@@ -385,33 +415,62 @@ impl Engine {
                 });
             }
             lap(&mut clock, &mut self.profile, work::ATTENTION);
-            quantize_all(model, &self.att_out, qd, &mut self.qx);
+            {
+                let (att, qx) = (&self.att_out, SyncPtr(self.qx.as_mut_ptr()));
+                each_token(&self.pool, n, &|_, t| {
+                    // SAFETY: each token is run by one job only.
+                    quantize(model, &att[t * qd..(t + 1) * qd], unsafe { &mut *qx.get().add(t) });
+                });
+            }
             model.matmuls(&self.pool, &mut [(&layer.wo, &mut self.proj)], &self.att_out, &self.qx, n);
             lap(&mut clock, &mut self.profile, work::ATTN_OUT);
-            for (x, p) in self.x.iter_mut().zip(&self.proj) {
-                *x += p;
-            }
 
-            // Feed-forward: down(silu(gate(h)) * up(h)).
-            for t in 0..n {
-                rmsnorm(&self.x[t * e..(t + 1) * e], &layer.ffn_norm, c.rms_eps, &mut self.h[t * e..(t + 1) * e]);
+            // Feed-forward: down(silu(gate(h)) * up(h)), after the residual
+            // addition of the attention's output and the second norm.
+            {
+                let (x, h, qx, proj) = (SyncPtr(self.x.as_mut_ptr()), SyncPtr(self.h.as_mut_ptr()), SyncPtr(self.qx.as_mut_ptr()), &self.proj);
+                each_token(&self.pool, n, &|_, t| {
+                    // SAFETY: each token is run by one job only.
+                    let (xt, ht, qt) = unsafe { (part(x, t, e), part(h, t, e), &mut *qx.get().add(t)) };
+                    for (x, p) in xt.iter_mut().zip(&proj[t * e..(t + 1) * e]) {
+                        *x += p;
+                    }
+                    rmsnorm(xt, &layer.ffn_norm, c.rms_eps, ht);
+                    quantize(model, ht, qt);
+                });
             }
             lap(&mut clock, &mut self.profile, work::NORMS);
-            quantize_all(model, &self.h, e, &mut self.qx);
             model.matmuls(&self.pool, &mut [(&layer.w_gate, &mut self.gate), (&layer.w_up, &mut self.up)], &self.h, &self.qx, n);
             lap(&mut clock, &mut self.profile, work::FFN_GATE_UP);
-            for (g, u) in self.gate.iter_mut().zip(&self.up) {
-                *g = *g / (1.0 + (-*g).exp()) * u;
+            {
+                let (gate, up, qx) = (SyncPtr(self.gate.as_mut_ptr()), &self.up, SyncPtr(self.qx.as_mut_ptr()));
+                let f = c.n_ff;
+                each_token(&self.pool, n, &|_, t| {
+                    // SAFETY: each token is run by one job only.
+                    let (gt, qt) = unsafe { (part(gate, t, f), &mut *qx.get().add(t)) };
+                    for (g, u) in gt.iter_mut().zip(&up[t * f..(t + 1) * f]) {
+                        *g = *g / (1.0 + (-*g).exp()) * u;
+                    }
+                    quantize(model, gt, qt);
+                });
             }
             lap(&mut clock, &mut self.profile, work::NORMS);
-            quantize_all(model, &self.gate, c.n_ff, &mut self.qx);
             model.matmuls(&self.pool, &mut [(&layer.w_down, &mut self.proj)], &self.gate, &self.qx, n);
             lap(&mut clock, &mut self.profile, work::FFN_DOWN);
-            for (x, p) in self.x.iter_mut().zip(&self.proj) {
-                *x += p;
-            }
-            lap(&mut clock, &mut self.profile, work::NORMS);
         }
+        // The last layer's feed-forward output into the residual (the other
+        // layers' are added at the start of the next layer).
+        if !model.layers.is_empty() {
+            let (x, proj) = (SyncPtr(self.x.as_mut_ptr()), &self.proj);
+            each_token(&self.pool, n, &|_, t| {
+                // SAFETY: each token is run by one job only.
+                let xt = unsafe { part(x, t, e) };
+                for (x, p) in xt.iter_mut().zip(&proj[t * e..(t + 1) * e]) {
+                    *x += p;
+                }
+            });
+        }
+        lap(&mut clock, &mut self.profile, work::NORMS);
 
         match want {
             Logits::None => {}
@@ -421,10 +480,15 @@ impl Engine {
                 model.matmuls(&self.pool, &mut [(&model.out, &mut self.logits)], &self.h[..e], &self.qx[..1], 1);
             }
             Logits::All => {
-                for t in 0..n {
-                    rmsnorm(&self.x[t * e..(t + 1) * e], &model.out_norm, c.rms_eps, &mut self.h[t * e..(t + 1) * e]);
+                {
+                    let (x, h, qx) = (&self.x, SyncPtr(self.h.as_mut_ptr()), SyncPtr(self.qx.as_mut_ptr()));
+                    each_token(&self.pool, n, &|_, t| {
+                        // SAFETY: each token is run by one job only.
+                        let (ht, qt) = unsafe { (part(h, t, e), &mut *qx.get().add(t)) };
+                        rmsnorm(&x[t * e..(t + 1) * e], &model.out_norm, c.rms_eps, ht);
+                        quantize(model, ht, qt);
+                    });
                 }
-                quantize_all(model, &self.h, e, &mut self.qx);
                 self.logits_all.resize(n * c.n_vocab, 0.0);
                 model.matmuls(&self.pool, &mut [(&model.out, &mut self.logits_all)], &self.h, &self.qx, n);
                 self.logits.copy_from_slice(&self.logits_all[(n - 1) * c.n_vocab..]);
@@ -492,6 +556,37 @@ fn quantize(model: &Model, x: &[f32], qx: &mut Q8Vec) {
     if model.quantizes() && x.len() % crate::quant::QK == 0 {
         qx.quantize(x);
     }
+}
+
+/// Run `f(i, t)` once for each token `t` of `0..n`, `i` being the index of
+/// the thread that runs it: on the pool's threads, a token at a time, when
+/// there are several tokens; on this thread (as thread 0) for a single token,
+/// where waking the pool would cost more than the step.
+fn each_token(pool: &Pool, n: usize, f: &(dyn Fn(usize, usize) + Sync)) {
+    if n == 1 || pool.threads() == 1 {
+        for t in 0..n {
+            f(0, t);
+        }
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    pool.run(&|i| loop {
+        let t = next.fetch_add(1, Ordering::Relaxed);
+        if t >= n {
+            break;
+        }
+        f(i, t);
+    });
+}
+
+/// Part `t` (of `len` values) of a buffer that the pool's jobs share.
+///
+/// # Safety
+/// The buffer holds at least `(t + 1) * len` values, and no other reference
+/// to that part is in use while the returned one is (each token is handed to
+/// one job only: `each_token`).
+unsafe fn part<'a, T>(p: SyncPtr<T>, t: usize, len: usize) -> &'a mut [T] {
+    unsafe { std::slice::from_raw_parts_mut(p.get().add(t * len), len) }
 }
 
 pub use crate::sample::{Sampler, Sampling};

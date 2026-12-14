@@ -10,9 +10,14 @@
 //! over and over. Random weights with small block scales; the inputs are
 //! quantized once. `--formats=Q6_K,Q8_0` runs only those; `--tiny-scales` uses
 //! block scales that are subnormal in f16, as in many real Q6_K tensors.
+//! `--batch=N` multiplies every row with N inputs at once, as a prompt does
+//! (the four-input tiles, or the i8mm kernel's pairs for Q8_0); GMAC/s then
+//! counts all N. With the `i8mm` kernel, Q8_0 runs four rows at a time as the
+//! engine does (`i8mm::rows_q8_one`, `i8mm::rows_q8`).
 
 use airt_engine::blocks::DType;
-use airt_engine::quant::{dot_row, f32_to_f16_bits, Kernel, Q8Vec};
+use airt_engine::i8mm::{self, Q8Pairs};
+use airt_engine::quant::{dot_row, f32_to_f16_bits, Kernel, Q8Batch, Q8Vec};
 use std::time::Instant;
 
 /// A row-major matrix of random blocks, `bytes` long at least, whole rows.
@@ -43,14 +48,30 @@ fn matrix(dtype: DType, cols: usize, bytes: usize, seed: u64, scale: f32) -> (Ve
     (m, rows)
 }
 
-/// Seconds for `reps` passes over every row of `m`, and the sum (kept so the work is not optimized away).
-fn run(kernel: Kernel, dtype: DType, m: &[u8], rows: usize, x: &Q8Vec, reps: usize) -> (f64, f32) {
+/// Seconds for `reps` passes over every row of `m` with every input of `xs`,
+/// and the sum (kept so the work is not optimized away).
+fn run(kernel: Kernel, dtype: DType, m: &[u8], rows: usize, xs: &[Q8Vec], reps: usize) -> (f64, f32) {
     let row_bytes = m.len() / rows;
     let mut sum = 0f32;
+    let i8mm = kernel == Kernel::I8mm && dtype == DType::Q8_0;
+    let mut pairs = Q8Pairs::default();
+    let batch = Q8Batch::new(xs);
     let t = Instant::now();
     for _ in 0..reps {
-        for r in 0..rows {
-            sum += dot_row(kernel, dtype, &m[r * row_bytes..(r + 1) * row_bytes], x);
+        if i8mm && xs.len() == 1 {
+            i8mm::rows_q8_one(m, row_bytes, &xs[0], |_, v| sum += v);
+        } else if i8mm {
+            // Laid out per pass over the matrix, as the engine does per matrix call.
+            pairs.fill(xs);
+            i8mm::rows_q8(m, row_bytes, &pairs, |_, _, v| sum += v);
+        } else if xs.len() == 1 {
+            for r in 0..rows {
+                sum += dot_row(kernel, dtype, &m[r * row_bytes..(r + 1) * row_bytes], &xs[0]);
+            }
+        } else {
+            for r in 0..rows {
+                batch.dot_row(kernel, dtype, &m[r * row_bytes..(r + 1) * row_bytes], |_, v| sum += v);
+            }
         }
     }
     (t.elapsed().as_secs_f64(), sum)
@@ -73,6 +94,7 @@ fn read_gbs(buf: &[u8], reps: usize) -> (f64, u64) {
 }
 
 fn main() {
+    airt_engine::probe_main_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let num = |name: &str, default: usize| args.iter().find_map(|a| a.strip_prefix(name)).map_or(default, |v| v.parse().expect("a number"));
     let cols = num("--cols=", 2048);
@@ -83,14 +105,20 @@ fn main() {
     let scale = if args.iter().any(|a| a == "--tiny-scales") { 2e-5 } else { 0.01 };
     let only: Option<Vec<String>> = args.iter().find_map(|a| a.strip_prefix("--formats=")).map(|v| v.split(',').map(str::to_string).collect());
     let kernel = Kernel::from_env();
-    let x: Vec<f32> = (0..cols).map(|i| ((i * 7919) % 2001) as f32 / 500.0 - 2.0).collect();
-    let mut q = Q8Vec::new();
-    q.quantize(&x);
+    let inputs = num("--batch=", 1).max(1);
+    let q: Vec<Q8Vec> = (0..inputs)
+        .map(|t| {
+            let x: Vec<f32> = (0..cols).map(|i| (((i + 31 * t) * 7919) % 2001) as f32 / 500.0 - 2.0).collect();
+            let mut q = Q8Vec::new();
+            q.quantize(&x);
+            q
+        })
+        .collect();
 
     let big = vec![1u8; mib << 20];
     let (gbs, chk) = read_gbs(&big, 3);
     drop(big);
-    println!("kernel {kernel}, rows of {cols} values, block scales {scale}, one thread; plain reading of {mib} MiB: {gbs:.2} GB/s ({chk})");
+    println!("kernel {}, rows of {cols} values, {inputs} input(s), block scales {scale}, one thread; plain reading of {mib} MiB: {gbs:.2} GB/s ({chk})", kernel.describe());
     println!("{:<6} {:<7} {:>10} {:>9} {:>10} {:>9}", "format", "weights", "GMAC/s", "GB/s", "ns/row", "bytes/MAC");
     let mut keep = 0f32;
     for dtype in [DType::Q8_0, DType::Q4K, DType::Q6K] {
@@ -104,11 +132,11 @@ fn main() {
             let reps = ((0.5 / warm.max(1e-6)) as usize).clamp(3, 100_000);
             let (secs, s) = run(kernel, dtype, &m, rows, &q, reps);
             keep += s;
-            let macs = (rows * cols * reps) as f64;
+            let macs = (rows * cols * reps * inputs) as f64;
             println!(
                 "{:<6} {:<7} {:>10.2} {:>9.2} {:>10.1} {:>9.3}",
                 dtype.to_string(), label, macs / secs / 1e9, m.len() as f64 * reps as f64 / secs / 1e9,
-                secs * 1e9 / (rows * reps) as f64, m.len() as f64 / (rows * cols) as f64
+                secs * 1e9 / (rows * reps) as f64, m.len() as f64 / (rows * cols * inputs) as f64
             );
         }
     }

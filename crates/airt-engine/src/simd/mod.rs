@@ -91,7 +91,7 @@ pub fn dot_row(kernel: Kernel, dtype: DType, row: &[u8], x: &Q8Vec) -> f32 {
             #[cfg(target_arch = "aarch64")]
             Kernel::Neon => neon::dot_row(dtype, row, x),
             #[cfg(target_arch = "aarch64")]
-            Kernel::Dotprod => dotprod::dot_row(dtype, row, x),
+            Kernel::Dotprod | Kernel::I8mm => dotprod::dot_row(dtype, row, x),
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx2 => avx2::dot_row_fast(dtype, row, x),
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -123,7 +123,7 @@ pub fn dot_row_x4(kernel: Kernel, dtype: DType, row: &[u8], x: &Q8x4) -> [f32; 4
             #[cfg(target_arch = "aarch64")]
             Kernel::Neon => neon::dot_row_x4(dtype, row, x),
             #[cfg(target_arch = "aarch64")]
-            Kernel::Dotprod => dotprod::dot_row_x4(dtype, row, x),
+            Kernel::Dotprod | Kernel::I8mm => dotprod::dot_row_x4(dtype, row, x),
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx2 => avx2::dot_row_x4(dtype, row, x),
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]

@@ -1198,6 +1198,9 @@ fn die(message: &str) -> ! {
 }
 
 fn main() {
+    // First: a copy of airtd started as the i8mm probe (the engine starts one on
+    // arm64 Linux when the OS does not report i8mm) answers and exits here.
+    airt_engine::probe_main_hook();
     // Socket, swap file and audit log: AIRT_SOCKET, AIRT_SWAP, AIRT_AUDIT_LOG, else in the
     // private runtime directory (made 0700 here, refused if anyone else could use it).
     let env_path = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
@@ -1298,7 +1301,7 @@ fn main() {
         match runtime.load_model(&path, &path) {
             Response::ModelLoaded { name, file_mib, load_ms, .. } => {
                 let (threads, kernel, cache, chat) = runtime.llm.as_ref().map_or((1, "?".to_string(), "?".to_string(), "?".to_string()), |l| {
-                    (l.threads(), l.model.kernel().to_string(), l.model.kv.format.to_string(), format!("{:?}", l.format()))
+                    (l.threads(), l.model.kernel().describe(), l.model.kv.format.to_string(), format!("{:?}", l.format()))
                 });
                 println!("airtd: model {name} loaded from {path} ({file_mib} MiB, {load_ms} ms; {kernel} kernel, {threads} threads, {cache} cache, chat format {chat})")
             }

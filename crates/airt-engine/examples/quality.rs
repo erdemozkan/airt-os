@@ -18,6 +18,8 @@ fn fail(msg: &str) -> ! {
 }
 
 fn main() {
+    // First: a copy of this binary started as the i8mm probe answers and exits here.
+    airt_engine::probe_main_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.iter().find_map(|a| a.strip_prefix(name)).map(str::to_string);
     let Some(path) = args.iter().find(|a| !a.starts_with("--")) else {

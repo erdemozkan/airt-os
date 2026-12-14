@@ -9,6 +9,7 @@
 //!
 //! | kernel    | where                                   | per 32 weights |
 //! |-----------|-----------------------------------------|----------------|
+//! | `i8mm`    | arm64 with SMMLA and SDOT (M2+, A715+)  | 1/2 matrix multiply per input (batches) |
 //! | `dotprod` | arm64 with SDOT (Pi 5, Jetson Orin, M1+) | 2 dot products |
 //! | `neon`    | any arm64 (Pi 4), and unkernel's kwemu  | widening multiply-adds |
 //! | `avx2`    | x86-64 with AVX2 and FMA (2013+)        | 1 multiply-add pair |
@@ -16,13 +17,19 @@
 //! | `scalar`  | anything else                           | plain Rust     |
 //! | `float`   | the old reference: weights times f32    | no quantized input |
 //!
-//! `AIRT_KERNEL=float|scalar|neon|dotprod|avx2|simd128` picks one by name
+//! `AIRT_KERNEL=float|scalar|neon|dotprod|i8mm|avx2|simd128` picks one by name
 //! (for tests and comparisons); a kernel the CPU cannot run is refused and the
 //! best one is used. WebAssembly has no run-time feature detection: a module
 //! that uses SIMD instructions does not load at all where they are missing, so
 //! `simd128` exists only in modules compiled with `-C target-feature=+simd128`. The `neon` kernel only uses instructions that kwemu, unkernel's
 //! arm64 emulator, compiles to WebAssembly (SMULL/SMLAL, SXTL, ADD, ADDV),
 //! so the same binary is fast there and on hardware.
+//!
+//! `i8mm` (see the `i8mm` module) adds up each output in `dot_scalar`'s
+//! order, as `neon` and `simd128` do, so those three give the same numbers to
+//! the bit; for the 4-, 5- and 6-bit formats it runs the `dotprod` code. It is
+//! also used where a Linux guest is not told about i8mm but runs it (Apple's
+//! hypervisor), when a startup probe says so (`probe_main_hook`).
 //!
 //! A batch of inputs (a prompt, drafted tokens) goes through the multi-input
 //! kernels (`Q8Batch`, `dot_row_x4`): each block of weights is decoded once
@@ -45,10 +52,11 @@ pub enum Kernel {
     Dotprod,
     Avx2,
     Simd128,
+    I8mm,
 }
 
 impl Kernel {
-    pub const ALL: [Kernel; 6] = [Kernel::Float, Kernel::Scalar, Kernel::Neon, Kernel::Dotprod, Kernel::Avx2, Kernel::Simd128];
+    pub const ALL: [Kernel; 7] = [Kernel::Float, Kernel::Scalar, Kernel::Neon, Kernel::Dotprod, Kernel::Avx2, Kernel::Simd128, Kernel::I8mm];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -58,6 +66,7 @@ impl Kernel {
             Kernel::Dotprod => "dotprod",
             Kernel::Avx2 => "avx2",
             Kernel::Simd128 => "simd128",
+            Kernel::I8mm => "i8mm",
         }
     }
 
@@ -73,6 +82,9 @@ impl Kernel {
             Kernel::Neon => true,
             #[cfg(target_arch = "aarch64")]
             Kernel::Dotprod => std::arch::is_aarch64_feature_detected!("dotprod"),
+            // SMMLA where the OS reports i8mm or a probe found it, and SDOT.
+            #[cfg(target_arch = "aarch64")]
+            Kernel::I8mm => crate::i8mm::available(),
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx2 => is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"),
             // Fixed when the module is compiled (see the module comment).
@@ -84,7 +96,7 @@ impl Kernel {
 
     /// The fastest kernel this CPU can run.
     pub fn best() -> Kernel {
-        [Kernel::Dotprod, Kernel::Avx2, Kernel::Simd128, Kernel::Neon].into_iter().find(|k| k.available()).unwrap_or(Kernel::Scalar)
+        [Kernel::I8mm, Kernel::Dotprod, Kernel::Avx2, Kernel::Simd128, Kernel::Neon].into_iter().find(|k| k.available()).unwrap_or(Kernel::Scalar)
     }
 
     /// `AIRT_KERNEL` if it names a kernel this CPU can run, else the best one.
@@ -92,6 +104,17 @@ impl Kernel {
         match std::env::var("AIRT_KERNEL").ok().as_deref().and_then(Kernel::parse) {
             Some(k) if k.available() => k,
             _ => Kernel::best(),
+        }
+    }
+}
+
+impl Kernel {
+    /// The name, and for `i8mm` found by the startup probe " (probed)".
+    pub fn describe(self) -> String {
+        if self == Kernel::I8mm && crate::i8mm::probed() {
+            format!("{self} (probed)")
+        } else {
+            self.name().to_string()
         }
     }
 }
@@ -323,6 +346,9 @@ pub fn dot_q8_x4(kernel: Kernel, row: &[u8], x: &Q8x4) -> [f32; 4] {
         #[cfg(target_arch = "aarch64")]
         // SAFETY: lengths checked above; the caller chose an available kernel.
         Kernel::Dotprod => unsafe { neon::dot_sdot_x4(row, x) },
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: lengths checked above; the caller chose an available kernel (which has SDOT).
+        Kernel::I8mm => unsafe { crate::i8mm::arm::dot_x4(row, x) },
         #[cfg(target_arch = "x86_64")]
         // SAFETY: lengths checked above; the caller chose an available kernel.
         Kernel::Avx2 => unsafe { avx2::dot_x4(row, x) },
@@ -355,6 +381,9 @@ pub fn dot_q8(kernel: Kernel, row: &[u8], x: &Q8Vec) -> f32 {
         #[cfg(target_arch = "aarch64")]
         // SAFETY: lengths checked above; the caller chose an available kernel.
         Kernel::Dotprod => unsafe { neon::dot_sdot(row, &x.qs, &x.d) },
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: lengths checked above; the caller chose an available kernel (which has SDOT).
+        Kernel::I8mm => unsafe { crate::i8mm::arm::dot(row, &x.qs, &x.d) },
         #[cfg(target_arch = "x86_64")]
         // SAFETY: lengths checked above; the caller chose an available kernel.
         Kernel::Avx2 => unsafe { avx2::dot(row, &x.qs, &x.d) },
@@ -844,8 +873,8 @@ mod tests {
                 let got = dot_q8(k, &row, &q);
                 let tol = 1e-5 * want.abs().max(1.0);
                 assert!((got - want).abs() <= tol, "{k} on {blocks} blocks: {got} vs {want}");
-                if matches!(k, Kernel::Neon | Kernel::Simd128) {
-                    // These two add up blocks in the scalar kernel's order.
+                if matches!(k, Kernel::Neon | Kernel::Simd128 | Kernel::I8mm) {
+                    // These add up blocks in the scalar kernel's order.
                     assert_eq!(got.to_bits(), want.to_bits(), "{k} on {blocks} blocks rounds differently");
                 }
             }

@@ -354,7 +354,7 @@ pub fn preset(name: &str) -> Option<Device> {
 /// Instructions per multiply-add of a matrix product in `dtype` on `kernel`,
 /// one input at a time or `batched` (four inputs per pass over the weights),
 /// as counted under kwemu for neon and the compiler-vectorized scalar kernel
-/// (`COST-MODEL.md`); dotprod, avx2 and float are rough ratios to neon. Used
+/// (`COST-MODEL.md`); dotprod, i8mm, avx2 and float are rough ratios to neon. Used
 /// for a kernel other than the device's own (`Device::with_kernel`).
 pub fn insns_per_mac(kernel: Kernel, dtype: DType, batched: bool) -> f64 {
     // neon, measured: Q8_0 1.00 / 0.65, Q4_K 1.00, Q6_K 1.10-1.28.
@@ -370,6 +370,11 @@ pub fn insns_per_mac(kernel: Kernel, dtype: DType, batched: bool) -> f64 {
         Kernel::Neon | Kernel::Simd128 => neon,
         Kernel::Scalar => neon * 1.08,
         Kernel::Dotprod => neon * 0.6,
+        // SMMLA for batched Q8_0 (an estimate: 115-119 against dotprod's 73-77 GMAC/s per
+        // core in a one-thread microbenchmark, 2026-12-14); one input and the other
+        // formats run SDOT code as dotprod does.
+        Kernel::I8mm if batched && dtype == DType::Q8_0 => neon * 0.6 / 1.55,
+        Kernel::I8mm => neon * 0.6,
         Kernel::Avx2 => neon * 0.55,
         Kernel::Float => neon * 2.0,
     }

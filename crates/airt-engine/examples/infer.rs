@@ -351,6 +351,8 @@ fn new_store(model: &Model, kind: &str, flags: &[String]) -> Box<dyn KvStore> {
 }
 
 fn main() {
+    // First: a copy of this binary started as the i8mm probe answers and exits here.
+    airt_engine::probe_main_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let tokenize_only = args.iter().any(|a| a == "--tokenize");
     let profile = args.iter().any(|a| a == "--profile");
@@ -376,7 +378,7 @@ fn main() {
     let c = &model.cfg;
     eprintln!(
         "model: {} ({}), kernel {}, cache {}, {} layers, width {}, {} heads ({} key/value), vocabulary {}, {} MiB, cache {} KiB/token, loaded in {:.0} ms",
-        c.name, c.arch, model.kernel(), model.kv.format, c.n_layer, c.n_embd, c.n_head, c.n_kv_head, c.n_vocab,
+        c.name, c.arch, model.kernel().describe(), model.kv.format, c.n_layer, c.n_embd, c.n_head, c.n_kv_head, c.n_vocab,
         model.file_bytes() >> 20, model.kv_bytes_per_token() >> 10, t0.elapsed().as_secs_f64() * 1e3
     );
 

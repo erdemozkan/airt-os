@@ -1,0 +1,662 @@
+//! The `i8mm` kernel for Q8_0 matrices: arm64's SMMLA (FEAT_I8MM), which
+//! multiplies a 2x8 block of signed bytes with another 2x8 block (transposed)
+//! into four 32-bit sums in one instruction.
+//!
+//! A batch's inputs are interleaved in pairs (`Q8Pairs`), eight bytes of one
+//! input, then eight of the other; two weight rows are interleaved the same way
+//! in registers. One SMMLA then gives the four sums (row 0 and 1) x (input 0
+//! and 1), and a tile of 4 rows x 8 inputs is 32 SMMLAs per block of 32
+//! weights. A single input (writing an answer) goes through SDOT, four rows at
+//! a time with the input's block loaded once.
+//!
+//! Every output is computed with the plain sequential recipe of `dot_scalar`,
+//! `neon` and `simd128`: per block an exact integer sum, then
+//! `s += (dw * dx) * isum` with the blocks in order. So the results equal
+//! those kernels' to the bit, for any batch, tile and thread count, and a
+//! batch equals its inputs one at a time. (`dotprod` sums in two float
+//! vectors and differs by about 1 part in 100,000.)
+//!
+//! **Detection.** The OS says whether the CPU has i8mm. Under Apple's
+//! Hypervisor.framework (libkrun, QEMU HVF) a Linux guest is not told
+//! (`/proc/cpuinfo` lists no `i8mm`) while SMMLA runs correctly. So on arm64
+//! Linux a binary may opt in to a probe: it calls [`probe_main_hook`] as the
+//! first thing in `main`; when the OS says no, the engine then runs a copy of
+//! that binary (`/proc/self/exe`) with `AIRT_I8MM_PROBE=1`, which the hook
+//! turns into running this kernel on known inputs, printing one line and
+//! exiting. A crash (SIGILL on a CPU without i8mm), a wrong result, a timeout
+//! or any failure to start it means no i8mm, and the kernel is not used. The
+//! answer is kept for the life of the process. SMMLA never runs in the
+//! process itself before such a check said yes; a binary that does not call
+//! the hook is never started as a probe, and only uses i8mm when the OS
+//! reports it.
+
+use crate::quant::{Q8Vec, Q8_BLOCK_BYTES, QK};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+
+/// The variable that turns a binary that calls `probe_main_hook` into the probe.
+pub const PROBE_ENV: &str = "AIRT_I8MM_PROBE";
+/// What a probe prints when the kernel ran and gave the right numbers.
+const PROBE_OK: &str = "airt-i8mm-probe: ok";
+
+/// Set by `probe_main_hook`: this binary handles the probe variable.
+static HOOKED: AtomicBool = AtomicBool::new(false);
+/// Whether SMMLA may run here, and whether a probe said so (not the OS).
+static DETECTED: OnceLock<Option<Source>> = OnceLock::new();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+enum Source {
+    Os,
+    Probe,
+}
+
+/// Call this first in `main` of a binary that should find i8mm where the OS
+/// hides it (see the module comment). In a probe child (`AIRT_I8MM_PROBE=1`)
+/// it runs the kernel on known inputs, prints one line and exits: 0 when the
+/// results are right, 1 otherwise (a CPU without i8mm stops it with SIGILL).
+/// Otherwise it records that this binary may be started as a probe, and
+/// returns.
+pub fn probe_main_hook() {
+    if std::env::var_os(PROBE_ENV).is_some_and(|v| v == "1") {
+        // Also on a Mac (where the engine never starts a probe), to try it by hand.
+        let ok = cfg!(target_arch = "aarch64") && self_test();
+        if ok {
+            println!("{PROBE_OK}");
+        }
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    HOOKED.store(true, Ordering::Relaxed);
+}
+
+/// Whether the i8mm kernel may run here (SDOT too: a single input uses it).
+pub(crate) fn available() -> bool {
+    detected().is_some()
+}
+
+/// Whether i8mm is used because a probe found it (the OS did not report it).
+pub fn probed() -> bool {
+    detected() == Some(Source::Probe)
+}
+
+fn detected() -> Option<Source> {
+    *DETECTED.get_or_init(detect)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn detect() -> Option<Source> {
+    if !std::arch::is_aarch64_feature_detected!("dotprod") {
+        return None;
+    }
+    if std::arch::is_aarch64_feature_detected!("i8mm") {
+        return Some(Source::Os);
+    }
+    (cfg!(target_os = "linux") && HOOKED.load(Ordering::Relaxed) && run_probe()).then_some(Source::Probe)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn detect() -> Option<Source> {
+    None
+}
+
+/// Start this binary as a probe and wait (at most 5 s) for its answer.
+#[cfg(target_arch = "aarch64")]
+fn run_probe() -> bool {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    // /proc/self/exe runs even when the file was replaced since this process started.
+    let Ok(mut child) = Command::new("/proc/self/exe")
+        .env(PROBE_ENV, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if start.elapsed() < Duration::from_secs(5) => std::thread::sleep(Duration::from_millis(2)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut out);
+    }
+    status.is_some_and(|s| s.success()) && out.lines().any(|l| l == PROBE_OK)
+}
+
+/// Run the kernels on fixed pseudo-random inputs (and one SMMLA on known
+/// numbers) and compare with `dot_scalar`. Executes SMMLA: only for a probe
+/// child, or where `available()` said yes.
+fn self_test() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SMMLA of a 2x8 block of ones with [1..8; -1..-8]: [36, -36, 36, -36].
+        let a = [1i8; 16];
+        let b: [i8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, -1, -2, -3, -4, -5, -6, -7, -8];
+        // SAFETY: only reached in a probe child or after detection (see above).
+        if unsafe { arm::smmla_once(&a, &b) } != [36, -36, 36, -36] {
+            return false;
+        }
+        let (blocks, nrows) = (5, 6);
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut rows = Vec::new();
+        for _ in 0..nrows * blocks {
+            rows.extend_from_slice(&crate::quant::f32_to_f16_bits(0.001 + (next() % 1000) as f32 * 1e-5).to_le_bytes());
+            rows.extend((0..QK).map(|_| next() as u8));
+        }
+        let xs: Vec<Q8Vec> = (0..5)
+            .map(|_| {
+                let v: Vec<f32> = (0..blocks * QK).map(|_| (next() % 2001) as f32 / 400.0 - 2.5).collect();
+                let mut q = Q8Vec::new();
+                q.quantize(&v);
+                q
+            })
+            .collect();
+        let rb = blocks * Q8_BLOCK_BYTES;
+        let mut got = vec![f32::NAN; nrows * xs.len()];
+        let mut pairs = Q8Pairs::default();
+        pairs.fill(&xs);
+        // SAFETY: as above.
+        unsafe { arm::rows_pairs(&rows, rb, &pairs, |r, t, v| got[t * nrows + r] = v) };
+        let want = |r: usize, t: usize| crate::quant::dot_scalar(&rows[r * rb..(r + 1) * rb], &xs[t].qs, &xs[t].d);
+        (0..nrows).all(|r| (0..xs.len()).all(|t| got[t * nrows + r].to_bits() == want(r, t).to_bits()))
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+/// The inputs of a batch interleaved in pairs for SMMLA: for pair p and block
+/// b, 64 bytes `[x0 0..8 | x1 0..8 | x0 8..16 | x1 8..16 | ... ]` and the
+/// scales `[d0, d1, d0, d1]`. An odd last input is paired with itself (the
+/// second copy is computed, not used). Kept between calls to reuse its memory.
+#[derive(Debug, Default, Clone)]
+pub struct Q8Pairs {
+    qs: Vec<u64>,
+    d: Vec<f32>,
+    blocks: usize,
+    n: usize,
+}
+
+impl Q8Pairs {
+    /// Lay out `xs` (at least one input, all of one length).
+    pub fn fill(&mut self, xs: &[Q8Vec]) {
+        assert!(!xs.is_empty(), "Q8Pairs: no inputs");
+        let blocks = xs[0].d.len();
+        assert!(xs.iter().all(|x| x.d.len() == blocks && x.qs.len() == blocks * QK), "Q8Pairs: inputs of different lengths");
+        let pairs = xs.len().div_ceil(2);
+        self.qs.resize(pairs * blocks * 8, 0);
+        self.d.resize(pairs * blocks * 4, 0.0);
+        self.blocks = blocks;
+        self.n = xs.len();
+        for p in 0..pairs {
+            let (x0, x1) = (&xs[2 * p], &xs[(2 * p + 1).min(xs.len() - 1)]);
+            let word = |x: &Q8Vec, i: usize| {
+                let b: [u8; 8] = std::array::from_fn(|j| x.qs[8 * i + j] as u8);
+                u64::from_ne_bytes(b)
+            };
+            let qs = &mut self.qs[p * blocks * 8..(p + 1) * blocks * 8];
+            for (i, w) in qs.chunks_exact_mut(2).enumerate() {
+                w[0] = word(x0, i);
+                w[1] = word(x1, i);
+            }
+            for (b, d) in self.d[p * blocks * 4..(p + 1) * blocks * 4].chunks_exact_mut(4).enumerate() {
+                d.copy_from_slice(&[x0.d[b], x1.d[b], x0.d[b], x1.d[b]]);
+            }
+        }
+    }
+
+    /// Inputs (not pairs).
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// Blocks of 32 values per input.
+    pub fn blocks(&self) -> usize {
+        self.blocks
+    }
+}
+
+/// `count` Q8_0 rows (`rows`, each `row_bytes`, one after another) times every
+/// input of `x`: `put(row, input, value)`, each value equal to the bit to
+/// `dot_scalar`'s.
+///
+/// Panics unless the i8mm kernel is available (`Kernel::I8mm.available()`).
+pub fn rows_q8(rows: &[u8], row_bytes: usize, x: &Q8Pairs, put: impl FnMut(usize, usize, f32)) {
+    assert!(available(), "the i8mm kernel is not available on this CPU");
+    assert!(row_bytes == x.blocks * Q8_BLOCK_BYTES && rows.len().is_multiple_of(row_bytes) && !x.is_empty(), "i8mm rows_q8 shape");
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: shapes checked above; i8mm and dotprod are available.
+    unsafe {
+        arm::rows_pairs(rows, row_bytes, x, put)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = put;
+        unreachable!()
+    }
+}
+
+/// `rows_q8` for one input (writing an answer): `put(row, value)`.
+pub fn rows_q8_one(rows: &[u8], row_bytes: usize, x: &Q8Vec, put: impl FnMut(usize, f32)) {
+    assert!(available(), "the i8mm kernel is not available on this CPU");
+    assert!(row_bytes == x.d.len() * Q8_BLOCK_BYTES && x.qs.len() == x.d.len() * QK && rows.len().is_multiple_of(row_bytes), "i8mm rows_q8_one shape");
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: shapes checked above; dotprod is available (part of `available`).
+    unsafe {
+        arm::rows_one(rows, row_bytes, x, put)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = put;
+        unreachable!()
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) mod arm {
+    use super::{Q8Pairs, Q8Vec, Q8_BLOCK_BYTES, QK};
+    use crate::quant::f16_scale;
+    use core::arch::aarch64::*;
+
+    /// `acc + a * b^T` for 2x8 byte blocks a and b (SMMLA, FEAT_I8MM): lanes
+    /// `[a0.b0, a0.b1, a1.b0, a1.b1]`.
+    #[inline(always)]
+    unsafe fn smmla(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+        let mut r = acc;
+        // SAFETY: only called from functions that require i8mm.
+        unsafe {
+            core::arch::asm!(
+                "smmla {r:v}.4s, {a:v}.16b, {b:v}.16b",
+                r = inout(vreg) r, a = in(vreg) a, b = in(vreg) b,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+        }
+        r
+    }
+
+    /// `acc + dot(a, b)` per group of four bytes (SDOT, FEAT_DotProd).
+    #[inline(always)]
+    pub(crate) unsafe fn sdot(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+        let mut r = acc;
+        // SAFETY: only called from functions that require dotprod.
+        unsafe {
+            core::arch::asm!(
+                "sdot {r:v}.4s, {a:v}.16b, {b:v}.16b",
+                r = inout(vreg) r, a = in(vreg) a, b = in(vreg) b,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+        }
+        r
+    }
+
+    /// One SMMLA of `a` and `b` into zeros (the probe's first check).
+    #[target_feature(enable = "neon,i8mm")]
+    pub(super) unsafe fn smmla_once(a: &[i8; 16], b: &[i8; 16]) -> [i32; 4] {
+        // SAFETY: 16 readable bytes each; the caller checked i8mm.
+        unsafe { core::mem::transmute(smmla(vdupq_n_s32(0), vld1q_s8(a.as_ptr()), vld1q_s8(b.as_ptr()))) }
+    }
+
+    #[inline(always)]
+    unsafe fn scale(blk: *const u8) -> f32 {
+        // SAFETY: the caller hands a block's first two bytes.
+        f16_scale(u16::from_le(unsafe { (blk as *const u16).read_unaligned() }))
+    }
+
+    /// Rows `rows[0..4]` (pairs 0-1 and 2-3) times `P` pairs of inputs from
+    /// pair `p0`: per row pair and input pair, lanes `[r0 x0, r0 x1, r1 x0, r1 x1]`.
+    #[allow(clippy::needless_range_loop)]
+    #[target_feature(enable = "neon,i8mm")]
+    unsafe fn tile<const P: usize>(rows: [*const u8; 4], x: &Q8Pairs, p0: usize) -> [[float32x4_t; P]; 2] {
+        let n = x.blocks;
+        let (xq, xd) = (x.qs.as_ptr() as *const i8, x.d.as_ptr());
+        let mut s = [[vdupq_n_f32(0.0); P]; 2];
+        for b in 0..n {
+            // SAFETY: the caller checked that every row holds n blocks and that
+            // pairs p0..p0 + P exist.
+            unsafe {
+                let mut a = [[vdupq_n_s8(0); 4]; 2];
+                let mut ws = [vdupq_n_f32(0.0); 2];
+                for rp in 0..2 {
+                    let b0 = rows[2 * rp].add(b * Q8_BLOCK_BYTES);
+                    let b1 = rows[2 * rp + 1].add(b * Q8_BLOCK_BYTES);
+                    let (l0, h0) = (vreinterpretq_s64_s8(vld1q_s8(b0.add(2) as *const i8)), vreinterpretq_s64_s8(vld1q_s8(b0.add(18) as *const i8)));
+                    let (l1, h1) = (vreinterpretq_s64_s8(vld1q_s8(b1.add(2) as *const i8)), vreinterpretq_s64_s8(vld1q_s8(b1.add(18) as *const i8)));
+                    a[rp] = [
+                        vreinterpretq_s8_s64(vzip1q_s64(l0, l1)),
+                        vreinterpretq_s8_s64(vzip2q_s64(l0, l1)),
+                        vreinterpretq_s8_s64(vzip1q_s64(h0, h1)),
+                        vreinterpretq_s8_s64(vzip2q_s64(h0, h1)),
+                    ];
+                    ws[rp] = vcombine_f32(vdup_n_f32(scale(b0)), vdup_n_f32(scale(b1)));
+                }
+                for p in 0..P {
+                    let base = xq.add(((p0 + p) * n + b) * 64);
+                    let xb = [vld1q_s8(base), vld1q_s8(base.add(16)), vld1q_s8(base.add(32)), vld1q_s8(base.add(48))];
+                    let xs = vld1q_f32(xd.add(((p0 + p) * n + b) * 4));
+                    for rp in 0..2 {
+                        let mut acc = vdupq_n_s32(0);
+                        for c in 0..4 {
+                            acc = smmla(acc, a[rp][c], xb[c]);
+                        }
+                        // s + (dw * dx) * isum, as dot_scalar (no fused multiply-add).
+                        s[rp][p] = vaddq_f32(s[rp][p], vmulq_f32(vmulq_f32(ws[rp], xs), vcvtq_f32_s32(acc)));
+                    }
+                }
+            }
+        }
+        s
+    }
+
+    /// Rows `[first, first + 4)` of `rows`, the ones past the end replaced by the last row.
+    #[inline(always)]
+    unsafe fn four_rows(rows: &[u8], row_bytes: usize, first: usize) -> [*const u8; 4] {
+        let count = rows.len() / row_bytes;
+        // SAFETY: every index is below count.
+        core::array::from_fn(|i| unsafe { rows.as_ptr().add((first + i).min(count - 1) * row_bytes) })
+    }
+
+    /// See `super::rows_q8`. The caller checks the shapes and that i8mm runs.
+    #[inline]
+    pub(crate) unsafe fn rows_pairs(rows: &[u8], row_bytes: usize, x: &Q8Pairs, mut put: impl FnMut(usize, usize, f32)) {
+        let count = rows.len() / row_bytes;
+        let pairs = x.n.div_ceil(2);
+        for r0 in (0..count).step_by(4) {
+            // SAFETY: the caller checked the shapes.
+            let rs = unsafe { four_rows(rows, row_bytes, r0) };
+            let mut p0 = 0;
+            while p0 < pairs {
+                let mut emit = |s: &[[float32x4_t; 4]; 2], np: usize| {
+                    for (rp, s) in s.iter().enumerate() {
+                        for (p, v) in s.iter().enumerate().take(np) {
+                            // SAFETY: plain lanes of a float vector.
+                            let v: [f32; 4] = unsafe { core::mem::transmute(*v) };
+                            let (r, t) = (r0 + 2 * rp, 2 * (p0 + p));
+                            for (i, &v) in v.iter().enumerate() {
+                                let (r, t) = (r + i / 2, t + i % 2);
+                                if r < count && t < x.n {
+                                    put(r, t, v);
+                                }
+                            }
+                        }
+                    }
+                };
+                let zero = || [[vdupq_n_f32(0.0); 4]; 2];
+                // SAFETY: the caller checked the shapes and i8mm; pairs p0..p0 + P exist.
+                unsafe {
+                    match pairs - p0 {
+                        1 => {
+                            let t = tile::<1>(rs, x, p0);
+                            let mut s = zero();
+                            (s[0][0], s[1][0]) = (t[0][0], t[1][0]);
+                            emit(&s, 1);
+                        }
+                        2 => {
+                            let t = tile::<2>(rs, x, p0);
+                            let mut s = zero();
+                            s[0][..2].copy_from_slice(&t[0]);
+                            s[1][..2].copy_from_slice(&t[1]);
+                            emit(&s, 2);
+                        }
+                        3 => {
+                            let t = tile::<3>(rs, x, p0);
+                            let mut s = zero();
+                            s[0][..3].copy_from_slice(&t[0]);
+                            s[1][..3].copy_from_slice(&t[1]);
+                            emit(&s, 3);
+                        }
+                        _ => emit(&tile::<4>(rs, x, p0), 4),
+                    }
+                }
+                p0 += 4;
+            }
+        }
+    }
+
+    /// Four rows times one input with SDOT: per block the four rows' integer
+    /// sums gathered into the lanes of one vector (pairwise adds), then
+    /// `s + (dw * dx) * isum` lane by lane, as `dot_scalar` does per row.
+    #[target_feature(enable = "neon,dotprod")]
+    unsafe fn one4(rows: [*const u8; 4], qs: *const i8, d: &[f32]) -> float32x4_t {
+        let mut s = vdupq_n_f32(0.0);
+        for (b, &dx) in d.iter().enumerate() {
+            // SAFETY: the caller checked that the rows and the input hold d.len() blocks.
+            unsafe {
+                let x0 = vld1q_s8(qs.add(b * QK));
+                let x1 = vld1q_s8(qs.add(b * QK + 16));
+                let mut v = [vdupq_n_s32(0); 4];
+                let mut dw = [0f32; 4];
+                for r in 0..4 {
+                    let blk = rows[r].add(b * Q8_BLOCK_BYTES);
+                    dw[r] = scale(blk);
+                    v[r] = sdot(sdot(vdupq_n_s32(0), vld1q_s8(blk.add(2) as *const i8), x0), vld1q_s8(blk.add(18) as *const i8), x1);
+                }
+                let isum = vpaddq_s32(vpaddq_s32(v[0], v[1]), vpaddq_s32(v[2], v[3]));
+                let c = vmulq_f32(vld1q_f32(dw.as_ptr()), vdupq_n_f32(dx));
+                s = vaddq_f32(s, vmulq_f32(c, vcvtq_f32_s32(isum)));
+            }
+        }
+        s
+    }
+
+    /// See `super::rows_q8_one`. The caller checks the shapes and that dotprod runs.
+    #[inline]
+    pub(crate) unsafe fn rows_one(rows: &[u8], row_bytes: usize, x: &Q8Vec, mut put: impl FnMut(usize, f32)) {
+        let count = rows.len() / row_bytes;
+        for r0 in (0..count).step_by(4) {
+            // SAFETY: the caller checked the shapes and dotprod.
+            let v: [f32; 4] = unsafe { core::mem::transmute(one4(four_rows(rows, row_bytes, r0), x.qs.as_ptr(), &x.d)) };
+            for (i, &v) in v.iter().enumerate().take(count - r0) {
+                put(r0 + i, v);
+            }
+        }
+    }
+
+    /// One row times one input with SDOT, in `dot_scalar`'s order (the
+    /// `i8mm` kernel's `dot_q8`).
+    #[target_feature(enable = "neon,dotprod")]
+    pub(crate) unsafe fn dot(row: &[u8], qs: &[i8], d: &[f32]) -> f32 {
+        let (wp, xp) = (row.as_ptr(), qs.as_ptr());
+        let mut s = 0f32;
+        for (b, &dx) in d.iter().enumerate() {
+            // SAFETY: the caller checked row.len() == d.len() * 34 and qs.len() == d.len() * 32.
+            unsafe {
+                let blk = wp.add(b * Q8_BLOCK_BYTES);
+                let acc = sdot(sdot(vdupq_n_s32(0), vld1q_s8(blk.add(2) as *const i8), vld1q_s8(xp.add(b * QK))), vld1q_s8(blk.add(18) as *const i8), vld1q_s8(xp.add(b * QK + 16)));
+                s += scale(blk) * dx * vaddvq_s32(acc) as f32;
+            }
+        }
+        s
+    }
+
+    /// One row times the four inputs of `x` with SDOT, each in `dot_scalar`'s
+    /// order (the `i8mm` kernel's `dot_q8_x4`).
+    #[target_feature(enable = "neon,dotprod")]
+    pub(crate) unsafe fn dot_x4(row: &[u8], x: &crate::quant::Q8x4) -> [f32; 4] {
+        let (wp, xp, xd) = (row.as_ptr(), x.ptrs(), x.d.as_ptr());
+        let mut s = vdupq_n_f32(0.0);
+        for b in 0..x.blocks() {
+            // SAFETY: the caller checked row.len() == blocks * 34 and that each input holds blocks * 32 bytes.
+            unsafe {
+                let blk = wp.add(b * Q8_BLOCK_BYTES);
+                let (w0, w1) = (vld1q_s8(blk.add(2) as *const i8), vld1q_s8(blk.add(18) as *const i8));
+                let v: [int32x4_t; 4] = core::array::from_fn(|t| {
+                    sdot(sdot(vdupq_n_s32(0), w0, vld1q_s8(xp[t].add(b * QK) as *const i8)), w1, vld1q_s8(xp[t].add(b * QK + 16) as *const i8))
+                });
+                let isum = vpaddq_s32(vpaddq_s32(v[0], v[1]), vpaddq_s32(v[2], v[3]));
+                let c = vmulq_f32(vdupq_n_f32(scale(blk)), vld1q_f32(xd.add(4 * b)));
+                s = vaddq_f32(s, vmulq_f32(c, vcvtq_f32_s32(isum)));
+            }
+        }
+        // SAFETY: plain lanes of a float vector.
+        unsafe { core::mem::transmute(s) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::{dot_q8, dot_scalar, f32_to_f16_bits, Kernel, Q8Batch};
+
+    fn rng(seed: u64) -> impl FnMut() -> u64 {
+        let mut s = seed | 1;
+        move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        }
+    }
+
+    /// `rows` rows of `blocks` blocks: random bytes with -128 and 127 in each
+    /// block, scales normal or (every fifth block) subnormal in f16.
+    fn random_rows(rows: usize, blocks: usize, next: &mut impl FnMut() -> u64) -> Vec<u8> {
+        let mut m = Vec::new();
+        for i in 0..rows * blocks {
+            let scale = if i % 5 == 4 { 3e-6 } else { 0.001 + (next() % 1000) as f32 * 1e-5 };
+            m.extend_from_slice(&f32_to_f16_bits(scale).to_le_bytes());
+            m.extend((0..QK).map(|j| if j == 0 { 0x80 } else if j == 1 { 0x7f } else { next() as u8 }));
+        }
+        m
+    }
+
+    fn inputs(n: usize, blocks: usize, next: &mut impl FnMut() -> u64) -> Vec<Q8Vec> {
+        (0..n)
+            .map(|t| {
+                let x: Vec<f32> = (0..blocks * QK).map(|i| if (i + t) % 7 == 0 { -5.0 } else { (next() % 2001) as f32 / 400.0 - 2.5 }).collect();
+                let mut q = Q8Vec::new();
+                q.quantize(&x);
+                q
+            })
+            .collect()
+    }
+
+    /// Skipped (passes) where this CPU cannot run the kernel.
+    fn runs_here() -> bool {
+        let yes = Kernel::I8mm.available();
+        if !yes {
+            eprintln!("i8mm is not available on this CPU: skipped");
+        }
+        yes
+    }
+
+    #[test]
+    fn i8mm_equals_scalar_and_neon_to_the_bit_for_every_shape() {
+        if !runs_here() {
+            return;
+        }
+        let mut next = rng(11);
+        for blocks in 1..=12 {
+            let nrows = 1 + (next() % 11) as usize;
+            let rows = random_rows(nrows, blocks, &mut next);
+            let rb = blocks * Q8_BLOCK_BYTES;
+            let row = |r: usize| &rows[r * rb..(r + 1) * rb];
+            for n in 1..=17 {
+                let xs = inputs(n, blocks, &mut next);
+                let mut pairs = Q8Pairs::default();
+                pairs.fill(&xs);
+                let mut got = vec![f32::NAN; n * nrows];
+                rows_q8(&rows, rb, &pairs, |r, t, v| got[t * nrows + r] = v);
+                for (t, x) in xs.iter().enumerate() {
+                    for r in 0..nrows {
+                        let want = dot_scalar(row(r), &x.qs, &x.d);
+                        let g = got[t * nrows + r];
+                        assert_eq!(g.to_bits(), want.to_bits(), "{blocks} blocks, {nrows} rows, {n} inputs: row {r} input {t}: {g} vs {want}");
+                        assert_eq!(dot_q8(Kernel::Neon, row(r), x).to_bits(), want.to_bits(), "neon differs from scalar");
+                        // One row, one input, and the batch of four rows on one input.
+                        assert_eq!(dot_q8(Kernel::I8mm, row(r), x).to_bits(), want.to_bits(), "i8mm dot_q8, {blocks} blocks");
+                    }
+                    let mut one = vec![f32::NAN; nrows];
+                    rows_q8_one(&rows, rb, x, |r, v| one[r] = v);
+                    for (r, v) in one.iter().enumerate() {
+                        assert_eq!(v.to_bits(), got[t * nrows + r].to_bits(), "single input vs batch: {blocks} blocks, row {r}, input {t} of {n}");
+                    }
+                }
+                // The four-input path (`Q8Batch`, used for the other formats' kernels' fallback).
+                let batch = Q8Batch::new(&xs);
+                for r in 0..nrows {
+                    batch.dot_row(Kernel::I8mm, crate::blocks::DType::Q8_0, row(r), |t, v| assert_eq!(v.to_bits(), got[t * nrows + r].to_bits(), "Q8Batch i8mm, row {r} input {t}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn i8mm_rows_of_a_sub_range_match_the_whole() {
+        if !runs_here() {
+            return;
+        }
+        // A matrix split in chunks (as threads do) gives the same numbers.
+        let mut next = rng(5);
+        let (nrows, blocks) = (37, 6);
+        let rows = random_rows(nrows, blocks, &mut next);
+        let rb = blocks * Q8_BLOCK_BYTES;
+        let xs = inputs(9, blocks, &mut next);
+        let mut pairs = Q8Pairs::default();
+        pairs.fill(&xs);
+        let mut whole = vec![0f32; 9 * nrows];
+        rows_q8(&rows, rb, &pairs, |r, t, v| whole[t * nrows + r] = v);
+        for chunk in [1, 3, 8, 16] {
+            let mut parts = vec![f32::NAN; 9 * nrows];
+            for first in (0..nrows).step_by(chunk) {
+                let end = (first + chunk).min(nrows);
+                rows_q8(&rows[first * rb..end * rb], rb, &pairs, |r, t, v| parts[t * nrows + first + r] = v);
+            }
+            assert!(parts.iter().zip(&whole).all(|(a, b)| a.to_bits() == b.to_bits()), "chunks of {chunk}");
+        }
+    }
+
+    #[test]
+    fn the_probe_self_test_passes_where_i8mm_runs() {
+        // Runs SMMLA in this process only where detection said yes (on a Mac
+        // with i8mm the OS reports it; test binaries never start a probe).
+        if !runs_here() {
+            return;
+        }
+        assert!(self_test());
+        assert!(!probed() || cfg!(target_os = "linux"));
+    }
+
+    #[test]
+    fn pairs_lay_out_inputs_and_scales() {
+        let mut next = rng(3);
+        let xs = inputs(3, 2, &mut next);
+        let mut p = Q8Pairs::default();
+        p.fill(&xs);
+        assert_eq!((p.len(), p.blocks()), (3, 2));
+        let bytes: Vec<i8> = p.qs.iter().flat_map(|w| w.to_ne_bytes()).map(|b| b as i8).collect();
+        // Pair 1 is input 2 with itself.
+        for (pair, (a, b)) in [(0, (0, 1)), (1, (2, 2))] {
+            for blk in 0..2 {
+                for c in 0..4 {
+                    let o = (pair * 2 + blk) * 64 + c * 16;
+                    assert_eq!(&bytes[o..o + 8], &xs[a].qs[blk * 32 + c * 8..blk * 32 + c * 8 + 8]);
+                    assert_eq!(&bytes[o + 8..o + 16], &xs[b].qs[blk * 32 + c * 8..blk * 32 + c * 8 + 8]);
+                }
+                let d = &p.d[(pair * 2 + blk) * 4..(pair * 2 + blk) * 4 + 4];
+                assert_eq!(d, &[xs[a].d[blk], xs[b].d[blk], xs[a].d[blk], xs[b].d[blk]]);
+            }
+        }
+    }
+}

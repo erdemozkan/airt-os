@@ -3,6 +3,8 @@
 //! - [`model`]: a GGUF model's shape and weights, read in place from the file.
 //! - [`blocks`]: the weight formats (F32, F16, Q4_0 ... Q8_0, Q4_K, Q5_K, Q6_K).
 //! - [`quant`]: the integer matrix kernels, chosen from the CPU at start-up.
+//! - [`i8mm`]: the SMMLA kernel for Q8_0, and the startup probe that finds it
+//!   where the OS hides it ([`probe_main_hook`]).
 //! - [`infer`]: the forward pass, the key/value cache interface and sampling.
 //! - [`kvcache`]: how the attention cache stores keys and values (f32, int8, rotated int8).
 //! - [`pool`]: the threads the matrix-vector products are shared out between.
@@ -25,6 +27,7 @@ pub mod blocks;
 pub mod device;
 pub mod draft;
 pub mod gguf;
+pub mod i8mm;
 pub mod grammar;
 pub mod infer;
 pub mod kvcache;
@@ -43,4 +46,5 @@ pub use infer::{Engine, ForwardError, KvStore, Slots, VecKv};
 pub use sample::{Sampler, Sampling};
 pub use model::{Model, ModelError};
 pub use quant::Kernel;
+pub use i8mm::probe_main_hook;
 pub use tokenizer::Tokenizer;

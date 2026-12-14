@@ -557,6 +557,8 @@ What the code does not do today:
 14. **The gateway listens on `0.0.0.0` in the image.** Anything that can reach the machine's network
     can try keys; failed keys are not rate limited per address (the per-key limits need a valid key).
 15. **Accepted URLs are written to the audit log with their query strings** (cut to 256 bytes).
-16. **Kernel updates are by hand.** Fixes released after the pinned 6.12.y are missing until the next
-    update, and nothing yet warns when the pin gets old. The pinned build's CI artifacts expire about
-    2027-01-12 ([docs/kernel.md](kernel.md#known-limits)).
+16. **Kernel updates are started by hand.** Fixes released after the pinned 6.12.y are missing until
+    the next update. `os-image/kernel/bump-kernel.sh --check` says when a newer 6.12.y exists, and
+    `build-image.sh` prints a note when the pinned one is more than 30 days old, but nothing runs the
+    check on a schedule. The pinned build's CI artifacts expire about 2027-01-12
+    ([docs/kernel.md](kernel.md#known-limits)).

@@ -176,24 +176,31 @@ memory than Alpine's. Chat speed does not change, because the model runs on the 
 
 ## How to update it
 
-The aim: follow the 6.12.y security releases, about once a month.
+The aim: follow the 6.12.y security releases, about once a month. `os-image/kernel/bump-kernel.sh`
+does the bookkeeping; building, testing and pinning are still started by hand.
 
-1. Read the newest 6.12 version and its date from <https://www.kernel.org/releases.json> (the
-   `longterm` 6.12 line).
-2. Take the SHA-256 of `linux-6.12.<y>.tar.xz` from
-   <https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc>.
-3. Change all five values in `os-image/kernel/VERSION` (version, release date, tarball name, URL,
-   SHA-256).
-4. Push to the `kernel-build` branch (or run the workflow by hand). Check that the patch still applied
+1. `os-image/kernel/bump-kernel.sh --check` reads <https://www.kernel.org/releases.json> (the
+   `longterm` 6.12 line) and prints the pinned and the newest 6.12.y and how many days behind the pin
+   is. It exits 0 if the pin is current and 10 if there is a newer 6.12.y.
+2. `os-image/kernel/bump-kernel.sh` (no option) takes the SHA-256 of `linux-6.12.<y>.tar.xz` from
+   <https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc> and rewrites all five values in
+   `os-image/kernel/VERSION` (version, release date, tarball name, URL, SHA-256) at once. It stays on
+   6.12, refuses an older version, and needs exactly one well-formed line for the tarball. The
+   signature of the sum list is checked only if `gpg` has kernel.org's checksum key already; otherwise
+   it says so and the list is trusted on HTTPS alone.
+3. Push to the `kernel-build` branch (or run the workflow by hand). Check that the patch still applied
    (the build stops if not), that the config check passed, and that the diffconfig changed only as
    expected.
-5. Test with the new build: `os-image/test-qemu.sh --gateway --tls` on a selftest image, and a boot
+4. Test with the new build: `os-image/test-qemu.sh --gateway --tls` on a selftest image, and a boot
    under libkrun (`run-libkrun.sh`).
-6. Update `os-image/kernel/PINNED`: the new run id, the release, and the SHA-256 of each architecture's
-   `SHA256SUMS` (`shasum -a 256 SHA256SUMS`).
+5. Fetch both artifacts of the run into `DIR/arm64` and `DIR/x86_64` (`gh run download`), then
+   `os-image/kernel/bump-kernel.sh --pin RUN --kernel-dir DIR`. It rewrites `os-image/kernel/PINNED`
+   (run id, release, the SHA-256 of each architecture's `SHA256SUMS`) only if both builds match their
+   `SHA256SUMS` and are the release in `VERSION`.
 
-`build-kernel.sh` has no option to do steps 1-3 for you yet. A `--bump` helper, and a check that
-reminds us when the kernel is more than 30 days behind, are planned.
+`build-image.sh` reminds us: when the pinned kernel was released more than 30 days ago it prints a
+note to run `bump-kernel.sh --check`, and it warns when `PINNED` and `VERSION` disagree. It works
+offline and never stops the build.
 
 ## GPL-2.0
 

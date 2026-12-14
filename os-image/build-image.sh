@@ -82,6 +82,9 @@ case "$AIRT_KERNEL" in
     AIRT_KREL="$(tar -tzf "$AIRT_KERNEL_DIR/modules-airt-$KARCH.tar.gz" | sed -n 's|^lib/modules/\([^/]*\)/modules\.builtin$|\1|p' | head -n 1)"
     case "$AIRT_KREL" in *-airt) ;; *) echo "error: no lib/modules/<release>-airt/modules.builtin in modules-airt-$KARCH.tar.gz" >&2; exit 1 ;; esac
     echo "      kernel: $AIRT_KREL from $AIRT_KERNEL_DIR"
+    # A reminder only (offline, never fails): a note when the pinned 6.12.y
+    # is more than 30 days old, a warning when PINNED and VERSION disagree.
+    "$ROOT_DIR/os-image/kernel/bump-kernel.sh" --age || true
     ;;
   *) echo "error: AIRT_KERNEL must be airt or alpine" >&2; exit 1 ;;
 esac

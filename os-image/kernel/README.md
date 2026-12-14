@@ -23,6 +23,7 @@ duties are in [`docs/kernel.md`](../../docs/kernel.md).
 | `build-kernel.sh` | Fetches, checks, patches, configures and builds. |
 | `PINNED` | The build images use by default: the GitHub Actions run, and the SHA-256 of each architecture's `SHA256SUMS`. |
 | `fetch-kernel.sh` | Downloads the pinned build into `dist/kernel/<arch>` and checks it (`--verify-only`: checks only). |
+| `bump-kernel.sh`, `bump-kernel.py` | Checks kernel.org for a newer 6.12.y (`--check`), moves `VERSION` to it, pins a new CI run in `PINNED` (`--pin`), and warns when the pin is old (`--age`). |
 
 ## Building
 
@@ -91,9 +92,20 @@ lasting home for the pinned build (a GitHub release, for example) is not
 decided yet. Until then, after that date the kernel must be built again and
 `PINNED` changed to the new run.
 
-To pin a new build: run the workflow, fetch its artifacts with `gh run download
-RUN -R erdemozkan/airt-os`, check them, and put the run id and
-`shasum -a 256 SHA256SUMS` of each architecture into `PINNED`.
+To pin a new build: run the workflow, fetch both artifacts into one directory,
+then let `bump-kernel.sh --pin` check them and rewrite `PINNED`:
+
+```sh
+gh run download RUN -R erdemozkan/airt-os -n airt-kernel-arm64 -D /tmp/k/arm64
+gh run download RUN -R erdemozkan/airt-os -n airt-kernel-x86_64 -D /tmp/k/x86_64
+./os-image/kernel/bump-kernel.sh --pin RUN --kernel-dir /tmp/k
+```
+
+It changes `PINNED` only if every file of both builds matches its own
+`SHA256SUMS` and both modules tarballs are release `<KERNEL_VERSION>-airt` from
+`VERSION`. Then it writes the run id, the release and the SHA-256 of each
+`SHA256SUMS`. The run id and expiry date named in this file and in
+`docs/kernel.md` are updated by hand.
 
 ## Outputs
 
@@ -138,12 +150,35 @@ The patches must go out with every image that carries the kernel, like the confi
 
 ## Moving to a newer 6.12.y
 
-1. Read the newest 6.12 version and its date from
-   <https://www.kernel.org/releases.json> (the `longterm` 6.12 line).
-2. Take the SHA-256 of `linux-6.12.<y>.tar.xz` from
-   <https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc>.
-3. Change all five values in `VERSION`.
-4. Push to `kernel-build` (or run the workflow by hand), check that every
+```sh
+./os-image/kernel/bump-kernel.sh --check   # exit 0: current, 10: a newer 6.12.y exists
+./os-image/kernel/bump-kernel.sh           # move VERSION to it
+```
+
+`--check` reads <https://www.kernel.org/releases.json> (the `longterm` 6.12
+entry) and prints the pinned and the newest version, and how many days behind
+the pin is. Without `--check` it also takes the SHA-256 of
+`linux-6.12.<y>.tar.xz` from
+<https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc> (exactly one
+well-formed line, or it stops) and rewrites all five values in `VERSION` at
+once. It never downloads the tarball, never leaves the 6.12 branch and never
+goes back to an older version. If `gpg` is installed and kernel.org's checksum
+key is already in the keyring, it checks the signature of the sum list (a bad
+signature stops it); otherwise it says that the list came over HTTPS without a
+signature check. It never imports keys. `--releases-json FILE`,
+`--sha256sums FILE` and `--version-file FILE` use local files instead (for
+tests).
+
+Then:
+
+1. Push to `kernel-build` (or run the workflow by hand), check that every
    patch applied (the build stops if one does not), that the config
-   check passed and that the diffconfig changed only as expected, then run the
-   image tests with the new kernel.
+   check passed and that the diffconfig changed only as expected.
+2. Run the image tests with the new kernel (`os-image/test-qemu.sh --gateway
+   --tls`, a libkrun boot).
+3. Pin the run (`bump-kernel.sh --pin RUN`, above).
+
+`build-image.sh` runs `bump-kernel.sh --age` (offline) on each build with our
+kernel: a note when the release in `VERSION` is more than 30 days old, and a
+warning when `PINNED` and `VERSION` name different releases. It never stops
+the build.

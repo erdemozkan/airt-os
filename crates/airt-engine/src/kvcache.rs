@@ -94,7 +94,7 @@ impl KvLayout {
         KvLayout { format, n_kv_head, head_dim, signs }
     }
 
-    fn key_head_bytes(&self) -> usize {
+    pub(crate) fn key_head_bytes(&self) -> usize {
         match self.format {
             KvFormat::F32 => self.head_dim * 4,
             KvFormat::Int8 => self.head_dim * 2,
@@ -102,7 +102,7 @@ impl KvLayout {
         }
     }
 
-    fn value_head_bytes(&self) -> usize {
+    pub(crate) fn value_head_bytes(&self) -> usize {
         match self.format {
             KvFormat::F32 => self.head_dim * 4,
             KvFormat::Int8 | KvFormat::Int8All => self.head_dim / QB * QB_BYTES,

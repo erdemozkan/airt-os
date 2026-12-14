@@ -20,6 +20,7 @@
 //!
 //! One optional dependency (`memmap2`, the `mmap` feature, on by default).
 
+mod attention;
 pub mod blocks;
 pub mod device;
 pub mod draft;
@@ -38,7 +39,7 @@ pub mod tokenizer;
 pub mod weights;
 pub mod work;
 
-pub use infer::{Engine, ForwardError, KvStore, VecKv};
+pub use infer::{Engine, ForwardError, KvStore, Slots, VecKv};
 pub use sample::{Sampler, Sampling};
 pub use model::{Model, ModelError};
 pub use quant::Kernel;

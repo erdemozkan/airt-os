@@ -32,7 +32,7 @@
 
 use airt_engine::sample::Sampling;
 use airt_engine::tokenizer::Utf8Stream;
-use airt_engine::{Engine, Kernel, KvStore, Model, Sampler, Tokenizer};
+use airt_engine::{Engine, Kernel, KvStore, Model, Sampler, Slots, Tokenizer};
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
 
@@ -92,6 +92,12 @@ impl KvStore for FlatKv {
     fn slot_mut(&mut self, layer: usize, pos: usize) -> &mut [u8] {
         let r = self.range(pos);
         &mut self.layers[layer][pos / KV_CHUNK][r]
+    }
+    /// The rest of the position's chunk.
+    fn slots(&self, layer: usize, pos: usize, max: usize) -> Slots<'_> {
+        let count = (KV_CHUNK - pos % KV_CHUNK).min(max).max(1);
+        let start = self.range(pos).start;
+        Slots { bytes: &self.layers[layer][pos / KV_CHUNK][start..start + count * self.slot_bytes], stride: self.slot_bytes, count }
     }
 }
 

@@ -36,7 +36,7 @@
 //! after every `--kv-gap-run=R` positions (default 16), room for `--kv-max=N` positions (1024).
 //! With `--profile`, the addresses of a few slots (mod 4 KiB and 64 KiB) are printed.
 
-use airt_engine::infer::{Engine, KvStore, Logits, PhaseTimes, Sampler, VecKv, PHASE_NAMES};
+use airt_engine::infer::{Engine, KvStore, Logits, PhaseTimes, Sampler, Slots, VecKv, PHASE_NAMES};
 use airt_engine::work::{counter_freq, Work};
 use airt_engine::model::Model;
 use airt_engine::tokenizer::Tokenizer;
@@ -108,6 +108,11 @@ impl KvStore for TokenKv {
             self.data.resize(r.end, 0);
         }
         &mut self.data[r]
+    }
+    fn slots(&self, layer: usize, pos: usize, max: usize) -> Slots<'_> {
+        let (start, stride) = (self.range(layer, pos).start, self.n_layer * self.slot_bytes);
+        let count = max.max(1);
+        Slots { bytes: &self.data[start..start + (count - 1) * stride + self.slot_bytes], stride, count }
     }
 }
 
@@ -219,6 +224,12 @@ impl KvStore for BlocksKv {
         let (i, start) = self.place(layer, pos);
         &mut self.buffers[i][start..start + self.slot_bytes]
     }
+    /// The rest of the position's block (a layer's slots of a block are together).
+    fn slots(&self, layer: usize, pos: usize, max: usize) -> Slots<'_> {
+        let (b, start) = self.place(layer, pos);
+        let count = (self.block - pos % self.block).min(max).max(1);
+        Slots { bytes: &self.buffers[b][start..start + count * self.slot_bytes], stride: self.slot_bytes, count }
+    }
 }
 
 /// `--kv-layout=padded` (for timing only): a buffer per layer, allocated once and its start put
@@ -265,6 +276,13 @@ impl KvStore for PaddedKv {
         }
         let start = *base + start;
         &mut buf[start..start + self.slot_bytes]
+    }
+    /// Up to the next gap.
+    fn slots(&self, layer: usize, pos: usize, max: usize) -> Slots<'_> {
+        let (buf, base) = &self.layers[layer];
+        let start = base + self.at(pos);
+        let count = if self.gap == 0 { max } else { (self.gap_run - pos % self.gap_run).min(max) }.max(1);
+        Slots { bytes: &buf[start..start + (count - 1) * self.stride + self.slot_bytes], stride: self.stride, count }
     }
 }
 

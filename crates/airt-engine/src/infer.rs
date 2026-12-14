@@ -6,7 +6,6 @@
 //! likes: `VecKv` is a plain buffer; `airtd` keeps it in its shared,
 //! copy-on-write cache blocks.
 
-use crate::kvcache::KvLayout;
 use crate::model::Model;
 use crate::pool::{Pool, SyncPtr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -94,6 +93,24 @@ fn lap(clock: &mut Clock, times: &mut Option<PhaseTimes>, phase: usize) {
 pub trait KvStore: Sync {
     fn slot(&self, layer: usize, pos: usize) -> &[u8];
     fn slot_mut(&mut self, layer: usize, pos: usize) -> &mut [u8];
+
+    /// Slots `pos .. pos + count` of `layer` for some `count` in `1..=max`, that
+    /// lie a fixed stride apart in memory, so that attention reads a run of
+    /// positions with one call. All of them must have been written. The
+    /// default is the one slot.
+    fn slots(&self, layer: usize, pos: usize, max: usize) -> Slots<'_> {
+        let _ = max;
+        let s = self.slot(layer, pos);
+        Slots { bytes: s, stride: s.len(), count: 1 }
+    }
+}
+
+/// A run of slots (`KvStore::slots`): slot i is `bytes[i * stride..][..slot_bytes]`.
+pub struct Slots<'a> {
+    /// At least `(count - 1) * stride + slot_bytes` bytes.
+    pub bytes: &'a [u8],
+    pub stride: usize,
+    pub count: usize,
 }
 
 /// A cache in growable buffers (tests, and programs without `airtd`), layer-major: one buffer
@@ -125,54 +142,15 @@ impl KvStore for VecKv {
         }
         &mut buf[start..start + n]
     }
-}
 
-
-/// The attention of the query heads in `qs` (one after another), which all use
-/// key/value head `kvh`, over positions `0..len` of layer `l`: each head's
-/// scores against the cached keys, softmax, and the weighted sum of the cached
-/// values into its part of `out`. Head h's scores are `scores[h * stride..][..len]`.
-/// The heads go over the keys together, then over the values together, so each
-/// cached row is read once for all of them; each head's numbers are computed
-/// in the same order as for that head alone.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn attend(kv: &dyn KvStore, layout: &KvLayout, l: usize, kvh: usize, qs: &[f32], scale: f32, len: usize, stride: usize, scores: &mut [f32], out: &mut [f32]) {
-    let hd = layout.head_dim;
-    for p in 0..len {
-        let slot = kv.slot(l, p);
-        for (h, q) in qs.chunks_exact(hd).enumerate() {
-            scores[h * stride + p] = layout.key_dot(slot, kvh, q) * scale;
-        }
-    }
-    for h in 0..qs.len() / hd {
-        let sc = &mut scores[h * stride..h * stride + len];
-        let max = sc.iter().fold(f32::NEG_INFINITY, |m, &s| m.max(s));
-        let mut sum = 0.0;
-        for s in sc.iter_mut() {
-            *s = (*s - max).exp();
-            sum += *s;
-        }
-        for s in sc.iter_mut() {
-            *s /= sum;
-        }
-    }
-    out.fill(0.0);
-    for p in 0..len {
-        let slot = kv.slot(l, p);
-        for (h, o) in out.chunks_exact_mut(hd).enumerate() {
-            layout.add_value(slot, kvh, scores[h * stride + p], o);
-        }
+    fn slots(&self, layer: usize, pos: usize, max: usize) -> Slots<'_> {
+        let start = pos * self.slot_bytes;
+        let count = ((self.layers[layer].len() - start) / self.slot_bytes).min(max).max(1);
+        Slots { bytes: &self.layers[layer][start..start + count * self.slot_bytes], stride: self.slot_bytes, count }
     }
 }
 
-/// Query heads per attention job, out of `heads` in the pass: the most of a
-/// key/value head's `group` (a divisor of it) that still leaves a job for each
-/// of `threads` threads, so that the cached rows are read once for several
-/// queries without leaving a thread idle; one when single heads are too few.
-fn heads_per_job(heads: usize, group: usize, threads: usize) -> usize {
-    (1..=group).rev().find(|&d| group.is_multiple_of(d) && heads / d >= threads).unwrap_or(1)
-}
+
 
 
 /// `out = x / rms(x) * weight`.
@@ -302,7 +280,6 @@ impl Engine {
             return Err(ForwardError::Context { pos, n, n_ctx: c.n_ctx });
         }
         let (hd, kvd, qd, e) = (c.head_dim, c.kv_dim(), c.n_head * c.head_dim, c.n_embd);
-        let group = c.n_head / c.n_kv_head;
         let scale = 1.0 / (hd as f32).sqrt();
         for (buf, len) in [(&mut self.x, e), (&mut self.h, e), (&mut self.q, qd), (&mut self.kv, 2 * kvd), (&mut self.att_out, qd), (&mut self.proj, e), (&mut self.gate, c.n_ff), (&mut self.up, c.n_ff)] {
             buf.resize(n * len, 0.0);
@@ -384,36 +361,8 @@ impl Engine {
             }
             lap(&mut clock, &mut self.profile, work::ROPE_CACHE);
 
-            // Attention on the pool's threads, one job per token and run of
-            // `per` query heads that share a key/value head.
-            let n_ctx = pos + n;
-            self.scores.resize(n * c.n_head * n_ctx, 0.0);
-            let per = heads_per_job(n * c.n_head, group, threads);
-            {
-                let (scores, att) = (SyncPtr(self.scores.as_mut_ptr()), SyncPtr(self.att_out.as_mut_ptr()));
-                let (kv_read, q_all): (&dyn KvStore, &[f32]) = (&*kv, &self.q);
-                let next = AtomicUsize::new(0);
-                self.pool.run(&|_| loop {
-                    let job = next.fetch_add(1, Ordering::Relaxed);
-                    if job >= n * c.n_head / per {
-                        break;
-                    }
-                    // The job's first head; its scores rows and outputs follow on from it.
-                    let first = job * per;
-                    let (t, head) = (first / c.n_head, first % c.n_head);
-                    let len = pos + t + 1;
-                    // SAFETY: each run of heads is taken once; its scores and
-                    // output ranges are disjoint from every other's.
-                    let (sc, out) = unsafe {
-                        (
-                            std::slice::from_raw_parts_mut(scores.get().add(first * n_ctx), (per - 1) * n_ctx + len),
-                            std::slice::from_raw_parts_mut(att.get().add(t * qd + head * hd), per * hd),
-                        )
-                    };
-                    let qs = &q_all[t * qd + head * hd..t * qd + (head + per) * hd];
-                    attend(kv_read, &model.kv, l, head / group, qs, scale, len, n_ctx, sc, out);
-                });
-            }
+            // Attention on the pool's threads, jobs of query heads that share a key/value head.
+            crate::attention::attention(&self.pool, &*kv, &model.kv, l, &self.q, pos, n, c.n_head, scale, &mut self.scores, &mut self.att_out);
             lap(&mut clock, &mut self.profile, work::ATTENTION);
             {
                 let (att, qx) = (&self.att_out, SyncPtr(self.qx.as_mut_ptr()));

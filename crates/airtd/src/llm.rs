@@ -9,7 +9,7 @@
 //! tail block copies that block.
 
 use airt_engine::device::{pass_seconds, Device};
-use airt_engine::infer::{Engine, KvStore, Logits, PhaseTimes, PHASE_NAMES};
+use airt_engine::infer::{Engine, KvStore, Logits, PhaseTimes, Slots, PHASE_NAMES};
 use airt_engine::grammar::{GrammarMatcher, TokenTable};
 use airt_engine::json::Json;
 use airt_engine::sample::{stop_scan, Sampler};
@@ -347,6 +347,16 @@ impl KvStore for PoolKv<'_> {
     fn slot_mut(&mut self, layer: usize, pos: usize) -> &mut [u8] {
         // SAFETY: as in `slot`, and `&mut self` makes this the only access.
         unsafe { std::slice::from_raw_parts_mut(self.slot_ptr(layer, pos), self.slot_bytes) }
+    }
+    /// The rest of the position's block, `row_stride` apart.
+    #[inline]
+    fn slots(&self, layer: usize, pos: usize, max: usize) -> Slots<'_> {
+        let (_, in_block) = self.block_of(pos);
+        let count = (self.tokens_per_block - in_block).min(max).max(1);
+        // SAFETY: rows `in_block .. in_block + count` of the block's piece for `layer`, which
+        // holds `tokens_per_block` rows (`slot_ptr`); otherwise as in `slot`.
+        let bytes = unsafe { std::slice::from_raw_parts(self.slot_ptr(layer, pos), (count - 1) * self.row_stride + self.slot_bytes) };
+        Slots { bytes, stride: self.row_stride, count }
     }
 }
 
@@ -765,6 +775,19 @@ mod tests {
                     let want = kv.pool.block_bytes(id).unwrap()[range.clone()].to_vec();
                     assert_eq!(kv.slot(layer, pos), &want[..], "tpb {tpb} run {run} pad {pad} pos {pos} layer {layer}");
                     assert_eq!(kv.slot_mut(layer, pos), &want[..], "tpb {tpb} run {run} pad {pad} pos {pos} layer {layer}");
+                }
+            }
+            // A run of slots reads the same bytes as the slots one by one, and stops at the
+            // block's end or at `max`.
+            for pos in 0..5 * tpb {
+                for layer in 0..3 {
+                    for max in [1, 3, 5 * tpb - pos] {
+                        let s = kv.slots(layer, pos, max);
+                        assert_eq!(s.count, (tpb - pos % tpb).min(max), "tpb {tpb} pos {pos} max {max}");
+                        for i in 0..s.count {
+                            assert_eq!(&s.bytes[i * s.stride..i * s.stride + 8], kv.slot(layer, pos + i), "tpb {tpb} run {run} pad {pad} pos {pos} layer {layer}");
+                        }
+                    }
                 }
             }
             // A write through the store lands where the pool has that slot.

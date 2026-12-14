@@ -26,32 +26,64 @@ case "$ARCH" in
     # screen (tty0) on a PC or in UTM's window, with the serial port as well.
     CONSOLES="console=ttyS0,115200 console=tty0"
     ;;
+  *) echo "Usage: $0 [arm64|amd64]" >&2; exit 1 ;;
 esac
 
-# The kernel: AIRT_KERNEL=alpine (default) boots Alpine's linux-virt from the
-# pinned ISO, with its modules. AIRT_KERNEL=airt boots our own build
-# (os-image/kernel/README.md): AIRT_KERNEL_DIR names the unpacked build output
-# for this architecture (vmlinuz-airt, modules-airt-<arch>.tar.gz,
-# SHA256SUMS), and the image is named ...-airtk.img so it never replaces an
-# Alpine-kernel image.
-AIRT_KERNEL="${AIRT_KERNEL:-alpine}"
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+
+# The kernel: AIRT_KERNEL=airt (default) boots our own build
+# (os-image/kernel/README.md). AIRT_KERNEL_DIR names that build's output for
+# this architecture (vmlinuz-airt, modules-airt-<arch>.tar.gz, SHA256SUMS);
+# default dist/kernel/<arch>, where os-image/kernel/fetch-kernel.sh puts the
+# pinned build (os-image/kernel/PINNED). Every file must match SHA256SUMS,
+# and SHA256SUMS the pin; a build that is not the pinned one (built locally,
+# say) is used only with AIRT_KERNEL_UNPINNED=1.
+# AIRT_KERNEL=alpine boots Alpine's linux-virt from the pinned ISO, with its
+# modules; that image is named ...-alpinek.img, so neither replaces the other.
+AIRT_KERNEL="${AIRT_KERNEL:-airt}"
 case "$AIRT_KERNEL" in
-  alpine) ;;
+  alpine)
+    OUT_NAME="${OUT_NAME%.img}-alpinek.img"
+    ;;
   airt)
-    [ -n "${AIRT_KERNEL_DIR:-}" ] || { echo "error: AIRT_KERNEL=airt needs AIRT_KERNEL_DIR (the kernel build's output for $ARCH)" >&2; exit 1; }
     case "$ARCH" in arm64|aarch64) KARCH=arm64 ;; *) KARCH=x86_64 ;; esac
+    if [ -z "${AIRT_KERNEL_DIR:-}" ]; then
+      AIRT_KERNEL_DIR="$ROOT_DIR/dist/kernel/$KARCH"
+      if [ ! -d "$AIRT_KERNEL_DIR" ]; then
+        echo "error: no kernel at $AIRT_KERNEL_DIR. Images boot our own kernel by default; either" >&2
+        echo "       fetch the pinned build:   ./os-image/kernel/fetch-kernel.sh --arch $KARCH" >&2
+        echo "       build it (on Linux):      os-image/kernel/build-kernel.sh --arch $KARCH --out DIR," >&2
+        echo "                                 then AIRT_KERNEL_DIR=DIR AIRT_KERNEL_UNPINNED=1 $0 $ARCH" >&2
+        echo "       or use Alpine's kernel:   AIRT_KERNEL=alpine $0 $ARCH" >&2
+        exit 1
+      fi
+    fi
     AIRT_KERNEL_DIR="$(cd "$AIRT_KERNEL_DIR" && pwd)"
     for f in vmlinuz-airt "modules-airt-$KARCH.tar.gz" SHA256SUMS; do
       [ -f "$AIRT_KERNEL_DIR/$f" ] || { echo "error: no $f in $AIRT_KERNEL_DIR (a $KARCH kernel build?)" >&2; exit 1; }
     done
-    # Every file the build listed must still have its checksum.
-    (cd "$AIRT_KERNEL_DIR" && shasum -a 256 -c SHA256SUMS >/dev/null) \
-      || { echo "error: $AIRT_KERNEL_DIR does not match its SHA256SUMS" >&2; exit 1; }
+    # Every file the build listed must still have its checksum, and the list
+    # must be the pinned build's.
+    pin_rc=0
+    "$ROOT_DIR/os-image/kernel/fetch-kernel.sh" --verify-only --arch "$KARCH" --dir "$AIRT_KERNEL_DIR" >/dev/null || pin_rc=$?
+    case "$pin_rc" in
+      0) ;;
+      3)
+        if [ "${AIRT_KERNEL_UNPINNED:-}" = 1 ]; then
+          echo "note: $AIRT_KERNEL_DIR is not the pinned kernel build (os-image/kernel/PINNED); used because AIRT_KERNEL_UNPINNED=1" >&2
+        else
+          echo "error: $AIRT_KERNEL_DIR is not the pinned kernel build (os-image/kernel/PINNED)." >&2
+          echo "       To build with it anyway (a kernel you built yourself): AIRT_KERNEL_UNPINNED=1" >&2
+          exit 1
+        fi
+        ;;
+      *) echo "error: $AIRT_KERNEL_DIR failed its checks (see above)" >&2; exit 1 ;;
+    esac
     AIRT_KREL="$(tar -tzf "$AIRT_KERNEL_DIR/modules-airt-$KARCH.tar.gz" | sed -n 's|^lib/modules/\([^/]*\)/modules\.builtin$|\1|p' | head -n 1)"
     case "$AIRT_KREL" in *-airt) ;; *) echo "error: no lib/modules/<release>-airt/modules.builtin in modules-airt-$KARCH.tar.gz" >&2; exit 1 ;; esac
-    OUT_NAME="${OUT_NAME%.img}-airtk.img"
+    echo "      kernel: $AIRT_KREL from $AIRT_KERNEL_DIR"
     ;;
-  *) echo "error: AIRT_KERNEL must be alpine or airt" >&2; exit 1 ;;
+  *) echo "error: AIRT_KERNEL must be airt or alpine" >&2; exit 1 ;;
 esac
 
 # AIRT_SELFTEST=1: an image that checks itself at boot (CPU features, every
@@ -85,7 +117,6 @@ esac
 MUSL_LD="ld-musl-${ALPINE_ARCH}.so.1"
 MUSL_LIBC="libc.musl-${ALPINE_ARCH}.so.1"
 
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
 # Where the image goes (AIRT_OUT_DIR, default dist) and where downloads are

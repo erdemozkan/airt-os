@@ -10,7 +10,7 @@ A small bootable operating system built around a local AI runtime: a Rust daemon
 
 - **Its own inference engine.** `airt-engine` runs llama-family GGUF models (SmolLM2, Qwen3, Llama 3.x) on the CPU, with F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K and Q6_K weights, each model in its own chat format. Integer kernels for NEON, NEON dotprod and AVX2 (picked from the CPU at start-up) and for WebAssembly SIMD.
 - **A shared, paged attention cache.** Sessions keep their keys and values in 16-token blocks of `airt-kv`. A second session with the same prefix reuses the first one's blocks, and `airt-cli fork` branches a session without recomputing anything.
-- **Bootable images, built on macOS without Docker.** `os-image/build-image.sh` makes a UEFI disk image for arm64 (UTM on Apple silicon) or x86_64 (USB boot or UTM on an Intel Mac), with a model packed in.
+- **Bootable images, built on macOS without Docker.** `os-image/build-image.sh` makes a UEFI disk image for arm64 (UTM on Apple silicon) or x86_64 (USB boot or UTM on an Intel Mac), with a model packed in. The image boots our own Linux kernel ([`os-image/kernel`](os-image/kernel)), a pinned and checked build; Alpine's kernel is still an option.
 - **Runs in a browser tab, two ways.** The whole image boots on [unkernel](https://unkernel.dev) (Linux compiled to WebAssembly), with a terminal and a prompt box that talks to airtd inside, and its model on a disk read as needed if you like; or the engine alone runs as a WebAssembly module behind a chat page.
 - **A simulated device.** Next to the measured speed, `airtd` can report how long the same forward passes would take on another device, predicted from the model's shape.
 - **Controlled output.** Greedy or sampled decoding (temperature, top-k, top-p, min-p, seed), stop strings, and `--json SCHEMA` for replies that a JSON Schema accepts.
@@ -31,6 +31,7 @@ AIRT_MODEL=dist/cache/models/Qwen3-0.6B-Q8_0.gguf AIRT_THREADS=4 ./target/releas
 Build a bootable image and boot it in a browser tab (arm64):
 
 ```bash
+./os-image/kernel/fetch-kernel.sh        # once: our kernel, the pinned build, into dist/kernel/ (needs `gh auth login`)
 ./os-image/fetch-model.sh                # the 138 MiB test model (SmolLM2-135M-Instruct, Q8_0)
 ./os-image/build-image.sh arm64          # dist/airt-os-arm64.img, with the model under /models
 ./os-image/run-browser.sh                # then open http://localhost:8787/ (Chrome/Edge 137+, Firefox 153+, Safari 27+)
@@ -38,6 +39,8 @@ Build a bootable image and boot it in a browser tab (arm64):
 ```
 
 The first unkernel run installs the `unkernel` npm package into `dist/cache/unkernel`.
+
+The image boots our kernel by default. `fetch-kernel.sh` checks the download against the SHA-256 values pinned in `os-image/kernel/PINNED`, and the build checks them again. The kernel can also be built on Linux (`os-image/kernel/build-kernel.sh`). `AIRT_KERNEL=alpine ./os-image/build-image.sh arm64` builds with Alpine's kernel instead, as `dist/airt-os-arm64-alpinek.img`. See [`os-image/README.md`](os-image/README.md#the-kernel).
 
 `./os-image/build-image.sh amd64` builds the x86_64 image. `AIRT_MODELS=$PWD/dist/cache/models/Qwen3-0.6B-Q8_0.gguf ./os-image/build-image.sh arm64` packs another model. Give the machine 1 GiB of memory or more. Booting in UTM and from USB is described in [`os-image/README.md`](os-image/README.md).
 

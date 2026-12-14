@@ -493,7 +493,12 @@ These are trusted by design. Nothing above protects against them.
 - **The DHCP server, for the address.** Its values are checked for form, not for intent: it decides
   the address, the route and the DNS servers.
 - **The build inputs.** The Alpine ISO is checked against a fixed SHA-256 (`build-image.sh`,
-  `verify_sha256`); models and keymaps are pinned by SHA-256.
+  `verify_sha256`); models and keymaps are pinned by SHA-256. The kernel is our own build by default
+  (`os-image/kernel`): `os-image/kernel/PINNED` holds the SHA-256 of each architecture's `SHA256SUMS`,
+  and `fetch-kernel.sh` and `build-image.sh` check that file against it and every kernel file against
+  that file. A kernel built elsewhere is used only with `AIRT_KERNEL_UNPINNED=1`. The pinned build comes
+  from a GitHub Actions run, so GitHub's runners and the pinned actions are trusted too.
+  `AIRT_KERNEL=alpine` uses Alpine's kernel from the checked ISO instead.
 
 ---
 

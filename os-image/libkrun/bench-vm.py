@@ -1,6 +1,6 @@
 # The VM comparison behind os-image/bench-vm.sh (see there for the options): the same image and
 # disks booted under QEMU (HVF) and under libkrun (Alpine's kernel and libkrunfw's), and, on request,
-# an image with our own kernel under both (qemu-airt, krun-airt), N rounds in alternating order. Per boot: launch -> "airtd ready", the model's load time (airtd's own line),
+# the image with our own kernel under both (qemu-airt, krun-airt), N rounds in alternating order. Per boot: launch -> "airtd ready", the model's load time (airtd's own line),
 # chat generation speed through the gateway from the Mac (streamed, temperature 0, fixed prompt
 # and max tokens; first to last token), and the VM process's peak RSS. Every round is gated on
 # crates/airt-engine/calibration/quiet.py; a round whose gate fails still runs but is marked
@@ -120,7 +120,8 @@ def boot_once(a, vm, model, models_disk, data_tmpl, key, port, work):
     clone(data_tmpl, data)
     common = ["--models", models_disk, "--data", data, "--port", str(port), "--mem", str(a.mem), "--cpus", str(a.cpus),
               "--log", logf, "--pidfile", pidf]
-    # The *-airt VMs boot the airt image (our own kernel), the others the Alpine-kernel image.
+    # The *-airt VMs boot the image with our own kernel (the default build), the others the Alpine-kernel
+    # image (AIRT_KERNEL=alpine, *-alpinek.img).
     image = a.airt_image if vm.endswith("-airt") else a.image
     if vm.startswith("qemu"):
         cmd = [os.path.join(ROOT, "os-image", "run-qemu.sh"), "--direct", "--append", "quiet", "--net"] + common + [image]
@@ -216,10 +217,10 @@ def _health(port):
 
 def main():
     p = argparse.ArgumentParser(prog="bench-vm.sh")
-    p.add_argument("--image", default=os.path.join(ROOT, "dist", "airt-os-arm64.img"))
+    p.add_argument("--image", default=os.path.join(ROOT, "dist", "airt-os-arm64-alpinek.img"))
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--vms", default=",".join(DEFAULT_VMS))
-    p.add_argument("--airt-image", default=os.path.join(ROOT, "dist", "airt-os-arm64-airtk.img"))
+    p.add_argument("--airt-image", default=os.path.join(ROOT, "dist", "airt-os-arm64.img"))
     p.add_argument("--airt-kernel", default=os.environ.get("AIRT_KERNEL_IMAGE") or None)
     p.add_argument("--model", action="append", default=None, metavar="NAME=GGUF")
     p.add_argument("--max-tokens", type=int, default=128)
@@ -237,11 +238,10 @@ def main():
         if v not in VMS:
             p.error(f"--vms: {v} is not one of {', '.join(VMS)}")
     if any(not v.endswith("-airt") for v in vms) and not os.path.isfile(a.image):
-        p.error(f"no image at {a.image} (AIRT_MODELS=none ./os-image/build-image.sh arm64)")
+        p.error(f"no image at {a.image} (AIRT_MODELS=none AIRT_KERNEL=alpine ./os-image/build-image.sh arm64)")
     if any(v.endswith("-airt") for v in vms):
         if not os.path.isfile(a.airt_image):
-            p.error(f"no airt image at {a.airt_image} (AIRT_MODELS=none AIRT_KERNEL=airt AIRT_KERNEL_DIR=... "
-                    "./os-image/build-image.sh arm64)")
+            p.error(f"no airt image at {a.airt_image} (AIRT_MODELS=none ./os-image/build-image.sh arm64)")
         if a.airt_kernel and not os.path.isfile(a.airt_kernel):
             p.error(f"no kernel at {a.airt_kernel} (--airt-kernel)")
     models = a.model or [f"smollm2={ROOT}/dist/cache/models/SmolLM2-135M-Instruct-Q8_0.gguf",
@@ -278,7 +278,8 @@ def main():
                    stdout=subprocess.DEVNULL)
 
     if "krun-airt" in vms and not a.airt_kernel:
-        log("krun-airt: no --airt-kernel (or AIRT_KERNEL_IMAGE): libkrun boots the image's own vmlinuz (EFI zboot)")
+        log("krun-airt: no --airt-kernel (or AIRT_KERNEL_IMAGE): run-libkrun.sh boots dist/kernel/arm64/Image-airt when "
+            "the image's vmlinuz is from that build, else the image's own vmlinuz (EFI zboot)")
     rec = record.Record("bench-vm", sys.argv[1:], out) if record else None
     if rec:
         rec.require(a.rounds >= 3, f"too few rounds: {a.rounds} of the 3 needed")

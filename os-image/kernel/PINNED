@@ -1,0 +1,13 @@
+# The kernel build AIRT-OS images use by default (fetch-kernel.sh,
+# build-image.sh). One "key value" per line; # starts a comment.
+#
+# repo, run: the GitHub Actions run of .github/workflows/kernel.yml whose
+# artifacts (airt-kernel-arm64, airt-kernel-x86_64) are this build. CI
+# artifacts expire 30 days after the run (this one about 2027-01-12).
+# sha256sums-<arch>: the SHA-256 of that artifact's SHA256SUMS file, which in
+# turn lists the SHA-256 of every other file of the build.
+repo erdemozkan/airt-os
+run 49153734040
+release 6.12.121-airt
+sha256sums-arm64 73e7bbde18783df65a910f4ab189688b8c3ee579e987d2a6f4956fa40afdfd4e
+sha256sums-x86_64 8f12a3f616b38ebe63d853c355e7c4980aa7ec14bdc0e85871136b4cf9de3cd1

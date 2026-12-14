@@ -1,8 +1,10 @@
 # AIRT kernel
 
-Our own build of Linux 6.12 (long-term), for AIRT-OS images. It starts from
-Alpine's `linux-virt` config, so every machine that boots Alpine's kernel
-today should boot this one, and changes only what `airt.config` lists: the
+Our own build of Linux 6.12 (long-term), the default kernel of AIRT-OS images
+(`build-image.sh`; `AIRT_KERNEL=alpine` builds an image with Alpine's instead).
+It starts from Alpine's `linux-virt` config, so every machine that boots
+Alpine's kernel today should boot this one, and changes only what
+`airt.config` lists: the
 virtio drivers every AIRT boot needs are built in, virtio-fs can use DAX,
 KASLR is on, and sound, KVM, debug info and some unused file systems are off.
 On top of the source, a few small patches of our own (`patches/`).
@@ -18,6 +20,8 @@ The plan and the reasons are in `docs/kernel-plan.md`.
 | `airt-arm64.config`, `airt-x86_64.config` | Per-architecture lines (boot format options the outputs depend on). |
 | `patches/*.patch` | Our changes to the kernel source (see below). |
 | `build-kernel.sh` | Fetches, checks, patches, configures and builds. |
+| `PINNED` | The build images use by default: the GitHub Actions run, and the SHA-256 of each architecture's `SHA256SUMS`. |
+| `fetch-kernel.sh` | Downloads the pinned build into `dist/kernel/<arch>` and checks it (`--verify-only`: checks only). |
 
 ## Building
 
@@ -51,7 +55,7 @@ in `VERSION`; moving to a newer 6.12.y means checking that each still applies.
 
 | Patch | What it does |
 |---|---|
-| `0001-arm64-kaslr-seed-from-cmdline.patch` | arm64 only. libkrun on macOS gives the guest no `/chosen/kaslr-seed` and Apple's CPUs have no `RNDR`, so KASLR found no seed there ("KASLR disabled due to lack of seed"). When neither gives one, the kernel's early boot code reads `airt.kaslr_seed=` followed by exactly 16 hex digits from the command line, then overwrites those digits with `0` in the device tree before the kernel copies the command line, so `/proc/cmdline` and the boot log show only zeros. A malformed value or 0 is no seed; `nokaslr` still turns KASLR off. `run-libkrun.sh --kernel airt` passes a fresh random seed for each boot (made inside the launcher, never on its command line or in a log). Under QEMU and on PCs nothing changes: the EFI stub gives the seed. |
+| `0001-arm64-kaslr-seed-from-cmdline.patch` | arm64 only. libkrun on macOS gives the guest no `/chosen/kaslr-seed` and Apple's CPUs have no `RNDR`, so KASLR found no seed there ("KASLR disabled due to lack of seed"). When neither gives one, the kernel's early boot code reads `airt.kaslr_seed=` followed by exactly 16 hex digits from the command line, then overwrites those digits with `0` in the device tree before the kernel copies the command line, so `/proc/cmdline` and the boot log show only zeros. A malformed value or 0 is no seed; `nokaslr` still turns KASLR off. `run-libkrun.sh --kernel airt` (its default) passes a fresh random seed for each boot (made inside the launcher, never on its command line or in a log). Under QEMU and on PCs nothing changes: the EFI stub gives the seed. |
 
 ## Building on GitHub
 
@@ -61,6 +65,34 @@ runs on a push to the branch `kernel-build` that changes this folder or the
 workflow, or by hand (Actions > AIRT kernel > Run workflow). Each architecture's
 outputs are an artifact, `airt-kernel-arm64` and `airt-kernel-x86_64`, kept
 30 days (`gh run download` fetches them).
+
+## The pinned build
+
+`PINNED` names the build that images use by default: run 49153734040
+(release `6.12.121-airt`), and for each architecture the SHA-256 of its
+`SHA256SUMS`, which lists the SHA-256 of every other file of the build.
+
+```sh
+./os-image/kernel/fetch-kernel.sh                 # both architectures, into dist/kernel/<arch>
+./os-image/kernel/fetch-kernel.sh --arch arm64    # one
+./os-image/kernel/fetch-kernel.sh --verify-only   # check dist/kernel/ only, no download
+```
+
+`fetch-kernel.sh` needs the `gh` CLI, logged in. It downloads into a new
+directory, checks it (the pinned `SHA256SUMS`, then every file against it),
+and only then moves it into place. It never replaces a directory that holds
+something else. `build-image.sh` runs the same check before each build, and
+stops on a build that is not the pinned one unless `AIRT_KERNEL_UNPINNED=1`
+(for a kernel you built yourself, with `AIRT_KERNEL_DIR`).
+
+The artifacts expire 30 days after the run: this one about 2027-01-12. A
+lasting home for the pinned build (a GitHub release, for example) is not
+decided yet. Until then, after that date the kernel must be built again and
+`PINNED` changed to the new run.
+
+To pin a new build: run the workflow, fetch its artifacts with `gh run download
+RUN -R erdemozkan/airt-os`, check them, and put the run id and
+`shasum -a 256 SHA256SUMS` of each architecture into `PINNED`.
 
 ## Outputs
 

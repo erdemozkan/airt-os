@@ -2,22 +2,25 @@
 # Compare the VMs AIRT-OS runs in on this Mac: the same arm64 image and disks
 # under QEMU (run-qemu.sh --direct, HVF) and under libkrun (run-libkrun.sh,
 # Alpine's kernel and libkrunfw's), N rounds, the order rotated each round.
-# qemu-airt and krun-airt boot an image with our own kernel (os-image/kernel)
-# the same ways.
+# qemu-airt and krun-airt boot the image with our own kernel (os-image/kernel,
+# the default build) the same ways.
 #
 #   ./os-image/bench-vm.sh [options]
 #
-#   --image IMG          the image (default dist/airt-os-arm64.img; build it
-#                        with AIRT_MODELS=none, the models come on a disk)
+#   --image IMG          the Alpine-kernel image for qemu, krun-alpine and
+#                        krun-krunfw (default dist/airt-os-arm64-alpinek.img:
+#                        AIRT_MODELS=none AIRT_KERNEL=alpine build-image.sh;
+#                        the models come on a disk)
 #   --rounds N           rounds (default 3; fewer makes the run unofficial)
 #   --vms LIST           of qemu,krun-alpine,krun-krunfw,qemu-airt,krun-airt
 #                        (default qemu,krun-alpine,krun-krunfw)
 #   --airt-image IMG     the image for qemu-airt and krun-airt (default
-#                        dist/airt-os-arm64-airtk.img: AIRT_MODELS=none
-#                        AIRT_KERNEL=airt AIRT_KERNEL_DIR=... build-image.sh)
+#                        dist/airt-os-arm64.img: AIRT_MODELS=none
+#                        build-image.sh, our kernel)
 #   --airt-kernel FILE   for krun-airt: the raw Image-airt of that kernel build
-#                        (default $AIRT_KERNEL_IMAGE; without it libkrun boots
-#                        the image's vmlinuz)
+#                        (default $AIRT_KERNEL_IMAGE; without it run-libkrun.sh
+#                        takes dist/kernel/arm64/Image-airt when the image's
+#                        vmlinuz is from that build, else the image's vmlinuz)
 #   --model NAME=GGUF    a model (repeatable); default SmolLM2-135M Q8_0 and
 #                        Qwen3-0.6B Q8_0 from dist/cache/models. Each gets a
 #                        models disk of its own, and each VM boots once per
@@ -43,5 +46,5 @@
 # (OUT.records/) saying whether it is official and why not.
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-case "${1:-}" in -h|--help) sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+case "${1:-}" in -h|--help) sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
 exec python3 -I -B "$ROOT_DIR/os-image/libkrun/bench-vm.py" "$@"

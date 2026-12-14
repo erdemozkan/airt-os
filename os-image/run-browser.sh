@@ -23,7 +23,7 @@
 # default half the device's threads, at most 4), ?verbose=1, ?max=N (most tokens per
 # answer, default 256), ?models=off, ?data=off, ?data=reset.
 # Like test-unkernel.sh, this runs /init, busybox, airtd and airt-cli on
-# unkernel's kernel; GRUB, UEFI and Alpine's kernel are not involved.
+# unkernel's kernel; GRUB, UEFI and the image's own kernel are not involved.
 set -euo pipefail
 
 UNKERNEL_VERSION="${UNKERNEL_VERSION:-0.2.0-261127-3b71fa5}"

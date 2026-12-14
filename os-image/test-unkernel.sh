@@ -21,7 +21,7 @@
 # one's cached system prompt, a fork, and a session evicted and continued.
 #
 # What it covers: /init, busybox, airtd and airt-cli as packed in the image.
-# What it does not: GRUB, UEFI and Alpine's kernel (unkernel brings its own
+# What it does not: GRUB, UEFI and the image's kernel (unkernel brings its own
 # kernel), so a pass here still needs one real boot in UTM. arm64 only:
 # unkernel runs aarch64 user space.
 #

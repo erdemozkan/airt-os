@@ -5,6 +5,8 @@
 #   os-image/kernel/bump-kernel.sh --check     is there a newer 6.12.y?
 #   os-image/kernel/bump-kernel.sh             move VERSION to the newest 6.12.y
 #   os-image/kernel/bump-kernel.sh --pin RUN   pin CI run RUN's build in PINNED
+#   os-image/kernel/bump-kernel.sh --pin-release TAG --tarballs DIR
+#                                              pin that build's GitHub release
 #   os-image/kernel/bump-kernel.sh --age       offline: warn if VERSION is old
 #
 # --check reads https://www.kernel.org/releases.json, finds the longterm entry
@@ -25,7 +27,16 @@
 # artifacts in DIR/arm64 and DIR/x86_64 (--kernel-dir DIR, default
 # dist/kernel): checks each against its own SHA256SUMS, checks that both
 # modules tarballs are release <KERNEL_VERSION>-airt, and only then rewrites
-# PINNED's run, release and both SHA256SUMS hashes.
+# PINNED's run, release and both SHA256SUMS hashes. For a new build it sets
+# tag and tarball-sha256-* to "none" (fetch-kernel.sh then cannot fetch it)
+# until its release is pinned with --pin-release.
+#
+# --pin-release TAG, after the release TAG (kernel-<release>) of the pinned
+# build is made, with DIR holding its two tarballs
+# airt-kernel-<release>-<arch>.tar.gz: unpacks each safely into a temporary
+# directory, checks every file against its SHA256SUMS and that SHA256SUMS
+# against PINNED's sha256sums-<arch>, and only then writes tag and both
+# tarball-sha256-<arch> in PINNED. Offline.
 #
 # --age prints a note when VERSION's release is more than 30 days old, and a
 # warning when PINNED's release is not VERSION's. It never fails;
@@ -37,6 +48,7 @@
 #   --version-file FILE    act on FILE instead of os-image/kernel/VERSION
 #   --pinned-file FILE     act on FILE instead of os-image/kernel/PINNED
 #   --kernel-dir DIR       for --pin: DIR/arm64 and DIR/x86_64
+#   --tarballs DIR         for --pin-release: the directory with the tarballs
 #   --today YYYY-MM-DD     the date to count days from (or AIRT_TODAY)
 set -euo pipefail
 
@@ -54,7 +66,7 @@ SIGNER_FPR="B8868C80BA62A1FFFAF5FDA9632D3A06589DA6B1"
 
 die() { echo "bump-kernel: error: $*" >&2; exit 1; }
 
-MODE=bump; RUN=""; RELEASES=""; SUMS=""
+MODE=bump; RUN=""; RELEASES=""; SUMS=""; TAG=""; TARBALLS=""
 VERSION_FILE="$HERE/VERSION"; PINNED_FILE="$HERE/PINNED"
 KERNEL_DIR="$ROOT_DIR/dist/kernel"; TODAY="${AIRT_TODAY:-}"
 while [ "$#" -gt 0 ]; do
@@ -62,13 +74,15 @@ while [ "$#" -gt 0 ]; do
     --check) MODE=check; shift ;;
     --age) MODE=age; shift ;;
     --pin) MODE=pin; RUN="${2:?--pin needs a run id}"; shift 2 ;;
+    --pin-release) MODE=pin-release; TAG="${2:?--pin-release needs a tag}"; shift 2 ;;
+    --tarballs) TARBALLS="${2:?--tarballs needs a directory}"; shift 2 ;;
     --releases-json) RELEASES="${2:?--releases-json needs a file}"; shift 2 ;;
     --sha256sums) SUMS="${2:?--sha256sums needs a file}"; shift 2 ;;
     --version-file) VERSION_FILE="${2:?--version-file needs a file}"; shift 2 ;;
     --pinned-file) PINNED_FILE="${2:?--pinned-file needs a file}"; shift 2 ;;
     --kernel-dir) KERNEL_DIR="${2:?--kernel-dir needs a directory}"; shift 2 ;;
     --today) TODAY="${2:?--today needs a date}"; shift 2 ;;
-    -h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument $1 (see --help)" ;;
   esac
 done
@@ -84,6 +98,11 @@ case "$MODE" in
   pin)
     [ -f "$PINNED_FILE" ] || die "no $PINNED_FILE"
     py pin "$PINNED_FILE" "$VERSION_FILE" "$RUN" "$KERNEL_DIR/arm64" "$KERNEL_DIR/x86_64" "$TODAY"
+    exit 0 ;;
+  pin-release)
+    [ -f "$PINNED_FILE" ] || die "no $PINNED_FILE"
+    [ -n "$TARBALLS" ] || die "--pin-release needs --tarballs DIR"
+    py release "$PINNED_FILE" "$TAG" "$TARBALLS" "$TODAY"
     exit 0 ;;
 esac
 
@@ -149,4 +168,7 @@ Next steps:
   3. Pin the run: gh run download RUN -R erdemozkan/airt-os -n airt-kernel-arm64 -D DIR/arm64
      (and -n airt-kernel-x86_64 -D DIR/x86_64), then
      os-image/kernel/bump-kernel.sh --pin RUN --kernel-dir DIR
+  4. Make the GitHub release kernel-<release> with both tarballs, then pin it:
+     os-image/kernel/bump-kernel.sh --pin-release kernel-<release> --tarballs DIR
+     (os-image/kernel/README.md, "The pinned build").
 EOF

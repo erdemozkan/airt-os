@@ -499,10 +499,12 @@ These are trusted by design. Nothing above protects against them.
   the address, the route and the DNS servers.
 - **The build inputs.** The Alpine ISO is checked against a fixed SHA-256 (`build-image.sh`,
   `verify_sha256`); models and keymaps are pinned by SHA-256. The kernel is our own build by default
-  (`os-image/kernel`): `os-image/kernel/PINNED` holds the SHA-256 of each architecture's `SHA256SUMS`,
-  and `fetch-kernel.sh` and `build-image.sh` check that file against it and every kernel file against
-  that file. A kernel built elsewhere is used only with `AIRT_KERNEL_UNPINNED=1`. The pinned build comes
-  from a GitHub Actions run, so GitHub's runners and the pinned actions are trusted too.
+  (`os-image/kernel`): `os-image/kernel/PINNED` holds the SHA-256 of each architecture's release
+  tarball and of its `SHA256SUMS`. `fetch-kernel.sh` downloads the tarball from the GitHub release,
+  checks its SHA-256, unpacks only plain files, and checks `SHA256SUMS` against the pin and every kernel
+  file against `SHA256SUMS`; `build-image.sh` checks the last two again. A kernel built elsewhere is used
+  only with `AIRT_KERNEL_UNPINNED=1`. The pinned build was made by a GitHub Actions run, so GitHub's
+  runners and the pinned actions are trusted too.
   `AIRT_KERNEL=alpine` uses Alpine's kernel from the checked ISO instead.
 - **The kernel.** It is trusted, but our build adds a few limits of its own
   ([docs/kernel.md](kernel.md)):
@@ -560,5 +562,4 @@ What the code does not do today:
 16. **Kernel updates are started by hand.** Fixes released after the pinned 6.12.y are missing until
     the next update. `os-image/kernel/bump-kernel.sh --check` says when a newer 6.12.y exists, and
     `build-image.sh` prints a note when the pinned one is more than 30 days old, but nothing runs the
-    check on a schedule. The pinned build's CI artifacts expire about 2027-01-12
-    ([docs/kernel.md](kernel.md#known-limits)).
+    check on a schedule.

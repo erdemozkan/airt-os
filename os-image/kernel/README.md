@@ -21,9 +21,9 @@ duties are in [`docs/kernel.md`](../../docs/kernel.md).
 | `airt-arm64.config`, `airt-x86_64.config` | Per-architecture lines (boot format options the outputs depend on). |
 | `patches/*.patch` | Our changes to the kernel source (see below). |
 | `build-kernel.sh` | Fetches, checks, patches, configures and builds. |
-| `PINNED` | The build images use by default: the GitHub Actions run, and the SHA-256 of each architecture's `SHA256SUMS`. |
-| `fetch-kernel.sh` | Downloads the pinned build into `dist/kernel/<arch>` and checks it (`--verify-only`: checks only). |
-| `bump-kernel.sh`, `bump-kernel.py` | Checks kernel.org for a newer 6.12.y (`--check`), moves `VERSION` to it, pins a new CI run in `PINNED` (`--pin`), and warns when the pin is old (`--age`). |
+| `PINNED` | The build images use by default: its GitHub release and the SHA-256 of each tarball, the GitHub Actions run that built it, and the SHA-256 of each architecture's `SHA256SUMS`. |
+| `fetch-kernel.sh` | Downloads the pinned build from its GitHub release into `dist/kernel/<arch>` and checks it (`--verify-only`: checks only). |
+| `bump-kernel.sh`, `bump-kernel.py` | Checks kernel.org for a newer 6.12.y (`--check`), moves `VERSION` to it, pins a new CI run in `PINNED` (`--pin`) and its release (`--pin-release`), and warns when the pin is old (`--age`). |
 
 ## Building
 
@@ -66,31 +66,38 @@ GitHub's runners: arm64 on `ubuntu-24.04-arm`, x86_64 on `ubuntu-24.04`. It
 runs on a push to the branch `kernel-build` that changes this folder or the
 workflow, or by hand (Actions > AIRT kernel > Run workflow). Each architecture's
 outputs are an artifact, `airt-kernel-arm64` and `airt-kernel-x86_64`, kept
-30 days (`gh run download` fetches them).
+30 days (`gh run download` fetches them). A pinned build is then kept in a
+GitHub release (below).
 
 ## The pinned build
 
-`PINNED` names the build that images use by default: run 49153734040
-(release `6.12.121-airt`), and for each architecture the SHA-256 of its
-`SHA256SUMS`, which lists the SHA-256 of every other file of the build.
+`PINNED` names the build that images use by default: the GitHub release
+[`kernel-6.12.121-airt`](https://github.com/erdemozkan/airt-os/releases/tag/kernel-6.12.121-airt)
+(release `6.12.121-airt`), built by CI run 49153734040. For each architecture
+it holds the SHA-256 of the release tarball and of the build's `SHA256SUMS`,
+which lists the SHA-256 of every other file of the build. The release is the
+build's lasting home. The run's artifacts expire after 30 days; the release
+does not.
 
 ```sh
 ./os-image/kernel/fetch-kernel.sh                 # both architectures, into dist/kernel/<arch>
 ./os-image/kernel/fetch-kernel.sh --arch arm64    # one
 ./os-image/kernel/fetch-kernel.sh --verify-only   # check dist/kernel/ only, no download
+./os-image/kernel/fetch-kernel.sh --from DIR      # the tarballs from DIR, no download
 ```
 
-`fetch-kernel.sh` needs the `gh` CLI, logged in. It downloads into a new
-directory, checks it (the pinned `SHA256SUMS`, then every file against it),
-and only then moves it into place. It never replaces a directory that holds
-something else. `build-image.sh` runs the same check before each build, and
-stops on a build that is not the pinned one unless `AIRT_KERNEL_UNPINNED=1`
-(for a kernel you built yourself, with `AIRT_KERNEL_DIR`).
-
-The artifacts expire 30 days after the run: this one about 2027-01-12. A
-lasting home for the pinned build (a GitHub release, for example) is not
-decided yet. Until then, after that date the kernel must be built again and
-`PINNED` changed to the new run.
+`fetch-kernel.sh` needs `curl` and `python3`, and no GitHub login. It
+downloads `airt-kernel-<release>-<arch>.tar.gz` from the release over HTTPS
+into a new directory, checks the tarball's SHA-256 against `PINNED`, and
+unpacks it. Only plain files directly in `airt-kernel-<arch>/`, each listed
+in its `SHA256SUMS`, are allowed: an absolute path, `..`, a link or a
+subdirectory stops it. Then it checks the result (the pinned `SHA256SUMS`,
+then every file against it), and only then moves it into place. It never
+replaces a directory that holds something else. `--from-run` downloads the
+CI run's artifacts with the `gh` CLI instead, while they last.
+`build-image.sh` runs the same check before each build, and stops on a build
+that is not the pinned one unless `AIRT_KERNEL_UNPINNED=1` (for a kernel you
+built yourself, with `AIRT_KERNEL_DIR`).
 
 To pin a new build: run the workflow, fetch both artifacts into one directory,
 then let `bump-kernel.sh --pin` check them and rewrite `PINNED`:
@@ -104,7 +111,29 @@ gh run download RUN -R erdemozkan/airt-os -n airt-kernel-x86_64 -D /tmp/k/x86_64
 It changes `PINNED` only if every file of both builds matches its own
 `SHA256SUMS` and both modules tarballs are release `<KERNEL_VERSION>-airt` from
 `VERSION`. Then it writes the run id, the release and the SHA-256 of each
-`SHA256SUMS`. The run id and expiry date named in this file and in
+`SHA256SUMS`. For a new build it also sets `tag` and `tarball-sha256-*` to
+`none`, so `fetch-kernel.sh` cannot fetch it until its release is pinned.
+
+Then make the release and pin it. Each tarball holds one directory,
+`airt-kernel-<arch>`, with exactly the artifact's files:
+
+```sh
+R=6.12.122-airt                       # the new release
+mkdir -p /tmp/rel
+for a in arm64 x86_64; do
+  rm -rf /tmp/rel/airt-kernel-$a && cp -R /tmp/k/$a /tmp/rel/airt-kernel-$a
+  COPYFILE_DISABLE=1 tar -C /tmp/rel -czf /tmp/rel/airt-kernel-$R-$a.tar.gz airt-kernel-$a
+done
+./os-image/kernel/bump-kernel.sh --pin-release kernel-$R --tarballs /tmp/rel
+```
+
+(`COPYFILE_DISABLE=1` keeps macOS from adding `._` files, which the check
+refuses.) `--pin-release` unpacks each tarball the same way `fetch-kernel.sh`
+does, checks every file against its `SHA256SUMS` and that `SHA256SUMS`
+against `PINNED`, and only then writes `tag` and both `tarball-sha256-<arch>`.
+Upload both tarballs, `patches/*.patch` and a `SHA256SUMS` of them to the
+release `kernel-<release>`, with the kernel.org source URL and SHA-256 from
+`VERSION` in its notes. The run id and release named in this file and in
 `docs/kernel.md` are updated by hand.
 
 ## Outputs
@@ -146,6 +175,8 @@ its corresponding source: the final config (`config-airt-<arch>`), our
 fragments and our patches (this folder; the applied patches are also in each
 build's outputs and listed with their SHA-256 in `build-info.txt`), and the
 exact source tarball's URL and SHA-256 (`VERSION`, also in `build-info.txt`).
+The pinned build's GitHub release carries the patches and names the source
+tarball's URL and SHA-256; each build tarball carries its config.
 The patches must go out with every image that carries the kernel, like the config.
 
 ## Moving to a newer 6.12.y
@@ -176,7 +207,8 @@ Then:
    check passed and that the diffconfig changed only as expected.
 2. Run the image tests with the new kernel (`os-image/test-qemu.sh --gateway
    --tls`, a libkrun boot).
-3. Pin the run (`bump-kernel.sh --pin RUN`, above).
+3. Pin the run (`bump-kernel.sh --pin RUN`, above), then make its release
+   and pin that (`bump-kernel.sh --pin-release`, above).
 
 `build-image.sh` runs `bump-kernel.sh --age` (offline) on each build with our
 kernel: a note when the release in `VERSION` is more than 30 days old, and a

@@ -31,7 +31,7 @@ AIRT_MODEL=dist/cache/models/Qwen3-0.6B-Q8_0.gguf AIRT_THREADS=4 ./target/releas
 Build a bootable image and boot it in a browser tab (arm64):
 
 ```bash
-./os-image/kernel/fetch-kernel.sh        # once: our kernel, the pinned build, into dist/kernel/ (needs `gh auth login`)
+./os-image/kernel/fetch-kernel.sh        # once: our kernel, the pinned build, from its GitHub release into dist/kernel/
 ./os-image/fetch-model.sh                # the 138 MiB test model (SmolLM2-135M-Instruct, Q8_0)
 ./os-image/build-image.sh arm64          # dist/airt-os-arm64.img, with the model under /models
 ./os-image/run-browser.sh                # then open http://localhost:8787/ (Chrome/Edge 137+, Firefox 153+, Safari 27+)
@@ -40,7 +40,7 @@ Build a bootable image and boot it in a browser tab (arm64):
 
 The first unkernel run installs the `unkernel` npm package into `dist/cache/unkernel`.
 
-The image boots our kernel by default. `fetch-kernel.sh` checks the download against the SHA-256 values pinned in `os-image/kernel/PINNED`, and the build checks them again. The kernel can also be built on Linux (`os-image/kernel/build-kernel.sh`). `AIRT_KERNEL=alpine ./os-image/build-image.sh arm64` builds with Alpine's kernel instead, as `dist/airt-os-arm64-alpinek.img`. See [`os-image/README.md`](os-image/README.md#the-kernel), and [`docs/kernel.md`](docs/kernel.md) for what we changed in the kernel and why.
+The image boots our kernel by default. `fetch-kernel.sh` downloads it from a GitHub release and checks it against the SHA-256 values pinned in `os-image/kernel/PINNED`, and the build checks them again. The kernel can also be built on Linux (`os-image/kernel/build-kernel.sh`). `AIRT_KERNEL=alpine ./os-image/build-image.sh arm64` builds with Alpine's kernel instead, as `dist/airt-os-arm64-alpinek.img`. See [`os-image/README.md`](os-image/README.md#the-kernel), and [`docs/kernel.md`](docs/kernel.md) for what we changed in the kernel and why.
 
 `./os-image/build-image.sh amd64` builds the x86_64 image. `AIRT_MODELS=$PWD/dist/cache/models/Qwen3-0.6B-Q8_0.gguf ./os-image/build-image.sh arm64` packs another model. Give the machine 1 GiB of memory or more. Booting in UTM and from USB is described in [`os-image/README.md`](os-image/README.md).
 

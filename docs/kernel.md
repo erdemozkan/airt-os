@@ -138,7 +138,7 @@ On GitHub Actions: [`.github/workflows/kernel.yml`](../.github/workflows/kernel.
 - The actions it uses (`checkout`, `upload-artifact`) are pinned by commit, not by tag. The workflow
   can only read the repository (`contents: read`).
 - Each architecture's outputs become an artifact, `airt-kernel-arm64` and `airt-kernel-x86_64`. GitHub
-  keeps them 30 days.
+  keeps them 30 days. A pinned build is kept for good in a GitHub release (below).
 
 The build fixes everything it can: the pinned source and its checksum, the build time (the release
 date in `VERSION`), the build user and host, and a sorted modules tarball with fixed times and owners.
@@ -146,12 +146,16 @@ Only the signing key is new each time, so two builds are not bit-for-bit the sam
 
 ### How the image build gets it
 
-- [`PINNED`](../os-image/kernel/PINNED) names the build images use: the Actions run (today 49153734040,
-  release `6.12.121-airt`) and, per architecture, the SHA-256 of that build's `SHA256SUMS`.
-  `SHA256SUMS` lists the SHA-256 of every other file of the build.
-- `./os-image/kernel/fetch-kernel.sh` downloads the pinned artifacts with the `gh` CLI into
-  `dist/kernel/<arch>`. It checks them first (the pinned `SHA256SUMS`, then every file against it) and
-  only then keeps them. `--verify-only` checks without downloading.
+- [`PINNED`](../os-image/kernel/PINNED) names the build images use: its GitHub release (today
+  [`kernel-6.12.121-airt`](https://github.com/erdemozkan/airt-os/releases/tag/kernel-6.12.121-airt),
+  release `6.12.121-airt`), the Actions run that built it (49153734040), and, per architecture, the
+  SHA-256 of the release tarball and of the build's `SHA256SUMS`. `SHA256SUMS` lists the SHA-256 of
+  every other file of the build. The release is the build's lasting home; the run's artifacts expire.
+- `./os-image/kernel/fetch-kernel.sh` downloads the pinned tarballs from the release with `curl` (no
+  GitHub login) into `dist/kernel/<arch>`. It checks each tarball's SHA-256 against `PINNED`, unpacks
+  only plain files (no absolute paths, `..` or links), then checks the result (the pinned
+  `SHA256SUMS`, then every file against it), and only then keeps it. `--verify-only` checks without
+  downloading.
 - `build-image.sh` runs the same check before each build. A build that is not the pinned one (for
   example one you built yourself, given with `AIRT_KERNEL_DIR=DIR`) is used only with
   `AIRT_KERNEL_UNPINNED=1`.
@@ -197,6 +201,10 @@ does the bookkeeping; building, testing and pinning are still started by hand.
    `os-image/kernel/bump-kernel.sh --pin RUN --kernel-dir DIR`. It rewrites `os-image/kernel/PINNED`
    (run id, release, the SHA-256 of each architecture's `SHA256SUMS`) only if both builds match their
    `SHA256SUMS` and are the release in `VERSION`.
+6. Make the GitHub release `kernel-<release>` with both tarballs, the patch and the source's URL and
+   SHA-256, then `os-image/kernel/bump-kernel.sh --pin-release kernel-<release> --tarballs DIR`. It
+   checks that each tarball holds the pinned build and records the tag and the tarballs' SHA-256 in
+   `PINNED` (the steps: `os-image/kernel/README.md`).
 
 `build-image.sh` reminds us: when the pinned kernel was released more than 30 days ago it prints a
 note to run `bump-kernel.sh --check`, and it warns when `PINNED` and `VERSION` disagree. It works
@@ -223,12 +231,16 @@ What the repo already does:
 - Each build's outputs also carry the final config (`config-airt-<arch>`), every applied patch as it
   is, and `build-info.txt`, which lists the source URL and SHA-256, each fragment and patch with its
   SHA-256, and the repository commit.
+- The pinned build's GitHub release carries the patch as its own file and links the kernel.org source
+  tarball with its SHA-256. Each build tarball in it carries that build's config
+  (`config-airt-<arch>`).
 
 What a distributor must keep doing:
 
 - The image itself does not carry these files today. Ship them next to each image (or a written offer
   for them), for the exact kernel build in that image.
-- Keep them available for as long as the GPL asks, even after the CI artifacts expire.
+- Keep them available for as long as the GPL asks. The GitHub release keeps them for the pinned build;
+  do not delete a release while images with its kernel are given out.
 - When the kernel changes, the files must match the new build.
 
 ## Known limits
@@ -236,7 +248,4 @@ What a distributor must keep doing:
 - The x86_64 image with our kernel has not yet been booted on real hardware or in UTM.
 - The GPU (virtio-gpu with Venus) is for later. It needs patches and work in the image that are not
   done.
-- The pinned build's CI artifacts expire about 2027-01-12. A lasting home for them (a GitHub release,
-  for example) is not decided. Until then, after that date the kernel must be built again and `PINNED`
-  changed.
 - Between updates, fixes released after the pinned 6.12.y are missing.

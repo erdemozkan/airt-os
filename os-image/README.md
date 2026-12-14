@@ -12,7 +12,7 @@ Builds a self-contained, bootable UEFI disk image (`.img`) directly on macOS usi
 Run from `ai-runtime/`:
 
 ```bash
-# 0. Once: our kernel, the pinned build, into dist/kernel/arm64 and dist/kernel/x86_64 (needs `gh auth login`)
+# 0. Once: our kernel, the pinned build from its GitHub release, into dist/kernel/arm64 and dist/kernel/x86_64
 ./os-image/kernel/fetch-kernel.sh
 
 # 1. Native ARM64 UEFI image for UTM on your 2024 M3 MacBook Air
@@ -90,13 +90,13 @@ directory of its own while reading an existing cache.
 Images boot our own kernel (`os-image/kernel/`, Linux 6.12 long-term, release `6.12.121-airt`) by default
 (`AIRT_KERNEL=airt`). The build reads it from `dist/kernel/<arch>` (`AIRT_KERNEL_DIR=DIR` names another
 directory): `vmlinuz-airt`, `modules-airt-<arch>.tar.gz` and `SHA256SUMS`. Every file must match
-`SHA256SUMS`, and `SHA256SUMS` itself must be the pinned build's (`os-image/kernel/PINNED`: the GitHub Actions
-run and the SHA-256 of each architecture's `SHA256SUMS`). There are three ways to get it:
+`SHA256SUMS`, and `SHA256SUMS` itself must be the pinned build's (`os-image/kernel/PINNED`: its GitHub release,
+the SHA-256 of each release tarball and of each architecture's `SHA256SUMS`). There are three ways to get it:
 
-- Fetch the pinned build: `./os-image/kernel/fetch-kernel.sh` (`--arch arm64` or `x86_64` for one). It needs
-  the `gh` CLI, logged in, and runs the same checks before it keeps anything. `--verify-only` checks
-  `dist/kernel/` without downloading. GitHub keeps the run's files 30 days (until about 2027-01-12); a
-  lasting place for them is not decided yet.
+- Fetch the pinned build: `./os-image/kernel/fetch-kernel.sh` (`--arch arm64` or `x86_64` for one). It
+  downloads the tarballs from the GitHub release `kernel-6.12.121-airt` with `curl` (no login), checks them
+  against `PINNED`, and runs the same checks before it keeps anything. `--verify-only` checks
+  `dist/kernel/` without downloading.
 - Build it on Linux with `os-image/kernel/build-kernel.sh` (see `os-image/kernel/README.md`). A build of your
   own is not the pinned one: build the image with `AIRT_KERNEL_DIR=DIR AIRT_KERNEL_UNPINNED=1`.
 - Use Alpine's kernel: `AIRT_KERNEL=alpine ./os-image/build-image.sh arm64`. That image is named

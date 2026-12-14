@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Fetch the pinned build of our kernel (os-image/kernel/PINNED) from GitHub
-# Actions into dist/kernel/<arch>, where build-image.sh looks for it, and
-# check it.
+# Fetch the pinned build of our kernel (os-image/kernel/PINNED) from its
+# GitHub release into dist/kernel/<arch>, where build-image.sh looks for it,
+# and check it.
 #
 #   ./os-image/kernel/fetch-kernel.sh [--arch arm64|x86_64|all] [--dir DIR]
 #   ./os-image/kernel/fetch-kernel.sh --verify-only [--arch ARCH] [--dir DIR]
@@ -10,6 +10,10 @@
 #   --dir DIR       the kernel directory, for one --arch only (default
 #                   dist/kernel/<arch> in the repository)
 #   --verify-only   download nothing: only check the directory
+#   --from DIR      take the release tarballs from DIR instead of downloading
+#                   them (offline; the same checks)
+#   --from-run      download the pinned CI run's artifacts with the gh CLI
+#                   (logged in) instead; they expire 30 days after the run
 #
 # The check: (a) the SHA-256 of the directory's SHA256SUMS is the one pinned
 # for that architecture in PINNED, and (b) every file SHA256SUMS lists has
@@ -18,20 +22,21 @@
 # passes (b) but is not the pinned one, such as one built locally with
 # build-kernel.sh; 1 anything else.
 #
-# The download uses the gh CLI (`gh run download`, logged in to GitHub) for
-# the artifact airt-kernel-<arch> of the pinned run, into a new directory
-# next to the target, which becomes the target only once it passes the check.
-# A target directory that already holds the pinned build is kept as it is; one
-# that holds anything else is never replaced (move it away first).
-#
-# GitHub keeps a run's artifacts 30 days: the pinned run's expire about
-# 2027-01-12. After that the kernel must be built (build-kernel.sh, or the
-# workflow, and a new pin) until it has a durable home.
+# The download: airt-kernel-<release>-<arch>.tar.gz from the release <tag> of
+# <repo> (PINNED), with curl over HTTPS, no login. It goes into a new
+# directory next to the target. Its SHA-256 must be PINNED's
+# tarball-sha256-<arch>. Then it is unpacked with python3: only plain files
+# directly in airt-kernel-<arch>/, each listed in its SHA256SUMS (no absolute
+# paths, "..", links or subdirectories). The result must pass the check
+# above, and only then becomes the target. A target directory that already
+# holds the pinned build is kept as it is; one that holds anything else is
+# never replaced (move it away first).
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-PIN="$ROOT_DIR/os-image/kernel/PINNED"
-ARCHES="arm64 x86_64"; DIR=""; VERIFY_ONLY=0
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT_DIR="$(cd "$HERE/../.." && pwd)"
+PIN="$HERE/PINNED"
+ARCHES="arm64 x86_64"; DIR=""; VERIFY_ONLY=0; FROM=""; FROM_RUN=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --arch)
@@ -44,23 +49,28 @@ while [ "$#" -gt 0 ]; do
       shift 2 ;;
     --dir) DIR="${2:?--dir needs a directory}"; shift 2 ;;
     --verify-only) VERIFY_ONLY=1; shift ;;
-    -h|--help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --from) FROM="${2:?--from needs a directory}"; shift 2 ;;
+    --from-run) FROM_RUN=1; shift ;;
+    -h|--help) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "error: unknown argument $1 (see --help)" >&2; exit 1 ;;
   esac
 done
 [ -z "$DIR" ] || [ "$ARCHES" != "arm64 x86_64" ] || { echo "error: --dir goes with one --arch" >&2; exit 1; }
+[ -z "$FROM" ] || [ "$FROM_RUN" = 0 ] || { echo "error: --from and --from-run do not go together" >&2; exit 1; }
+[ -z "$FROM" ] || [ -d "$FROM" ] || { echo "error: no directory $FROM" >&2; exit 1; }
 [ -f "$PIN" ] || { echo "error: no $PIN" >&2; exit 1; }
 
 # pin KEY: the value of KEY in PINNED.
 pin() { sed -n "s/^$1[[:space:]][[:space:]]*\([^[:space:]]*\).*/\1/p" "$PIN" | head -n 1; }
-REPO="$(pin repo)"; RUN="$(pin run)"
+# is_sha256 VALUE: 64 lowercase hex digits.
+is_sha256() { case "$1" in *[!0-9a-f]*|"") return 1 ;; esac; [ ${#1} = 64 ]; }
+REPO="$(pin repo)"; RUN="$(pin run)"; TAG="$(pin tag)"; RELEASE="$(pin release)"
 
 # check DIR ARCH: the check above; prints what failed, returns 0, 3 or 1.
 check() {
   local dir="$1" arch="$2" want got f
   want="$(pin "sha256sums-$arch")"
-  case "$want" in *[!0-9a-f]*|"") echo "error: no sha256sums-$arch in $PIN" >&2; return 1 ;; esac
-  [ ${#want} = 64 ] || { echo "error: sha256sums-$arch in $PIN is not a SHA-256" >&2; return 1; }
+  is_sha256 "$want" || { echo "error: no SHA-256 for sha256sums-$arch in $PIN" >&2; return 1; }
   [ -f "$dir/SHA256SUMS" ] || { echo "error: no SHA256SUMS in $dir" >&2; return 1; }
   # Only "<sha256>  <plain file name>" lines, so the list names nothing
   # outside the directory.
@@ -83,6 +93,40 @@ check() {
   return 0
 }
 
+# The temporary directory of the fetch under way, removed on any exit.
+TMPD=""
+trap '[ -z "$TMPD" ] || rm -rf "$TMPD"' EXIT
+
+# get_tarball ARCH OUT: the release tarball of ARCH into OUT, its SHA-256
+# checked against PINNED.
+get_tarball() {
+  local arch="$1" out="$2" name want got url
+  want="$(pin "tarball-sha256-$arch")"
+  if ! is_sha256 "$want" || [ -z "$TAG" ] || [ "$TAG" = none ]; then
+    echo "error: $PIN names no release for this build (tag, tarball-sha256-$arch);" >&2
+    echo "       use --from-run, or pin its release: os-image/kernel/README.md" >&2
+    return 1
+  fi
+  name="airt-kernel-$RELEASE-$arch.tar.gz"
+  if [ -n "$FROM" ]; then
+    echo "[fetch-kernel] $name from $FROM"
+    [ -f "$FROM/$name" ] || { echo "error: no $FROM/$name" >&2; return 1; }
+    cp "$FROM/$name" "$out"
+  else
+    command -v curl >/dev/null || { echo "error: curl is needed" >&2; return 1; }
+    url="https://github.com/$REPO/releases/download/$TAG/$name"
+    echo "[fetch-kernel] $url"
+    if ! curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 20 --max-time 900 \
+              --retry 2 -o "$out" "$url"; then
+      echo "error: the download of $url failed" >&2; return 1
+    fi
+  fi
+  got="$(shasum -a 256 "$out" | cut -d' ' -f1)"
+  if [ "$got" != "$want" ]; then
+    echo "error: $name has SHA-256 $got; $PIN pins $want (tarball-sha256-$arch)" >&2; return 1
+  fi
+}
+
 RC=0
 for arch in $ARCHES; do
   dir="${DIR:-$ROOT_DIR/dist/kernel/$arch}"
@@ -95,7 +139,7 @@ for arch in $ARCHES; do
       rc=1
     fi
     case "$rc" in
-      0) echo "ok: $dir is the pinned $arch kernel (run $RUN)" ;;
+      0) echo "ok: $dir is the pinned $arch kernel ($RELEASE, release $TAG, run $RUN)" ;;
       3) echo "$dir: a $arch kernel build that matches its SHA256SUMS, but not the pinned one (os-image/kernel/PINNED)" >&2 ;;
     esac
     if [ "$VERIFY_ONLY" = 0 ] && [ "$rc" != 0 ]; then
@@ -105,22 +149,30 @@ for arch in $ARCHES; do
     [ "$rc" = 0 ] || { [ "$RC" = 1 ] || RC="$rc"; }
     continue
   fi
-  command -v gh >/dev/null || { echo "error: the gh CLI is needed (https://cli.github.com), or build the kernel: os-image/kernel/README.md" >&2; exit 1; }
   mkdir -p "$(dirname "$dir")"
-  tmp="$(mktemp -d "$(dirname "$dir")/.fetch-$arch.XXXXXX")"
-  echo "[fetch-kernel] airt-kernel-$arch of run $RUN ($REPO) -> $dir"
-  if ! gh run download "$RUN" -R "$REPO" -n "airt-kernel-$arch" -D "$tmp"; then
-    rm -rf "$tmp"
-    echo "error: the download failed (artifacts expire 30 days after the run; see os-image/kernel/README.md)" >&2
-    exit 1
+  TMPD="$(mktemp -d "$(dirname "$dir")/.fetch-$arch.XXXXXX")"
+  new="$TMPD/airt-kernel-$arch"
+  if [ "$FROM_RUN" = 1 ]; then
+    command -v gh >/dev/null || { echo "error: --from-run needs the gh CLI (https://cli.github.com)" >&2; exit 1; }
+    echo "[fetch-kernel] airt-kernel-$arch of run $RUN ($REPO) -> $dir"
+    if ! gh run download "$RUN" -R "$REPO" -n "airt-kernel-$arch" -D "$new"; then
+      echo "error: the download failed (a run's artifacts expire 30 days after it)" >&2
+      exit 1
+    fi
+  else
+    command -v python3 >/dev/null || { echo "error: python3 is needed to unpack the tarball" >&2; exit 1; }
+    get_tarball "$arch" "$TMPD/kernel.tar.gz" || { echo "error: nothing was kept" >&2; exit 1; }
+    python3 -I "$HERE/bump-kernel.py" unpack "$TMPD/kernel.tar.gz" "$arch" "$new" \
+      || { echo "error: nothing was kept" >&2; exit 1; }
   fi
-  rc=0; check "$tmp" "$arch" || rc=$?
+  rc=0; check "$new" "$arch" || rc=$?
   if [ "$rc" != 0 ]; then
-    rm -rf "$tmp"
-    echo "error: the downloaded airt-kernel-$arch is not the pinned build; nothing was kept" >&2
+    echo "error: the fetched airt-kernel-$arch is not the pinned build; nothing was kept" >&2
     exit 1
   fi
-  mv "$tmp" "$dir"
-  echo "ok: $dir is the pinned $arch kernel (run $RUN)"
+  [ ! -e "$dir" ] || { echo "error: $dir appeared during the fetch; nothing was kept" >&2; exit 1; }
+  mv "$new" "$dir"
+  rm -rf "$TMPD"; TMPD=""
+  echo "ok: $dir is the pinned $arch kernel ($RELEASE, release $TAG, run $RUN)"
 done
 exit "$RC"

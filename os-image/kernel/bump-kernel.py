@@ -5,15 +5,19 @@
 #   check VERSION RELEASES_JSON TODAY            exit 0 current, 10 newer, 1 error
 #   bump  VERSION RELEASES_JSON SHA256SUMS_ASC TODAY
 #   pin   PINNED VERSION RUN_ID ARM64_DIR X86_64_DIR TODAY
+#   release PINNED TAG TARBALL_DIR TODAY         pin the release of the pinned build
 #   age   VERSION PINNED TODAY                   always exit 0 (a note only)
+#   unpack TARBALL ARCH DEST                     unpack a release tarball safely
 import datetime
 import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import tarfile
 import tempfile
+import zlib
 
 KEYS = ("KERNEL_VERSION", "KERNEL_RELEASED", "KERNEL_TARBALL", "KERNEL_URL", "KERNEL_SHA256")
 CDN = "https://cdn.kernel.org/pub/linux/kernel/v6.x/"
@@ -245,6 +249,16 @@ def check_build(d, arch, want_release):
     return hashlib.sha256(raw).hexdigest()
 
 
+def set_key(text, key, value, path):
+    """Rewrites PINNED's `key` line, or adds one at the end."""
+    if re.search(r"^%s[ \t]" % re.escape(key), text, flags=re.M):
+        return replace_once(text, r"^%s[ \t]+\S+.*$" % re.escape(key), "%s %s" % (key, value), key, path)
+    return text + ("" if text.endswith("\n") or not text else "\n") + "%s %s\n" % (key, value)
+
+
+ARCHES = ("arm64", "x86_64")
+
+
 def cmd_pin(pinned_path, version_path, run, arm_dir, x86_dir, today):
     if not re.fullmatch(r"[1-9][0-9]{0,19}", run):
         die("the run id must be a number: %r" % run)
@@ -257,12 +271,15 @@ def cmd_pin(pinned_path, version_path, run, arm_dir, x86_dir, today):
     old = read_pinned(pinned_path)
     text = replace_once(text, r"^run[ \t]+\S+.*$", "run " + run, "run", pinned_path)
     text = replace_once(text, r"^release[ \t]+\S+.*$", "release " + release, "release", pinned_path)
-    for a in ("arm64", "x86_64"):
+    for a in ARCHES:
         text = replace_once(text, r"^sha256sums-%s[ \t]+\S+.*$" % a, "sha256sums-%s %s" % (a, hashes[a]),
                             "sha256sums-" + a, pinned_path)
-    if old.get("run") != run:
-        exp = (today + datetime.timedelta(days=30)).isoformat()
-        text = re.sub(r"\(this one about \d{4}-\d{2}-\d{2}\)", "(this one about %s)" % exp, text)
+    # A new build has no release yet: the old tag and tarballs are another build.
+    same = all(old.get("sha256sums-" + a) == hashes[a] for a in ARCHES) and old.get("release") == release
+    if not same:
+        text = set_key(text, "tag", "none", pinned_path)
+        for a in ARCHES:
+            text = set_key(text, "tarball-sha256-" + a, "none", pinned_path)
     write_atomic(pinned_path, text)
     now = read_pinned(pinned_path)
     if (now.get("run"), now.get("release"), now.get("sha256sums-arm64"), now.get("sha256sums-x86_64")) != \
@@ -271,10 +288,117 @@ def cmd_pin(pinned_path, version_path, run, arm_dir, x86_dir, today):
     print("updated %s: run %s, release %s" % (pinned_path, run, release))
     print("  sha256sums-arm64  %s" % hashes["arm64"])
     print("  sha256sums-x86_64 %s" % hashes["x86_64"])
-    if old.get("run") != run:
-        print("The artifact expiry in its comment is now about %s (30 days from today);" % exp)
-        print("correct it if the run is older. os-image/kernel/README.md and docs/kernel.md name the")
-        print("pinned run (%s) and its expiry date: update them too." % old.get("run"))
+    if not same:
+        print("tag and tarball-sha256-* are now 'none': fetch-kernel.sh cannot fetch this build until")
+        print("its release is made and pinned (bump-kernel.sh --pin-release kernel-%s --tarballs DIR;" % release)
+        print("see os-image/kernel/README.md). os-image/kernel/README.md and docs/kernel.md name the")
+        print("pinned run (%s) and release: update them too." % old.get("run"))
+    return 0
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def unpack(tarball, arch, dest):
+    """Unpacks a release tarball's airt-kernel-<arch>/ into dest (made here).
+
+    Only plain files directly in airt-kernel-<arch>/ (and that directory) are
+    allowed: no absolute paths, no "..", no links or devices, no subdirectories,
+    no name twice, and exactly the files its own SHA256SUMS lists (and itself).
+    Everything is checked before anything is written."""
+    top = "airt-kernel-" + arch
+    plain = re.compile(r"[A-Za-z0-9._+-]+")
+    try:
+        with tarfile.open(tarball, "r:gz") as t:
+            files = {}
+            for m in t.getmembers():
+                if m.name == top:
+                    if not m.isdir():
+                        die("%s: %s is not a directory" % (tarball, top))
+                    continue
+                if not m.name.startswith(top + "/"):
+                    die("%s: a member outside %s/: %r" % (tarball, top, m.name))
+                base = m.name[len(top) + 1:]
+                if not plain.fullmatch(base) or base in (".", ".."):
+                    die("%s: a member that is not a plain file name in %s/: %r" % (tarball, top, m.name))
+                if not m.isreg():
+                    die("%s: %r is not a regular file (a link, directory or device)" % (tarball, m.name))
+                if base in files:
+                    die("%s: %r is in it twice" % (tarball, m.name))
+                files[base] = m
+            if "SHA256SUMS" not in files:
+                die("%s: no %s/SHA256SUMS" % (tarball, top))
+            raw = t.extractfile(files["SHA256SUMS"]).read()
+            listed = set()
+            for l in raw.decode("ascii", errors="replace").split("\n"):
+                m = re.fullmatch(r"[0-9a-f]{64}  ([A-Za-z0-9._+-]+)", l)
+                if m:
+                    listed.add(m.group(1))
+            extra = sorted(set(files) - listed - {"SHA256SUMS"})
+            if extra:
+                die("%s: files its SHA256SUMS does not list: %s" % (tarball, ", ".join(extra)))
+            os.mkdir(dest, 0o755)
+            for base, m in sorted(files.items()):
+                mode = 0o755 if m.mode & 0o111 else 0o644
+                fd = os.open(os.path.join(dest, base),
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+                with os.fdopen(fd, "wb") as out:
+                    shutil.copyfileobj(t.extractfile(m), out, 1 << 20)
+    except (OSError, EOFError, tarfile.TarError, zlib.error) as e:
+        die("cannot unpack %s: %s" % (tarball, e))
+    return dest
+
+
+def cmd_unpack(tarball, arch, dest):
+    if arch not in ARCHES:
+        die("unknown architecture %r" % arch)
+    unpack(tarball, arch, dest)
+    return 0
+
+
+def cmd_release(pinned_path, tag, tar_dir, today):
+    old = read_pinned(pinned_path)
+    release = old.get("release") or ""
+    if not re.fullmatch(r"\d+\.\d+\.\d+-airt", release):
+        die("%s: release is not like 6.12.121-airt: %r" % (pinned_path, release))
+    if tag != "kernel-" + release:
+        die("the tag must be kernel-%s (the pinned release), not %r" % (release, tag))
+    hashes = {}
+    for a in ARCHES:
+        want = old.get("sha256sums-" + a) or ""
+        if not re.fullmatch(r"[0-9a-f]{64}", want):
+            die("%s: no sha256sums-%s" % (pinned_path, a))
+        tb = os.path.join(tar_dir, "airt-kernel-%s-%s.tar.gz" % (release, a))
+        if not os.path.isfile(tb):
+            die("no %s" % tb)
+        hashes[a] = sha256_file(tb)
+        tmp = tempfile.mkdtemp(prefix="bump-kernel-release.")
+        try:
+            d = unpack(tb, a, os.path.join(tmp, "airt-kernel-" + a))
+            got = check_build(d, a, release)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        if got != want:
+            die("%s holds a build whose SHA256SUMS is %s; %s pins %s" % (tb, got, pinned_path, want))
+        print("ok: %s is the pinned %s build" % (tb, a))
+    with open(pinned_path, encoding="utf-8") as f:
+        text = f.read()
+    text = set_key(text, "tag", tag, pinned_path)
+    for a in ARCHES:
+        text = set_key(text, "tarball-sha256-" + a, hashes[a], pinned_path)
+    write_atomic(pinned_path, text)
+    now = read_pinned(pinned_path)
+    if (now.get("tag"), now.get("tarball-sha256-arm64"), now.get("tarball-sha256-x86_64")) != \
+            (tag, hashes["arm64"], hashes["x86_64"]):
+        die("%s did not read back as written" % pinned_path)
+    print("updated %s: tag %s" % (pinned_path, tag))
+    for a in ARCHES:
+        print("  tarball-sha256-%-6s %s" % (a, hashes[a]))
     return 0
 
 
@@ -300,6 +424,8 @@ def main(argv):
     if not argv:
         die("no command")
     cmd, args = argv[0], argv[1:]
+    if cmd == "unpack" and len(args) == 3:
+        return cmd_unpack(*args)
     today = day(args[-1], "today") if args else None
     if cmd == "check" and len(args) == 3:
         return cmd_check(args[0], args[1], today)
@@ -307,6 +433,8 @@ def main(argv):
         return cmd_bump(args[0], args[1], args[2], today)
     if cmd == "pin" and len(args) == 6:
         return cmd_pin(*args[:5], today)
+    if cmd == "release" and len(args) == 4:
+        return cmd_release(*args[:3], today)
     if cmd == "age" and len(args) == 3:
         return cmd_age(args[0], args[1], today)
     die("bad command line: %r" % argv)

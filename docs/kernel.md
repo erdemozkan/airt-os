@@ -164,19 +164,26 @@ Only the signing key is new each time, so two builds are not bit-for-bit the sam
 
 ## Measured results
 
-A 5-VM run of `os-image/bench-vm.sh` on an Apple M3 MacBook Air, with SmolLM2, median of 3 rounds.
-**This run is unofficial:** the Mac was not quiet during it. Treat the numbers as a rough guide.
+Two 5-VM runs of `os-image/bench-vm.sh` on an Apple M3 MacBook Air on power, on 2026-12-14: each
+3 rounds, both models, fresh images without a packed model (the models come on a disk), 2048 MiB
+and 4 CPUs per VM. The quiet check passed before every round, but in each run a few measurements
+had another program busy right after (Chrome, or a macOS background service), so the tool marks
+both runs unofficial. The two runs agree. These are the second run's medians:
 
-| VM | Start (to `airtd ready`) | Memory (VM peak RSS) | Chat speed |
-|---|---|---|---|
-| QEMU + Alpine's kernel | 1.00 s | 612 MiB | about 330-340 tok/s |
-| QEMU + our kernel | 0.70 s | 562 MiB | about 330-340 tok/s |
-| libkrun + Alpine's kernel | 1.15 s | 563 MiB | about 330-340 tok/s |
-| libkrun + libkrunfw's kernel | 0.69 s | 467 MiB | about 330-340 tok/s |
-| libkrun + our kernel | 0.71 s | 494 MiB | about 330-340 tok/s |
+| VM | Start, SmolLM2 | Start, Qwen3 | Memory, SmolLM2 | Memory, Qwen3 | Chat speed, SmolLM2 / Qwen3 |
+|---|---|---|---|---|---|
+| QEMU + Alpine's kernel | 0.86 s | 0.85 s | 614 MiB | 1730 MiB | 340 / 97 tok/s |
+| QEMU + our kernel | 0.70 s | 0.69 s | 557 MiB | 1677 MiB | 340 / 97 tok/s |
+| libkrun + Alpine's kernel | 0.88 s | 0.98 s | 559 MiB | 1669 MiB | 347 / 96 tok/s |
+| libkrun + libkrunfw's kernel | 0.69 s | 0.69 s | 468 MiB | 1460 MiB | 334 / 94 tok/s |
+| libkrun + our kernel | 0.60 s | 0.71 s | 496 MiB | 1606 MiB | 339 / 97 tok/s |
 
-In short: our kernel starts about as fast as libkrunfw's, on QEMU as well as libkrun, and uses less
-memory than Alpine's. Chat speed does not change, because the model runs on the CPU either way.
+"Start" is from the VM process's start to `airtd ready`; "Memory" is the VM's peak RSS.
+
+In short: our kernel starts as fast as libkrunfw's, about 0.15-0.3 s sooner than Alpine's, on QEMU
+as well as libkrun. It uses about 55-65 MiB less memory than Alpine's kernel with both models, on
+both; libkrunfw's kernel stays the smallest.
+Chat speed does not change, because the model runs on the CPU either way.
 
 ## How to update it
 

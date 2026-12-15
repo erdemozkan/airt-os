@@ -112,6 +112,13 @@ pub struct Turn<'a> {
     pub text: &'a str,
 }
 
+/// Tokens of a prompt that one forward pass takes at most: several blocks, so that each
+/// weight is read once for more tokens (`Llm::extend_until`).
+pub(crate) const PASS_TOKENS: usize = 64;
+/// Bytes of attention scores (tokens x heads x positions) that a pass of more than one
+/// block may need at most: long contexts go back to a block per pass.
+const PASS_SCORE_BYTES: usize = 32 << 20;
+
 /// The error of a prompt pass stopped because its client left (`Llm::extend_until`).
 pub const PROMPT_CANCELLED: &str = "cancelled: the client left during the prompt";
 
@@ -562,9 +569,10 @@ impl Llm {
         self.extend_until(kv, chain, new, want_logits, &mut || false)
     }
 
-    /// `extend`, asking `cancelled` before each batch of the pass (one block's tokens at most):
+    /// `extend`, asking `cancelled` before each batch of the pass (`PASS_TOKENS` at most):
     /// true stops it with `PROMPT_CANCELLED`. The chain is then consistent up to the tokens
-    /// computed so far. The batches are the same as `extend`'s, so the numbers are too.
+    /// computed so far. The batches are the same as `extend`'s, so the numbers are too (and
+    /// the engine's numbers do not depend on the batches anyway).
     pub fn extend_until(&mut self, kv: &mut PagedKvPool, chain: &mut Chain, new: &[TokenId], want_logits: bool, cancelled: &mut dyn FnMut() -> bool) -> Result<Grow, String> {
         let tpb = kv.config().tokens_per_block;
         let (n_ctx, n_vocab) = (self.model.cfg.n_ctx, self.model.cfg.n_vocab);
@@ -610,22 +618,47 @@ impl Llm {
                 self.own_block(kv, chain, chain.blocks.len() - 1)?;
                 tail_is_ours = true;
             }
-            // The tokens up to the end of this block, in one batch.
-            let run = (tpb - pos % tpb).min(new.len() - i).min(n_ctx - pos);
+            // The tokens up to the end of this block, in one batch...
+            let mut run = (tpb - pos % tpb).min(new.len() - i).min(n_ctx - pos);
+            // ...with the blocks after it that would be computed anyway, up to `PASS_TOKENS`.
+            let mut hash = chain.rolling_hash;
+            while (pos + run).is_multiple_of(tpb) && i + run < new.len() && pos + run < n_ctx {
+                let left = new.len() - (i + run);
+                let more = tpb.min(left).min(n_ctx - (pos + run));
+                if run + more > PASS_TOKENS || (run + more) * self.model.cfg.n_head * (pos + run + more) * 4 > PASS_SCORE_BYTES {
+                    break;
+                }
+                // The hash of the block that the pass fills last so far: its tokens from
+                // before the pass (the chain ends at `pos`), then from `new`.
+                let block = pos + run - tpb;
+                let tokens: Vec<TokenId> = chain.tokens[block.min(pos)..].iter().chain(&new[i + block.saturating_sub(pos)..i + run]).copied().collect();
+                hash = PagedKvPool::hash_prefix(hash, &tokens);
+                // A block that the next turn of the loop could take from another session
+                // ends the pass (see the reuse above; no registered hash: no reuse).
+                if left >= tpb && !(want_logits && left == tpb) && kv.has_prefix(PagedKvPool::hash_prefix(hash, &new[i + run..i + run + tpb])) {
+                    break;
+                }
+                // Out of room: the pass stops here, the next turn of the loop finds out.
+                let Ok(id) = kv.alloc_block_at(next_place(chain), self.evict_to_place, None) else { break };
+                kv.set_pinned(id, true);
+                chain.blocks.push(id);
+                run += more;
+            }
             let last = i + run == new.len();
             self.forward_batch(kv, chain, &new[i..i + run], pos, want_logits && last)?;
             chain.tokens.extend_from_slice(&new[i..i + run]);
             grow.computed += run;
             i += run;
 
+            // Each block the pass filled, in order, under its prefix hash.
             let n = chain.tokens.len();
-            if n.is_multiple_of(tpb) {
-                let hash = PagedKvPool::hash_prefix(chain.rolling_hash, &chain.tokens[n - tpb..]);
+            for end in (pos / tpb + 1..=n / tpb).map(|b| b * tpb) {
+                let hash = PagedKvPool::hash_prefix(chain.rolling_hash, &chain.tokens[end - tpb..end]);
                 chain.rolling_hash = hash;
                 if !kv.has_prefix(hash) {
-                    let b = chain.blocks.len();
+                    let b = end / tpb;
                     let parent = b.checked_sub(2).map(|i| chain.blocks[i]);
-                    kv.register_prefix(chain.blocks[b - 1], hash, parent, &chain.tokens[n - tpb..]).map_err(|e| e.to_string())?;
+                    kv.register_prefix(chain.blocks[b - 1], hash, parent, &chain.tokens[end - tpb..end]).map_err(|e| e.to_string())?;
                 }
                 tail_is_ours = false;
             }

@@ -2095,7 +2095,7 @@ mod tests {
             false
         }));
         let watched = reply(&mut s);
-        assert!(checks.load(Ordering::SeqCst) >= watched.1 / TOKENS_PER_BLOCK, "{} checks", checks.load(Ordering::SeqCst));
+        assert!(checks.load(Ordering::SeqCst) >= watched.1 / llm::PASS_TOKENS, "{} checks", checks.load(Ordering::SeqCst));
         let mut fresh = with_model("gone2").unwrap();
         assert_eq!(watched, reply(&mut fresh));
         // An existing session's prompt is not cut short: the session never holds half a turn.
@@ -2193,15 +2193,19 @@ mod tests {
         assert_eq!((sim.device.as_str(), sim.threads, sim.calibrated), ("pi5", 4, false));
         assert!(sim.prefill_ms > 0.0 && sim.generate_ms > 0.0);
         assert_eq!(stop, "max_tokens");
-        // The same passes predicted directly: the prompt up to each block's end, the
-        // last batch with scores; then each generated token, the last one without.
+        // The same passes predicted directly: the prompt up to a block's end and whole
+        // blocks after it, `PASS_TOKENS` at most, the last batch with scores; then each
+        // generated token, the last one without.
         let llm = s.llm.as_ref().unwrap();
         let mut dev = device::preset("pi5").unwrap();
         dev.kv_row_pad = s.kv.row_shape().1;
         let mut prefill = 0.0;
         let mut pos = 0;
         while pos < prompt {
-            let n = (TOKENS_PER_BLOCK - pos % TOKENS_PER_BLOCK).min(prompt - pos);
+            let mut n = (TOKENS_PER_BLOCK - pos % TOKENS_PER_BLOCK).min(prompt - pos);
+            while (pos + n).is_multiple_of(TOKENS_PER_BLOCK) && pos + n < prompt && n + TOKENS_PER_BLOCK.min(prompt - pos - n) <= llm::PASS_TOKENS {
+                n += TOKENS_PER_BLOCK.min(prompt - pos - n);
+            }
             let want = if pos + n == prompt { Logits::Last } else { Logits::None };
             prefill += device::pass_seconds(&llm.model, &dev, 4, pos, n, want);
             pos += n;

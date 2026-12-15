@@ -11,9 +11,10 @@
 //! with each key in `KvLayout::key_dot`'s order, the same softmax, and the
 //! weighted values added in position order as `KvLayout::add_value` adds them.
 //! So the result depends neither on the batch, nor on which queries share a job,
-//! nor on the number of threads. On aarch64 the f32 cache has NEON loops that
-//! take up to 8 queries per key read and 4 per value read (the same operations,
-//! lane by lane); other formats and targets call `key_dot` and `add_value`.
+//! nor on the number of threads. On aarch64 the f32 cache has NEON loops (the
+//! same operations, lane by lane): the scores in tiles of four keys by two
+//! queries, the values four queries per value read; other formats and targets
+//! call `key_dot` and `add_value`.
 
 use crate::infer::KvStore;
 use crate::kvcache::{KvFormat, KvLayout};
@@ -37,6 +38,50 @@ struct Query {
     /// Its output, `head_dim` values.
     out: *mut f32,
 }
+
+/// Each query's scores turned into weights, as for one head alone: the
+/// exponentials of the scores less their maximum, each divided by their sum,
+/// added up in position order. The exponentials come first, query by query
+/// (nothing carried from one call to the next), then the sums, several queries
+/// side by side so that their additions overlap, then the divisions.
+///
+/// # Safety
+/// As `attend`.
+unsafe fn softmax(qs: &[Query]) {
+    let row = |q: &Query| unsafe { std::slice::from_raw_parts_mut(q.scores, q.len) };
+    for q in qs {
+        let sc = row(q);
+        let max = sc.iter().fold(f32::NEG_INFINITY, |m, &s| m.max(s));
+        for s in sc.iter_mut() {
+            *s = (*s - max).exp();
+        }
+    }
+    for g in qs.chunks(SUMS) {
+        let mut sums = [0f32; SUMS];
+        // A full group first adds up the positions all its queries have, side by side.
+        let mut common = 0;
+        if let Ok(g) = <&[Query; SUMS]>::try_from(g) {
+            common = g.iter().map(|q| q.len).min().unwrap();
+            for p in 0..common {
+                for (sum, q) in sums.iter_mut().zip(g) {
+                    *sum += unsafe { *q.scores.add(p) };
+                }
+            }
+        }
+        for (sum, q) in sums.iter_mut().zip(g) {
+            let sc = row(q);
+            for &s in &sc[common..] {
+                *sum += s;
+            }
+            for s in sc {
+                *s /= *sum;
+            }
+        }
+    }
+}
+
+/// Queries whose sums `softmax` adds up side by side.
+const SUMS: usize = 8;
 
 /// Whether the f32 cache has the NEON loops.
 const NEON: bool = cfg!(all(target_arch = "aarch64", target_endian = "little"));
@@ -127,22 +172,7 @@ unsafe fn attend(kv: &dyn KvStore, layout: &KvLayout, l: usize, kvh: usize, scal
     // Scores.
     each_chunk(kv, l, end, sb, |p0, base, stride, count| {
         if neon {
-            let keys = unsafe { base.add(koff) };
-            let mut rest = qs;
-            while !rest.is_empty() {
-                let take = [8, 4, 2, 1].into_iter().find(|&k| k <= rest.len()).unwrap();
-                let (g, r) = rest.split_at(take);
-                rest = r;
-                let to = count.min(g.iter().map(|q| q.len).max().unwrap().saturating_sub(p0));
-                unsafe {
-                    match take {
-                        8 => neon::key_dots::<8>(g, keys, stride, to, hd, p0, scale),
-                        4 => neon::key_dots::<4>(g, keys, stride, to, hd, p0, scale),
-                        2 => neon::key_dots::<2>(g, keys, stride, to, hd, p0, scale),
-                        _ => neon::key_dots::<1>(g, keys, stride, to, hd, p0, scale),
-                    }
-                }
-            }
+            unsafe { neon::key_tiles(qs, base.add(koff), stride, count, hd, p0, scale) };
             return;
         }
         for q in qs {
@@ -154,17 +184,8 @@ unsafe fn attend(kv: &dyn KvStore, layout: &KvLayout, l: usize, kvh: usize, scal
     });
 
     // Softmax, as for one head alone.
+    unsafe { softmax(qs) };
     for q in qs {
-        let sc = unsafe { std::slice::from_raw_parts_mut(q.scores, q.len) };
-        let max = sc.iter().fold(f32::NEG_INFINITY, |m, &s| m.max(s));
-        let mut sum = 0.0;
-        for s in sc.iter_mut() {
-            *s = (*s - max).exp();
-            sum += *s;
-        }
-        for s in sc.iter_mut() {
-            *s /= sum;
-        }
         unsafe { std::slice::from_raw_parts_mut(q.out, hd) }.fill(0.0);
     }
 
@@ -236,6 +257,90 @@ mod neon {
         }
     }
 
+    /// Every query's scores at positions `p0 .. p0 + count`, as `key_dots`, but
+    /// four keys at a time against two queries at a time, keys outermost.
+    ///
+    /// # Safety
+    /// As `key_dots`.
+    pub(super) unsafe fn key_tiles(qs: &[Query], keys: *const u8, stride: usize, count: usize, hd: usize, p0: usize, scale: f32) {
+        let mut s = 0;
+        while s + 4 <= count {
+            let p = p0 + s;
+            let k = keys.add(s * stride);
+            let mut rest = qs;
+            while !rest.is_empty() {
+                let take = rest.len().min(2);
+                let (g, r) = rest.split_at(take);
+                rest = r;
+                if g.iter().any(|q| q.len > p) {
+                    if take == 2 {
+                        tile::<2>(g, k, stride, hd, p, scale);
+                    } else {
+                        tile::<1>(g, k, stride, hd, p, scale);
+                    }
+                }
+            }
+            s += 4;
+        }
+        if s < count {
+            let k = keys.add(s * stride);
+            let mut rest = qs;
+            while !rest.is_empty() {
+                let take = [8, 4, 2, 1].into_iter().find(|&n| n <= rest.len()).unwrap();
+                let (g, r) = rest.split_at(take);
+                rest = r;
+                let to = (count - s).min(g.iter().map(|q| q.len).max().unwrap().saturating_sub(p0 + s));
+                match take {
+                    8 => key_dots::<8>(g, k, stride, to, hd, p0 + s, scale),
+                    4 => key_dots::<4>(g, k, stride, to, hd, p0 + s, scale),
+                    2 => key_dots::<2>(g, k, stride, to, hd, p0 + s, scale),
+                    _ => key_dots::<1>(g, k, stride, to, hd, p0 + s, scale),
+                }
+            }
+        }
+    }
+
+    /// Q queries against the four keys at `k` (`stride` bytes apart), for position `p` on.
+    #[inline(always)]
+    unsafe fn tile<const Q: usize>(qs: &[Query], k: *const u8, stride: usize, hd: usize, p: usize, scale: f32) {
+        let q: [*const f32; Q] = std::array::from_fn(|i| qs[i].q);
+        let k: [*const f32; 4] = std::array::from_fn(|j| k.add(j * stride) as *const f32);
+        let mut lo = [[vdupq_n_f32(0.0); 4]; Q];
+        let mut hi = [[vdupq_n_f32(0.0); 4]; Q];
+        for c in (0..hd).step_by(8) {
+            let kl: [float32x4_t; 4] = std::array::from_fn(|j| vld1q_f32(k[j].add(c)));
+            for i in 0..Q {
+                let ql = vld1q_f32(q[i].add(c));
+                for j in 0..4 {
+                    lo[i][j] = vaddq_f32(lo[i][j], vmulq_f32(ql, kl[j]));
+                }
+            }
+            let kh: [float32x4_t; 4] = std::array::from_fn(|j| vld1q_f32(k[j].add(c + 4)));
+            for i in 0..Q {
+                let qh = vld1q_f32(q[i].add(c + 4));
+                for j in 0..4 {
+                    hi[i][j] = vaddq_f32(hi[i][j], vmulq_f32(qh, kh[j]));
+                }
+            }
+        }
+        for i in 0..Q {
+            let t: [float32x4_t; 4] = std::array::from_fn(|j| vaddq_f32(lo[i][j], hi[i][j]));
+            // Lane j: (t_j0 + t_j1) + (t_j2 + t_j3), as key_dots' sum.
+            let d = vmulq_n_f32(vpaddq_f32(vpaddq_f32(t[0], t[1]), vpaddq_f32(t[2], t[3])), scale);
+            let (len, out) = (qs[i].len, qs[i].scores.add(p));
+            if p + 4 <= len {
+                vst1q_f32(out, d);
+            } else {
+                let d: [f32; 4] = std::mem::transmute(d);
+                for (j, v) in d.into_iter().enumerate() {
+                    if p + j < len {
+                        *out.add(j) = v;
+                    }
+                }
+            }
+        }
+    }
+
     /// `out += weight * value` for each of the N queries and each of `count`
     /// values (`stride` bytes apart, from position `p0`, all below every
     /// query's length), in position order, as `add_value`.
@@ -289,11 +394,11 @@ mod neon {
 mod neon {
     use super::Query;
 
-    pub(super) unsafe fn key_dots<const N: usize>(_: &[Query], _: *const u8, _: usize, _: usize, _: usize, _: usize, _: f32) {
+    pub(super) unsafe fn add_values<const N: usize>(_: &[Query], _: *const u8, _: usize, _: usize, _: usize, _: usize) {
         unreachable!()
     }
 
-    pub(super) unsafe fn add_values<const N: usize>(_: &[Query], _: *const u8, _: usize, _: usize, _: usize, _: usize) {
+    pub(super) unsafe fn key_tiles(_: &[Query], _: *const u8, _: usize, _: usize, _: usize, _: usize, _: f32) {
         unreachable!()
     }
 }

@@ -382,57 +382,66 @@ pub(crate) mod arm {
     pub(crate) unsafe fn rows_pairs(rows: &[u8], row_bytes: usize, x: &Q8Pairs, mut put: impl FnMut(usize, usize, f32)) {
         let count = rows.len() / row_bytes;
         let pairs = x.n.div_ceil(2);
-        for r0 in (0..count).step_by(4) {
-            // SAFETY: the caller checked the shapes.
-            let rs = unsafe { four_rows(rows, row_bytes, r0) };
-            let mut p0 = 0;
-            while p0 < pairs {
-                let mut emit = |s: &[[float32x4_t; 4]; 2], np: usize| {
-                    for (rp, s) in s.iter().enumerate() {
-                        for (p, v) in s.iter().enumerate().take(np) {
-                            // SAFETY: plain lanes of a float vector.
-                            let v: [f32; 4] = unsafe { core::mem::transmute(*v) };
-                            let (r, t) = (r0 + 2 * rp, 2 * (p0 + p));
-                            for (i, &v) in v.iter().enumerate() {
-                                let (r, t) = (r + i / 2, t + i % 2);
-                                if r < count && t < x.n {
-                                    put(r, t, v);
+        // The inputs in groups of `GROUP_PAIRS` pairs, each over all the rows:
+        // a group's inputs stay in the L1 cache while four rows at a time go
+        // over them (the rows come from the L2 cache after the first group).
+        for g0 in (0..pairs).step_by(GROUP_PAIRS) {
+            let g1 = (g0 + GROUP_PAIRS).min(pairs);
+            for r0 in (0..count).step_by(4) {
+                // SAFETY: the caller checked the shapes.
+                let rs = unsafe { four_rows(rows, row_bytes, r0) };
+                let mut p0 = g0;
+                while p0 < g1 {
+                    let mut emit = |s: &[[float32x4_t; 4]; 2], np: usize| {
+                        for (rp, s) in s.iter().enumerate() {
+                            for (p, v) in s.iter().enumerate().take(np) {
+                                // SAFETY: plain lanes of a float vector.
+                                let v: [f32; 4] = unsafe { core::mem::transmute(*v) };
+                                let (r, t) = (r0 + 2 * rp, 2 * (p0 + p));
+                                for (i, &v) in v.iter().enumerate() {
+                                    let (r, t) = (r + i / 2, t + i % 2);
+                                    if r < count && t < x.n {
+                                        put(r, t, v);
+                                    }
                                 }
                             }
                         }
+                    };
+                    let zero = || [[vdupq_n_f32(0.0); 4]; 2];
+                    // SAFETY: the caller checked the shapes and i8mm; pairs p0..p0 + P exist.
+                    unsafe {
+                        match g1 - p0 {
+                            1 => {
+                                let t = tile::<1>(rs, x, p0);
+                                let mut s = zero();
+                                (s[0][0], s[1][0]) = (t[0][0], t[1][0]);
+                                emit(&s, 1);
+                            }
+                            2 => {
+                                let t = tile::<2>(rs, x, p0);
+                                let mut s = zero();
+                                s[0][..2].copy_from_slice(&t[0]);
+                                s[1][..2].copy_from_slice(&t[1]);
+                                emit(&s, 2);
+                            }
+                            3 => {
+                                let t = tile::<3>(rs, x, p0);
+                                let mut s = zero();
+                                s[0][..3].copy_from_slice(&t[0]);
+                                s[1][..3].copy_from_slice(&t[1]);
+                                emit(&s, 3);
+                            }
+                            _ => emit(&tile::<4>(rs, x, p0), 4),
+                        }
                     }
-                };
-                let zero = || [[vdupq_n_f32(0.0); 4]; 2];
-                // SAFETY: the caller checked the shapes and i8mm; pairs p0..p0 + P exist.
-                unsafe {
-                    match pairs - p0 {
-                        1 => {
-                            let t = tile::<1>(rs, x, p0);
-                            let mut s = zero();
-                            (s[0][0], s[1][0]) = (t[0][0], t[1][0]);
-                            emit(&s, 1);
-                        }
-                        2 => {
-                            let t = tile::<2>(rs, x, p0);
-                            let mut s = zero();
-                            s[0][..2].copy_from_slice(&t[0]);
-                            s[1][..2].copy_from_slice(&t[1]);
-                            emit(&s, 2);
-                        }
-                        3 => {
-                            let t = tile::<3>(rs, x, p0);
-                            let mut s = zero();
-                            s[0][..3].copy_from_slice(&t[0]);
-                            s[1][..3].copy_from_slice(&t[1]);
-                            emit(&s, 3);
-                        }
-                        _ => emit(&tile::<4>(rs, x, p0), 4),
-                    }
+                    p0 += 4;
                 }
-                p0 += 4;
             }
         }
     }
+
+    /// Input pairs `rows_pairs` takes over the rows at a time (16 inputs).
+    const GROUP_PAIRS: usize = 8;
 
     /// Four rows times one input with SDOT: per block the four rows' integer
     /// sums gathered into the lanes of one vector (pairwise adds), then
@@ -572,7 +581,8 @@ mod tests {
             let rows = random_rows(nrows, blocks, &mut next);
             let rb = blocks * Q8_BLOCK_BYTES;
             let row = |r: usize| &rows[r * rb..(r + 1) * rb];
-            for n in 1..=17 {
+            // Past 16 inputs, more than one group of `rows_pairs`.
+            for n in (1..=17).chain([31, 34, 41]) {
                 let xs = inputs(n, blocks, &mut next);
                 let mut pairs = Q8Pairs::default();
                 pairs.fill(&xs);

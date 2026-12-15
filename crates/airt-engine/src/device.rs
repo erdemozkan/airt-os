@@ -370,11 +370,25 @@ pub fn insns_per_mac(kernel: Kernel, dtype: DType, batched: bool) -> f64 {
         Kernel::Neon | Kernel::Simd128 => neon,
         Kernel::Scalar => neon * 1.08,
         Kernel::Dotprod => neon * 0.6,
-        // SMMLA for batched Q8_0 (an estimate: 115-119 against dotprod's 73-77 GMAC/s per
-        // core in a one-thread microbenchmark, 2026-12-14); one input and the other
-        // formats run SDOT code as dotprod does.
-        Kernel::I8mm if batched && dtype == DType::Q8_0 => neon * 0.6 / 1.55,
+        // SMMLA for batches, every format. Estimates: dotprod's cost divided by the
+        // ratio of one-thread kbench GMAC/s with 16 inputs, i8mm against dotprod, on
+        // the M3 (Q8_0 2026-12-14: 115-119 against 73-77; the others 2026-12-15,
+        // not on a quiet machine). One input runs SDOT code as dotprod does.
+        Kernel::I8mm if batched => {
+            neon * 0.6
+                / match dtype {
+                    DType::Q8_0 => 1.55,
+                    DType::Q4K => 1.19,
+                    DType::Q5K => 1.33,
+                    DType::Q6K => 1.47,
+                    DType::Q4_0 | DType::Q4_1 => 1.39,
+                    DType::Q5_0 | DType::Q5_1 => 1.5,
+                    DType::F32 | DType::F16 => 1.0,
+                }
+        }
         Kernel::I8mm => neon * 0.6,
+        // Q8_0 now adds up each block's lanes to one integer (exact, as scalar)
+        // a few rows at a time; an estimate, not measured on the i7 since.
         Kernel::Avx2 => neon * 0.55,
         Kernel::Float => neon * 2.0,
     }
@@ -387,7 +401,7 @@ impl Device {
         if kernel != self.kernel {
             self.kernel = kernel;
             self.mac_cost = [DType::Q8_0, DType::Q4K, DType::Q6K].map(|d| insns_per_mac(kernel, d, false));
-            self.batched = [insns_per_mac(kernel, DType::Q8_0, true) / insns_per_mac(kernel, DType::Q8_0, false); 3];
+            self.batched = [DType::Q8_0, DType::Q4K, DType::Q6K].map(|d| insns_per_mac(kernel, d, true) / insns_per_mac(kernel, d, false));
         }
         self
     }

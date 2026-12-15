@@ -9,6 +9,11 @@
 //! weights. A single input (writing an answer) goes through SDOT, four rows at
 //! a time with the input's block loaded once.
 //!
+//! A batch of the 4-, 5- and 6-bit formats takes the same path (`rows`, tiles
+//! in `simd/smmla.rs`): each block is decoded to signed bytes and multiplied
+//! with SMMLA, with each (sub)block's integer sum and the float steps of the
+//! shared one-input code (`simd/dots.rs`), so those equal `scalar` too.
+//!
 //! Every output is computed with the plain sequential recipe of `dot_scalar`,
 //! `neon` and `simd128`: per block an exact integer sum, then
 //! `s += (dw * dx) * isum` with the blocks in order. So the results equal
@@ -30,6 +35,7 @@
 //! the hook is never started as a probe, and only uses i8mm when the OS
 //! reports it.
 
+use crate::blocks::DType;
 use crate::quant::{Q8Vec, Q8_BLOCK_BYTES, QK};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -173,7 +179,7 @@ fn self_test() -> bool {
         let mut pairs = Q8Pairs::default();
         pairs.fill(&xs);
         // SAFETY: as above.
-        unsafe { arm::rows_pairs(&rows, rb, &pairs, |r, t, v| got[t * nrows + r] = v) };
+        unsafe { arm::rows_pairs::<arm::Q8>(&rows, rb, &pairs, |r, t, v| got[t * nrows + r] = v) };
         let want = |r: usize, t: usize| crate::quant::dot_scalar(&rows[r * rb..(r + 1) * rb], &xs[t].qs, &xs[t].d);
         (0..nrows).all(|r| (0..xs.len()).all(|t| got[t * nrows + r].to_bits() == want(r, t).to_bits()))
     }
@@ -184,14 +190,18 @@ fn self_test() -> bool {
 }
 
 /// The inputs of a batch interleaved in pairs for SMMLA: for pair p and block
-/// b, 64 bytes `[x0 0..8 | x1 0..8 | x0 8..16 | x1 8..16 | ... ]` and the
-/// scales `[d0, d1, d0, d1]`. An odd last input is paired with itself (the
-/// second copy is computed, not used). Kept between calls to reuse its memory.
+/// b, 64 bytes `[x0 0..8 | x1 0..8 | x0 8..16 | x1 8..16 | ... ]`, the
+/// scales `[d0, d1, d0, d1]` and the blocks' sums of bytes `[s0, s1, s0, s1]`
+/// as floats (for the formats with a min; exact, as is a sum times a 6-bit
+/// min: at most 32 * 127 * 63 < 2^24). An odd last input is paired with
+/// itself (the second copy is computed, not used). Kept between calls to
+/// reuse its memory.
 #[derive(Debug, Default, Clone)]
 pub struct Q8Pairs {
-    qs: Vec<u64>,
-    d: Vec<f32>,
-    blocks: usize,
+    pub(crate) qs: Vec<u64>,
+    pub(crate) d: Vec<f32>,
+    pub(crate) qsum: Vec<f32>,
+    pub(crate) blocks: usize,
     n: usize,
 }
 
@@ -200,10 +210,11 @@ impl Q8Pairs {
     pub fn fill(&mut self, xs: &[Q8Vec]) {
         assert!(!xs.is_empty(), "Q8Pairs: no inputs");
         let blocks = xs[0].d.len();
-        assert!(xs.iter().all(|x| x.d.len() == blocks && x.qs.len() == blocks * QK), "Q8Pairs: inputs of different lengths");
+        assert!(xs.iter().all(|x| x.d.len() == blocks && x.qsum.len() == blocks && x.qs.len() == blocks * QK), "Q8Pairs: inputs of different lengths");
         let pairs = xs.len().div_ceil(2);
         self.qs.resize(pairs * blocks * 8, 0);
         self.d.resize(pairs * blocks * 4, 0.0);
+        self.qsum.resize(pairs * blocks * 4, 0.0);
         self.blocks = blocks;
         self.n = xs.len();
         for p in 0..pairs {
@@ -219,6 +230,9 @@ impl Q8Pairs {
             }
             for (b, d) in self.d[p * blocks * 4..(p + 1) * blocks * 4].chunks_exact_mut(4).enumerate() {
                 d.copy_from_slice(&[x0.d[b], x1.d[b], x0.d[b], x1.d[b]]);
+            }
+            for (b, q) in self.qsum[p * blocks * 4..(p + 1) * blocks * 4].chunks_exact_mut(4).enumerate() {
+                q.copy_from_slice(&[x0.qsum[b] as f32, x1.qsum[b] as f32, x0.qsum[b] as f32, x1.qsum[b] as f32]);
             }
         }
     }
@@ -244,12 +258,43 @@ impl Q8Pairs {
 ///
 /// Panics unless the i8mm kernel is available (`Kernel::I8mm.available()`).
 pub fn rows_q8(rows: &[u8], row_bytes: usize, x: &Q8Pairs, put: impl FnMut(usize, usize, f32)) {
+    self::rows(DType::Q8_0, rows, row_bytes, x, put)
+}
+
+/// `rows_q8` for rows in any quantized format (`DType::is_quantized`): each
+/// value equal to the bit to the `scalar` kernel's (`quant::dot_row`). The 4-,
+/// 5- and 6-bit formats are decoded to bytes and go through SMMLA as Q8_0 does,
+/// with the same integer sums per block (or half block, for Q6_K) and the same
+/// float steps in the same order as the shared code in `simd/dots.rs`.
+///
+/// Panics unless the i8mm kernel is available (`Kernel::I8mm.available()`).
+pub fn rows(dtype: DType, rows: &[u8], row_bytes: usize, x: &Q8Pairs, put: impl FnMut(usize, usize, f32)) {
     assert!(available(), "the i8mm kernel is not available on this CPU");
-    assert!(row_bytes == x.blocks * Q8_BLOCK_BYTES && rows.len().is_multiple_of(row_bytes) && !x.is_empty(), "i8mm rows_q8 shape");
+    assert!(dtype.is_quantized(), "i8mm rows: {dtype} is not a quantized format");
+    let values = x.blocks * QK;
+    assert!(
+        values.is_multiple_of(dtype.block_values()) && row_bytes == values / dtype.block_values() * dtype.block_bytes() && rows.len().is_multiple_of(row_bytes) && !x.is_empty(),
+        "i8mm rows shape: {dtype} rows of {row_bytes} bytes against {values} values"
+    );
+    if rows.is_empty() {
+        return;
+    }
     #[cfg(target_arch = "aarch64")]
     // SAFETY: shapes checked above; i8mm and dotprod are available.
     unsafe {
-        arm::rows_pairs(rows, row_bytes, x, put)
+        use arm::rows_pairs;
+        use crate::simd::smmla::*;
+        match dtype {
+            DType::Q8_0 => rows_pairs::<arm::Q8>(rows, row_bytes, x, put),
+            DType::Q4_0 => rows_pairs::<Q4_0>(rows, row_bytes, x, put),
+            DType::Q4_1 => rows_pairs::<Q4_1>(rows, row_bytes, x, put),
+            DType::Q5_0 => rows_pairs::<Q5_0>(rows, row_bytes, x, put),
+            DType::Q5_1 => rows_pairs::<Q5_1>(rows, row_bytes, x, put),
+            DType::Q4K => rows_pairs::<Q4K>(rows, row_bytes, x, put),
+            DType::Q5K => rows_pairs::<Q5K>(rows, row_bytes, x, put),
+            DType::Q6K => rows_pairs::<Q6K>(rows, row_bytes, x, put),
+            DType::F32 | DType::F16 => unreachable!(),
+        }
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -283,7 +328,7 @@ pub(crate) mod arm {
     /// `acc + a * b^T` for 2x8 byte blocks a and b (SMMLA, FEAT_I8MM): lanes
     /// `[a0.b0, a0.b1, a1.b0, a1.b1]`.
     #[inline(always)]
-    unsafe fn smmla(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    pub(crate) unsafe fn smmla(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
         let mut r = acc;
         // SAFETY: only called from functions that require i8mm.
         unsafe {
@@ -324,11 +369,30 @@ pub(crate) mod arm {
         f16_scale(u16::from_le(unsafe { (blk as *const u16).read_unaligned() }))
     }
 
-    /// Rows `rows[0..4]` (pairs 0-1 and 2-3) times `P` pairs of inputs from
-    /// pair `p0`: per row pair and input pair, lanes `[r0 x0, r0 x1, r1 x0, r1 x1]`.
+    /// A weight format's tile for `rows_pairs`: rows `rows[0..4]` (pairs 0-1
+    /// and 2-3) times `P` (1 to 4) pairs of inputs from pair `p0`, per row pair
+    /// and input pair the lanes `[r0 x0, r0 x1, r1 x0, r1 x1]`. The caller
+    /// checks that every row holds the inputs' length in this format, that the
+    /// pairs exist, and that i8mm runs.
+    pub(crate) trait Tile {
+        unsafe fn tile<const P: usize>(rows: [*const u8; 4], x: &Q8Pairs, p0: usize) -> [[float32x4_t; P]; 2];
+    }
+
+    /// Q8_0 (`tile_q8`).
+    pub(crate) struct Q8;
+
+    impl Tile for Q8 {
+        #[inline(always)]
+        unsafe fn tile<const P: usize>(rows: [*const u8; 4], x: &Q8Pairs, p0: usize) -> [[float32x4_t; P]; 2] {
+            // SAFETY: as the trait says.
+            unsafe { tile_q8::<P>(rows, x, p0) }
+        }
+    }
+
+    /// The Q8_0 tile (see `Tile`).
     #[allow(clippy::needless_range_loop)]
     #[target_feature(enable = "neon,i8mm")]
-    unsafe fn tile<const P: usize>(rows: [*const u8; 4], x: &Q8Pairs, p0: usize) -> [[float32x4_t; P]; 2] {
+    unsafe fn tile_q8<const P: usize>(rows: [*const u8; 4], x: &Q8Pairs, p0: usize) -> [[float32x4_t; P]; 2] {
         let n = x.blocks;
         let (xq, xd) = (x.qs.as_ptr() as *const i8, x.d.as_ptr());
         let mut s = [[vdupq_n_f32(0.0); P]; 2];
@@ -377,9 +441,10 @@ pub(crate) mod arm {
         core::array::from_fn(|i| unsafe { rows.as_ptr().add((first + i).min(count - 1) * row_bytes) })
     }
 
-    /// See `super::rows_q8`. The caller checks the shapes and that i8mm runs.
+    /// See `super::rows`: the rows in tiles of `T`. The caller checks the
+    /// shapes and that i8mm runs.
     #[inline]
-    pub(crate) unsafe fn rows_pairs(rows: &[u8], row_bytes: usize, x: &Q8Pairs, mut put: impl FnMut(usize, usize, f32)) {
+    pub(crate) unsafe fn rows_pairs<T: Tile>(rows: &[u8], row_bytes: usize, x: &Q8Pairs, mut put: impl FnMut(usize, usize, f32)) {
         let count = rows.len() / row_bytes;
         let pairs = x.n.div_ceil(2);
         // The inputs in groups of `GROUP_PAIRS` pairs, each over all the rows:
@@ -412,26 +477,26 @@ pub(crate) mod arm {
                     unsafe {
                         match g1 - p0 {
                             1 => {
-                                let t = tile::<1>(rs, x, p0);
+                                let t = T::tile::<1>(rs, x, p0);
                                 let mut s = zero();
                                 (s[0][0], s[1][0]) = (t[0][0], t[1][0]);
                                 emit(&s, 1);
                             }
                             2 => {
-                                let t = tile::<2>(rs, x, p0);
+                                let t = T::tile::<2>(rs, x, p0);
                                 let mut s = zero();
                                 s[0][..2].copy_from_slice(&t[0]);
                                 s[1][..2].copy_from_slice(&t[1]);
                                 emit(&s, 2);
                             }
                             3 => {
-                                let t = tile::<3>(rs, x, p0);
+                                let t = T::tile::<3>(rs, x, p0);
                                 let mut s = zero();
                                 s[0][..3].copy_from_slice(&t[0]);
                                 s[1][..3].copy_from_slice(&t[1]);
                                 emit(&s, 3);
                             }
-                            _ => emit(&tile::<4>(rs, x, p0), 4),
+                            _ => emit(&T::tile::<4>(rs, x, p0), 4),
                         }
                     }
                     p0 += 4;
@@ -607,6 +672,67 @@ mod tests {
                 let batch = Q8Batch::new(&xs);
                 for r in 0..nrows {
                     batch.dot_row(Kernel::I8mm, crate::blocks::DType::Q8_0, row(r), |t, v| assert_eq!(v.to_bits(), got[t * nrows + r].to_bits(), "Q8Batch i8mm, row {r} input {t}"));
+                }
+            }
+        }
+    }
+
+    /// `rows` rows of `values` values in `dtype`: random bytes, with f16
+    /// scales (and mins) that are normal or, every fifth block, subnormal.
+    fn random_format_rows(dtype: DType, rows: usize, values: usize, next: &mut impl FnMut() -> u64) -> Vec<u8> {
+        let mut m = Vec::new();
+        for i in 0..rows * values / dtype.block_values() {
+            let start = m.len();
+            m.extend((0..dtype.block_bytes()).map(|_| next() as u8));
+            let s = if i % 5 == 4 { 3e-6 } else { 0.002 + (next() % 1000) as f32 * 2e-5 };
+            let mut f16 = |at: usize, v: f32| m[start + at..start + at + 2].copy_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+            match dtype {
+                DType::Q4_0 | DType::Q5_0 | DType::Q8_0 => f16(0, s),
+                DType::Q4_1 | DType::Q5_1 => {
+                    f16(0, s);
+                    f16(2, -0.1 + (next() % 100) as f32 * 1e-3);
+                }
+                DType::Q4K | DType::Q5K => {
+                    f16(0, s * 0.1);
+                    f16(2, s * 0.05);
+                }
+                DType::Q6K => f16(208, s * 0.1),
+                _ => unreachable!(),
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn i8mm_every_format_equals_scalar_to_the_bit() {
+        if !runs_here() {
+            return;
+        }
+        let mut next = rng(29);
+        for dtype in [DType::Q4_0, DType::Q4_1, DType::Q5_0, DType::Q5_1, DType::Q4K, DType::Q5K, DType::Q6K, DType::Q8_0] {
+            let sizes: &[usize] = if dtype.block_values() == 256 { &[256, 512, 768, 1280] } else { &[32, 64, 96, 224, 352] };
+            for &values in sizes {
+                let blocks = values / QK;
+                let nrows = 1 + (next() % 11) as usize;
+                let rows = random_format_rows(dtype, nrows, values, &mut next);
+                let rb = rows.len() / nrows;
+                let row = |r: usize| &rows[r * rb..(r + 1) * rb];
+                // Past 16 inputs, more than one group of `rows_pairs`.
+                for n in (1..=17).chain([31, 34, 41, 64]) {
+                    let xs = inputs(n, blocks, &mut next);
+                    let mut pairs = Q8Pairs::default();
+                    pairs.fill(&xs);
+                    let mut got = vec![f32::NAN; n * nrows];
+                    super::rows(dtype, &rows, rb, &pairs, |r, t, v| got[t * nrows + r] = v);
+                    for (t, x) in xs.iter().enumerate() {
+                        for r in 0..nrows {
+                            let want = crate::quant::dot_row(Kernel::Scalar, dtype, row(r), x);
+                            let g = got[t * nrows + r];
+                            assert_eq!(g.to_bits(), want.to_bits(), "{dtype}, {values} values, {nrows} rows, {n} inputs: row {r} input {t}: {g} vs {want}");
+                            // The one-input path the engine uses when writing.
+                            assert_eq!(crate::quant::dot_row(Kernel::I8mm, dtype, row(r), x).to_bits(), want.to_bits(), "{dtype} one input");
+                        }
+                    }
                 }
             }
         }

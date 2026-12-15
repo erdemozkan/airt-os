@@ -398,10 +398,10 @@ impl Model {
         for (m, y) in jobs.iter() {
             self.check(m, xs, qxs, n, y.len());
         }
-        // The i8mm kernel takes a batch's inputs in pairs for its Q8_0 matrices
-        // (`Q8Pairs`, laid out in this thread's buffer, kept between calls).
-        let pairs = self.kernel == Kernel::I8mm && n > 1 && jobs.iter().any(|(m, _)| m.dtype == DType::Q8_0);
-        let tiles = |m: &Mat| m.dtype.is_quantized() && !(pairs && m.dtype == DType::Q8_0);
+        // The i8mm kernel takes a batch's inputs in pairs for every quantized
+        // format (`Q8Pairs`, laid out in this thread's buffer, kept between calls).
+        let pairs = self.kernel == Kernel::I8mm && n > 1 && jobs.iter().any(|(m, _)| m.dtype.is_quantized());
+        let tiles = |m: &Mat| m.dtype.is_quantized() && !pairs;
         let batch = (n > 1 && self.quantizes() && jobs.iter().any(|(m, _)| tiles(m))).then(|| Q8Batch::new(qxs));
         let batch = batch.as_ref();
         if pairs {
@@ -460,11 +460,11 @@ impl Model {
     /// Rows `first .. first + count` of `m` times each of the `n` inputs, into
     /// `out` (n rows of `m.rows`). Callers hand out disjoint row ranges.
     /// `batch` (the quantized inputs in tiles) is used for quantized matrices,
-    /// `pairs` (the same in pairs) for Q8_0 ones on the i8mm kernel.
+    /// `pairs` (the same in pairs) instead on the i8mm kernel.
     #[allow(clippy::too_many_arguments)]
     fn rows_into(&self, m: &Mat, first: usize, count: usize, xs: &[f32], qxs: &[Q8Vec], batch: Option<&Q8Batch>, pairs: Option<&Q8Pairs>, n: usize, out: *mut f32) {
         let quant = m.dtype.is_quantized() && self.quantizes();
-        if quant && m.dtype == DType::Q8_0 && self.kernel == Kernel::I8mm && (n == 1 || pairs.is_some()) {
+        if quant && self.kernel == Kernel::I8mm && (pairs.is_some() || m.dtype == DType::Q8_0 && n == 1) {
             // Four rows at a time, the rows of this range one after another in the file.
             let start = m.off + first * m.row_bytes;
             let rows = &self.weights.as_bytes()[start..start + count * m.row_bytes];
@@ -472,10 +472,18 @@ impl Model {
             let at = |r: usize, t: usize| unsafe { out.add(t * m.rows + first + r) };
             match pairs {
                 // SAFETY: as below.
-                Some(p) => i8mm::rows_q8(rows, m.row_bytes, p, |r, t, v| unsafe { *at(r, t) = v }),
+                Some(p) => i8mm::rows(m.dtype, rows, m.row_bytes, p, |r, t, v| unsafe { *at(r, t) = v }),
                 // SAFETY: as below.
                 None => i8mm::rows_q8_one(rows, m.row_bytes, &qxs[0], |r, v| unsafe { *at(r, 0) = v }),
             }
+            return;
+        }
+        if quant && m.dtype == DType::Q8_0 && quant::tiles_rows(self.kernel) {
+            // A few rows at a time (avx2, simd128).
+            let start = m.off + first * m.row_bytes;
+            let rows = &self.weights.as_bytes()[start..start + count * m.row_bytes];
+            // SAFETY: as below.
+            quant::rows_q8(self.kernel, rows, m.row_bytes, qxs, batch, |r, t, v| unsafe { *out.add(t * m.rows + first + r) = v });
             return;
         }
         for r in first..first + count {

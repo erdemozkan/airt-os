@@ -12,7 +12,7 @@
 //! | `i8mm`    | arm64 with SMMLA and SDOT (M2+, A715+)  | 1/2 matrix multiply per input (batches) |
 //! | `dotprod` | arm64 with SDOT (Pi 5, Jetson Orin, M1+) | 2 dot products |
 //! | `neon`    | any arm64 (Pi 4), and unkernel's kwemu  | widening multiply-adds |
-//! | `avx2`    | x86-64 with AVX2 and FMA (2013+)        | 1 multiply-add pair |
+//! | `avx2`    | x86-64 with AVX2 and FMA (2013+)        | 1 multiply-add pair, 1/8 sum of lanes |
 //! | `simd128` | WebAssembly built with `+simd128`       | 4 widening multiplies |
 //! | `scalar`  | anything else                           | plain Rust     |
 //! | `float`   | the old reference: weights times f32    | no quantized input |
@@ -26,10 +26,13 @@
 //! so the same binary is fast there and on hardware.
 //!
 //! `i8mm` (see the `i8mm` module) adds up each output in `dot_scalar`'s
-//! order, as `neon` and `simd128` do, so those three give the same numbers to
-//! the bit; for the 4-, 5- and 6-bit formats it runs the `dotprod` code. It is
-//! also used where a Linux guest is not told about i8mm but runs it (Apple's
-//! hypervisor), when a startup probe says so (`probe_main_hook`).
+//! order, as `neon`, `avx2` and `simd128` do, so those four give the same
+//! numbers to the bit (only `dotprod` rounds differently); for one input of
+//! the 4-, 5- and 6-bit formats it runs the `dotprod` code (which is exact for
+//! those), for a batch its SMMLA tiles. It is also used where a Linux guest is
+//! not told about i8mm but runs it (Apple's hypervisor), when a startup probe
+//! says so (`probe_main_hook`). `avx2` and `simd128` run Q8_0 matrices a few
+//! rows at a time (`rows_q8`).
 //!
 //! A batch of inputs (a prompt, drafted tokens) goes through the multi-input
 //! kernels (`Q8Batch`, `dot_row_x4`): each block of weights is decoded once
@@ -405,6 +408,59 @@ pub fn dot_row(kernel: Kernel, dtype: crate::blocks::DType, row: &[u8], x: &Q8Ve
     }
 }
 
+/// Whether `kernel` runs Q8_0 matrices several rows at a time (`rows_q8`):
+/// `avx2` and `simd128`. (`i8mm` has its own, in the `i8mm` module.)
+pub fn tiles_rows(kernel: Kernel) -> bool {
+    match kernel {
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Avx2 => kernel.available(),
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        Kernel::Simd128 => true,
+        _ => false,
+    }
+}
+
+/// Q8_0 rows (`rows`, each `row_bytes`, one after another) times every input
+/// of `xs` on `kernel` (one for which `tiles_rows` is true): `put(row, input,
+/// value)`, each value equal to the bit to `dot_scalar`'s. Rows go a few at a
+/// time over each tile of four inputs of `batch` (which must be made from
+/// `xs`; built here when None), and over a last single input.
+pub fn rows_q8(kernel: Kernel, rows: &[u8], row_bytes: usize, xs: &[Q8Vec], batch: Option<&Q8Batch>, put: impl FnMut(usize, usize, f32)) {
+    assert!(tiles_rows(kernel), "rows_q8: the {kernel} kernel has no row tiles here");
+    let n = row_bytes / Q8_BLOCK_BYTES;
+    assert!(
+        n > 0 && row_bytes == n * Q8_BLOCK_BYTES && rows.len().is_multiple_of(row_bytes) && !xs.is_empty()
+            && xs.iter().all(|x| x.qs.len() == n * QK && x.d.len() == n && x.qsum.len() == n),
+        "rows_q8 shape"
+    );
+    if rows.is_empty() {
+        return;
+    }
+    let own;
+    let batch = match batch {
+        Some(b) => {
+            assert!(std::ptr::eq(b.xs, xs), "rows_q8: the batch is not made from these inputs");
+            b
+        }
+        None => {
+            own = Q8Batch::new(xs);
+            &own
+        }
+    };
+    match kernel {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: shapes checked above (a Q8Batch's tiles hold its inputs); AVX2 is available (`tiles_rows`).
+        Kernel::Avx2 => unsafe { avx2::rows(rows, row_bytes, xs, batch, put) },
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        // SAFETY: shapes checked above; the module was compiled with simd128.
+        Kernel::Simd128 => unsafe { simd128::rows(rows, row_bytes, xs, batch, put) },
+        _ => {
+            let _ = (put, batch);
+            unreachable!()
+        }
+    }
+}
+
 /// The portable kernel, and the reference the others are tested against.
 pub fn dot_scalar(row: &[u8], qs: &[i8], d: &[f32]) -> f32 {
     let mut s = 0f32;
@@ -641,69 +697,195 @@ pub(crate) mod neon {
 }
 
 #[cfg(target_arch = "x86_64")]
-mod avx2 {
-    use super::{f16_scale, Q8_BLOCK_BYTES, QK};
+pub(crate) mod avx2 {
+    use super::{f16_scale, Q8x4, Q8_BLOCK_BYTES, QK};
     use core::arch::x86_64::*;
 
-    /// x86-64 with AVX2 and FMA. Per block: |w| times sign-adjusted x as
-    /// unsigned-by-signed byte pairs into 16 bits (at most 2 * 128 * 127, no
-    /// saturation), pairs of those into 32 bits, to float, scaled into one
-    /// float accumulator (llama.cpp's `mul_sum_i8_pairs_float`, with the roles
-    /// swapped: a weight may be -128, whose negation does not fit in a byte,
-    /// while an input never is, and |-128| is 128 as an unsigned byte).
-    #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn dot(row: &[u8], qs: &[i8], d: &[f32]) -> f32 {
-        let (wp, xp) = (row.as_ptr(), qs.as_ptr());
-        // SAFETY: the caller checked row.len() == d.len() * 34 and qs.len() == d.len() * 32.
+    // x86-64 with AVX2. Per block and row: |w| times x with w's sign as
+    // unsigned-by-signed byte pairs into 16 bits (at most 2 * 128 * 127, no
+    // saturation: a weight may be -128, whose negation does not fit in a
+    // byte, while an input never is, and |-128| is 128 as an unsigned byte),
+    // pairs of those into eight 32-bit lanes, and the lanes added up to the
+    // block's exact integer sum. Then `s += (dw * dx) * isum` per block, in
+    // order and without fused multiply-adds, as `dot_scalar` does: every
+    // output equals the scalar kernel's to the bit (one input or a batch,
+    // any tile, any thread count). Several outputs' sums are reduced
+    // together (`reduce4`, `reduce8`) and scaled in the lanes of one vector.
+
+    /// Eight lanes adding up to the integer dot product of the 32 bytes `w`
+    /// (and their absolute values `aw`) with `x`.
+    #[inline(always)]
+    unsafe fn psum(aw: __m256i, w: __m256i, x: __m256i) -> __m256i {
+        // SAFETY: register-only arithmetic; the callers require AVX2.
+        unsafe { _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(x, w)), _mm256_set1_epi16(1)) }
+    }
+
+    /// Lane t: the sum of the eight lanes of `v[t]`.
+    #[inline(always)]
+    unsafe fn reduce4(v: [__m256i; 4]) -> __m128i {
+        // SAFETY: as `psum`.
         unsafe {
-            let ones = _mm256_set1_epi16(1);
-            let mut acc = _mm256_setzero_ps();
-            for (b, &dx) in d.iter().enumerate() {
-                let blk = wp.add(b * Q8_BLOCK_BYTES);
-                let dw = f16_scale(u16::from_le((blk as *const u16).read_unaligned()));
-                let w = _mm256_loadu_si256(blk.add(2) as *const __m256i);
-                let x = _mm256_loadu_si256(xp.add(b * QK) as *const __m256i);
-                let aw = _mm256_abs_epi8(w);
-                let sx = _mm256_sign_epi8(x, w);
-                let pairs = _mm256_maddubs_epi16(aw, sx);
-                let sums = _mm256_madd_epi16(pairs, ones);
-                acc = _mm256_fmadd_ps(_mm256_set1_ps(dw * dx), _mm256_cvtepi32_ps(sums), acc);
-            }
-            let h = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
-            let h = _mm_add_ps(h, _mm_movehl_ps(h, h));
-            let h = _mm_add_ss(h, _mm_shuffle_ps(h, h, 1));
-            _mm_cvtss_f32(h)
+            // Per 128-bit half: [v0, v1, v2, v3] each summed over that half.
+            let g = _mm256_hadd_epi32(_mm256_hadd_epi32(v[0], v[1]), _mm256_hadd_epi32(v[2], v[3]));
+            _mm_add_epi32(_mm256_castsi256_si128(g), _mm256_extracti128_si256(g, 1))
         }
     }
 
+    /// Lane t: the sum of the eight lanes of `v[t]`.
+    #[inline(always)]
+    unsafe fn reduce8(v: [__m256i; 8]) -> __m256i {
+        // SAFETY: as `psum`.
+        unsafe {
+            let g0 = _mm256_hadd_epi32(_mm256_hadd_epi32(v[0], v[1]), _mm256_hadd_epi32(v[2], v[3]));
+            let g1 = _mm256_hadd_epi32(_mm256_hadd_epi32(v[4], v[5]), _mm256_hadd_epi32(v[6], v[7]));
+            _mm256_add_epi32(_mm256_permute2x128_si256(g0, g1, 0x20), _mm256_permute2x128_si256(g0, g1, 0x31))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn hsum(v: __m256i) -> i32 {
+        // SAFETY: as `psum`.
+        unsafe {
+            let h = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+            let h = _mm_add_epi32(h, _mm_shuffle_epi32(h, 0x4e));
+            _mm_cvtsi128_si32(_mm_add_epi32(h, _mm_shuffle_epi32(h, 0xb1)))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn scale(blk: *const u8) -> f32 {
+        // SAFETY: the caller hands a block's first two bytes.
+        f16_scale(u16::from_le(unsafe { (blk as *const u16).read_unaligned() }))
+    }
+
+    /// `f16_scale` of the eight blocks' scales, in the lanes of a vector: the
+    /// same integer steps, so the same bits.
+    #[inline(always)]
+    unsafe fn scales8(b: &[*const u8; 8]) -> __m256 {
+        // SAFETY: the caller hands blocks' first two bytes; AVX2 as `psum`.
+        unsafe {
+            let rd = |p: *const u8| u16::from_le((p as *const u16).read_unaligned()) as i16;
+            let h = _mm256_cvtepu16_epi32(_mm_setr_epi16(rd(b[0]), rd(b[1]), rd(b[2]), rd(b[3]), rd(b[4]), rd(b[5]), rd(b[6]), rd(b[7])));
+            let a = _mm256_and_si256(h, _mm256_set1_epi32(0x7fff));
+            let normal = _mm256_add_epi32(_mm256_slli_epi32(a, 13), _mm256_set1_epi32(112 << 23));
+            let subnormal = _mm256_sub_epi32(_mm256_castps_si256(_mm256_cvtepi32_ps(a)), _mm256_set1_epi32(24 << 23));
+            let is_normal = _mm256_cmpgt_epi32(a, _mm256_set1_epi32(0x03ff));
+            let is_zero = _mm256_cmpeq_epi32(a, _mm256_setzero_si256());
+            let mag = _mm256_blendv_epi8(_mm256_andnot_si256(is_zero, subnormal), normal, is_normal);
+            _mm256_castsi256_ps(_mm256_or_si256(mag, _mm256_slli_epi32(_mm256_and_si256(h, _mm256_set1_epi32(0x8000)), 16)))
+        }
+    }
+
+    /// One row times one input, in `dot_scalar`'s order.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn dot(row: &[u8], qs: &[i8], d: &[f32]) -> f32 {
+        let (wp, xp) = (row.as_ptr(), qs.as_ptr());
+        let mut s = 0f32;
+        for (b, &dx) in d.iter().enumerate() {
+            // SAFETY: the caller checked row.len() == d.len() * 34 and qs.len() == d.len() * 32.
+            unsafe {
+                let blk = wp.add(b * Q8_BLOCK_BYTES);
+                let w = _mm256_loadu_si256(blk.add(2) as *const __m256i);
+                let x = _mm256_loadu_si256(xp.add(b * QK) as *const __m256i);
+                s += scale(blk) * dx * hsum(psum(_mm256_abs_epi8(w), w, x)) as f32;
+            }
+        }
+        s
+    }
+
     /// `dot` for four inputs: each block's weights and scale loaded once,
-    /// every input with its own accumulator, scaled and added as in `dot`.
-    #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn dot_x4(row: &[u8], x: &super::Q8x4) -> [f32; 4] {
+    /// the four sums reduced together and scaled in the lanes of one vector.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn dot_x4(row: &[u8], x: &Q8x4) -> [f32; 4] {
         let (wp, xp, xd) = (row.as_ptr(), x.ptrs(), x.d.as_ptr());
         // SAFETY: the caller checked row.len() == blocks * 34 and that each input holds blocks * 32 bytes.
         unsafe {
-            let ones = _mm256_set1_epi16(1);
-            let mut acc = [_mm256_setzero_ps(); 4];
+            let mut s = _mm_setzero_ps();
             for b in 0..x.blocks() {
                 let blk = wp.add(b * Q8_BLOCK_BYTES);
-                let dw = f16_scale(u16::from_le((blk as *const u16).read_unaligned()));
                 let w = _mm256_loadu_si256(blk.add(2) as *const __m256i);
+                let aw = _mm256_abs_epi8(w);
+                let isum = reduce4(core::array::from_fn(|t| psum(aw, w, _mm256_loadu_si256(xp[t].add(b * QK) as *const __m256i))));
+                let c = _mm_mul_ps(_mm_set1_ps(scale(blk)), _mm_loadu_ps(xd.add(4 * b)));
+                s = _mm_add_ps(s, _mm_mul_ps(c, _mm_cvtepi32_ps(isum)));
+            }
+            core::mem::transmute::<__m128, [f32; 4]>(s)
+        }
+    }
+
+    /// Rows `r` (two) times the four inputs of `x`: lanes `[r0 x0..x3, r1 x0..x3]`.
+    #[target_feature(enable = "avx2")]
+    unsafe fn tile_2x4(r: [*const u8; 2], x: &Q8x4) -> [f32; 8] {
+        let (xp, xd) = (x.ptrs(), x.d.as_ptr());
+        // SAFETY: the caller checked that both rows and the inputs hold x.blocks() blocks.
+        unsafe {
+            let mut s = _mm256_setzero_ps();
+            for b in 0..x.blocks() {
+                let (b0, b1) = (r[0].add(b * Q8_BLOCK_BYTES), r[1].add(b * Q8_BLOCK_BYTES));
+                let (w0, w1) = (_mm256_loadu_si256(b0.add(2) as *const __m256i), _mm256_loadu_si256(b1.add(2) as *const __m256i));
+                let (a0, a1) = (_mm256_abs_epi8(w0), _mm256_abs_epi8(w1));
+                let mut v = [_mm256_setzero_si256(); 8];
                 for t in 0..4 {
-                    let x = _mm256_loadu_si256(xp[t].add(b * QK) as *const __m256i);
-                    let aw = _mm256_abs_epi8(w);
-                    let sx = _mm256_sign_epi8(x, w);
-                    let pairs = _mm256_maddubs_epi16(aw, sx);
-                    let sums = _mm256_madd_epi16(pairs, ones);
-                    acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dw * *xd.add(4 * b + t)), _mm256_cvtepi32_ps(sums), acc[t]);
+                    let xv = _mm256_loadu_si256(xp[t].add(b * QK) as *const __m256i);
+                    v[t] = psum(a0, w0, xv);
+                    v[4 + t] = psum(a1, w1, xv);
+                }
+                let dw = _mm256_set_m128(_mm_set1_ps(scale(b1)), _mm_set1_ps(scale(b0)));
+                let dx = _mm256_broadcast_ps(&*(xd.add(4 * b) as *const __m128));
+                s = _mm256_add_ps(s, _mm256_mul_ps(_mm256_mul_ps(dw, dx), _mm256_cvtepi32_ps(reduce8(v))));
+            }
+            core::mem::transmute::<__m256, [f32; 8]>(s)
+        }
+    }
+
+    /// Rows `r` (eight) times one input: lane i is row i.
+    #[target_feature(enable = "avx2")]
+    unsafe fn tile_8x1(r: [*const u8; 8], qs: *const i8, d: &[f32]) -> [f32; 8] {
+        // SAFETY: the caller checked that the rows and the input hold d.len() blocks.
+        unsafe {
+            let mut s = _mm256_setzero_ps();
+            for (b, &dx) in d.iter().enumerate() {
+                let blk: [*const u8; 8] = core::array::from_fn(|i| r[i].add(b * Q8_BLOCK_BYTES));
+                let xv = _mm256_loadu_si256(qs.add(b * QK) as *const __m256i);
+                let v: [__m256i; 8] = core::array::from_fn(|i| {
+                    let w = _mm256_loadu_si256(blk[i].add(2) as *const __m256i);
+                    psum(_mm256_abs_epi8(w), w, xv)
+                });
+                let c = _mm256_mul_ps(scales8(&blk), _mm256_set1_ps(dx));
+                s = _mm256_add_ps(s, _mm256_mul_ps(c, _mm256_cvtepi32_ps(reduce8(v))));
+            }
+            core::mem::transmute::<__m256, [f32; 8]>(s)
+        }
+    }
+
+    /// See `super::rows_q8`: rows two at a time times each tile of four
+    /// inputs, and eight at a time times a single input. The caller checks
+    /// the shapes and AVX2.
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn rows(rows: &[u8], row_bytes: usize, xs: &[super::Q8Vec], batch: &super::Q8Batch, mut put: impl FnMut(usize, usize, f32)) {
+        let count = rows.len() / row_bytes;
+        // SAFETY: every index is below count.
+        let row = |i: usize| unsafe { rows.as_ptr().add(i.min(count - 1) * row_bytes) };
+        for r0 in (0..count).step_by(2) {
+            for (k, tile) in batch.tiles.iter().enumerate() {
+                // SAFETY: the caller checked the shapes.
+                let v = unsafe { tile_2x4([row(r0), row(r0 + 1)], tile) };
+                for (i, &v) in v.iter().enumerate() {
+                    let (r, l) = (r0 + i / 4, i % 4);
+                    if r < count && l < tile.lanes {
+                        put(r, 4 * k + l, v);
+                    }
                 }
             }
-            acc.map(|acc| {
-                let h = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
-                let h = _mm_add_ps(h, _mm_movehl_ps(h, h));
-                let h = _mm_add_ss(h, _mm_shuffle_ps(h, h, 1));
-                _mm_cvtss_f32(h)
-            })
+        }
+        for (t, x) in xs.iter().enumerate().skip(batch.tiled) {
+            for r0 in (0..count).step_by(8) {
+                // SAFETY: the caller checked the shapes.
+                let v = unsafe { tile_8x1(core::array::from_fn(|i| row(r0 + i)), x.qs.as_ptr(), &x.d) };
+                for (i, &v) in v.iter().enumerate().take(count - r0) {
+                    put(r0 + i, t, v);
+                }
+            }
         }
     }
 }
@@ -780,6 +962,83 @@ pub(crate) mod simd128 {
             }
         }
         [f32x4_extract_lane::<0>(s), f32x4_extract_lane::<1>(s), f32x4_extract_lane::<2>(s), f32x4_extract_lane::<3>(s)]
+    }
+
+    #[inline(always)]
+    fn lanes(v: v128) -> [f32; 4] {
+        [f32x4_extract_lane::<0>(v), f32x4_extract_lane::<1>(v), f32x4_extract_lane::<2>(v), f32x4_extract_lane::<3>(v)]
+    }
+
+    /// Rows `r` (two) times the four inputs of `x`, each input's block loaded
+    /// once for both rows: per row the lanes of `dot_x4`, with its operations.
+    unsafe fn tile_2x4(r: [*const u8; 2], x: &super::Q8x4) -> [[f32; 4]; 2] {
+        let (xp, xd) = (x.ptrs(), x.d.as_ptr());
+        let mut s = [f32x4_splat(0.0); 2];
+        for b in 0..x.blocks() {
+            // SAFETY: the caller checked that both rows and the inputs hold x.blocks() blocks.
+            unsafe {
+                let dx = v128_load(xd.add(4 * b) as *const v128);
+                for (i, s) in s.iter_mut().enumerate() {
+                    let blk = r[i].add(b * Q8_BLOCK_BYTES);
+                    let v = sum4(core::array::from_fn(|t| block_sums(blk, xp[t].add(b * QK) as *const i8)));
+                    let c = f32x4_mul(f32x4_splat(scale(blk)), dx);
+                    *s = f32x4_add(*s, f32x4_mul(c, f32x4_convert_i32x4(v)));
+                }
+            }
+        }
+        s.map(lanes)
+    }
+
+    /// Rows `r` (four) times one input: lane i is row i, with `dot`'s
+    /// operations in its order.
+    unsafe fn tile_4x1(r: [*const u8; 4], qs: *const i8, d: &[f32]) -> [f32; 4] {
+        let mut s = f32x4_splat(0.0);
+        for (b, &dx) in d.iter().enumerate() {
+            // SAFETY: the caller checked that the rows and the input hold d.len() blocks.
+            unsafe {
+                let blk: [*const u8; 4] = core::array::from_fn(|i| r[i].add(b * Q8_BLOCK_BYTES));
+                let v = sum4(core::array::from_fn(|i| block_sums(blk[i], qs.add(b * QK))));
+                let dw = f32x4(scale(blk[0]), scale(blk[1]), scale(blk[2]), scale(blk[3]));
+                s = f32x4_add(s, f32x4_mul(f32x4_mul(dw, f32x4_splat(dx)), f32x4_convert_i32x4(v)));
+            }
+        }
+        lanes(s)
+    }
+
+    #[inline(always)]
+    unsafe fn scale(blk: *const u8) -> f32 {
+        // SAFETY: the caller hands a block's first two bytes.
+        f16_scale(u16::from_le(unsafe { (blk as *const u16).read_unaligned() }))
+    }
+
+    /// See `super::rows_q8`: rows two at a time times each tile of four
+    /// inputs, and four at a time times a single input.
+    pub(crate) unsafe fn rows(rows: &[u8], row_bytes: usize, xs: &[super::Q8Vec], batch: &super::Q8Batch, mut put: impl FnMut(usize, usize, f32)) {
+        let count = rows.len() / row_bytes;
+        // SAFETY: every index is below count.
+        let row = |i: usize| unsafe { rows.as_ptr().add(i.min(count - 1) * row_bytes) };
+        for r0 in (0..count).step_by(2) {
+            for (k, tile) in batch.tiles.iter().enumerate() {
+                // SAFETY: the caller checked the shapes.
+                let v = unsafe { tile_2x4([row(r0), row(r0 + 1)], tile) };
+                for (i, v) in v.iter().enumerate() {
+                    for (l, &v) in v.iter().enumerate().take(tile.lanes) {
+                        if r0 + i < count {
+                            put(r0 + i, 4 * k + l, v);
+                        }
+                    }
+                }
+            }
+        }
+        for (t, x) in xs.iter().enumerate().skip(batch.tiled) {
+            for r0 in (0..count).step_by(4) {
+                // SAFETY: the caller checked the shapes.
+                let v = unsafe { tile_4x1(core::array::from_fn(|i| row(r0 + i)), x.qs.as_ptr(), &x.d) };
+                for (i, &v) in v.iter().enumerate().take(count - r0) {
+                    put(r0 + i, t, v);
+                }
+            }
+        }
     }
 }
 
@@ -873,7 +1132,7 @@ mod tests {
                 let got = dot_q8(k, &row, &q);
                 let tol = 1e-5 * want.abs().max(1.0);
                 assert!((got - want).abs() <= tol, "{k} on {blocks} blocks: {got} vs {want}");
-                if matches!(k, Kernel::Neon | Kernel::Simd128 | Kernel::I8mm) {
+                if k != Kernel::Dotprod {
                     // These add up blocks in the scalar kernel's order.
                     assert_eq!(got.to_bits(), want.to_bits(), "{k} on {blocks} blocks rounds differently");
                 }
@@ -913,6 +1172,45 @@ mod tests {
                     for (t, x) in xs.iter().enumerate() {
                         let want = dot_q8(k, &row, x);
                         assert_eq!(got[t].to_bits(), want.to_bits(), "{k} on {blocks} blocks, input {t} of {n}: {} vs {want}", got[t]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn row_tiles_equal_scalar_to_the_bit() {
+        let mut next = rng(31);
+        for k in Kernel::ALL {
+            if !tiles_rows(k) {
+                continue;
+            }
+            for blocks in [1, 2, 3, 5, 8, 13] {
+                let nrows = 1 + (next() % 19) as usize;
+                let rows: Vec<u8> = (0..nrows).flat_map(|_| random_row(blocks, &mut next)).collect();
+                let rb = blocks * Q8_BLOCK_BYTES;
+                for n in (1..=17).chain([31, 34, 41, 64]) {
+                    let xs: Vec<Q8Vec> = (0..n)
+                        .map(|t| {
+                            let x: Vec<f32> = (0..blocks * QK).map(|i| if (i + t) % 7 == 0 { -5.0 } else { (next() % 2001) as f32 / 400.0 - 2.5 }).collect();
+                            let mut q = Q8Vec::new();
+                            q.quantize(&x);
+                            q
+                        })
+                        .collect();
+                    let mut got = vec![f32::NAN; n * nrows];
+                    let batch = Q8Batch::new(&xs);
+                    rows_q8(k, &rows, rb, &xs, Some(&batch), |r, t, v| got[t * nrows + r] = v);
+                    for (t, x) in xs.iter().enumerate() {
+                        for r in 0..nrows {
+                            let row = &rows[r * rb..(r + 1) * rb];
+                            let want = dot_scalar(row, &x.qs, &x.d);
+                            assert_eq!(got[t * nrows + r].to_bits(), want.to_bits(), "{k}: {blocks} blocks, {nrows} rows, {n} inputs, row {r} input {t}");
+                        }
+                        // One input alone (the writing path) gives the same.
+                        let mut one = vec![f32::NAN; nrows];
+                        rows_q8(k, &rows, rb, std::slice::from_ref(x), None, |r, _, v| one[r] = v);
+                        assert!((0..nrows).all(|r| one[r].to_bits() == got[t * nrows + r].to_bits()), "{k}: one input vs batch, input {t} of {n}");
                     }
                 }
             }

@@ -11,13 +11,15 @@
 //! quantized once. `--formats=Q6_K,Q8_0` runs only those; `--tiny-scales` uses
 //! block scales that are subnormal in f16, as in many real Q6_K tensors.
 //! `--batch=N` multiplies every row with N inputs at once, as a prompt does
-//! (the four-input tiles, or the i8mm kernel's pairs for Q8_0); GMAC/s then
-//! counts all N. With the `i8mm` kernel, Q8_0 runs four rows at a time as the
-//! engine does (`i8mm::rows_q8_one`, `i8mm::rows_q8`).
+//! (the four-input tiles, or the i8mm kernel's pairs); GMAC/s then counts all
+//! N. With the `i8mm` kernel, rows run four at a time as the engine does
+//! (`i8mm::rows_q8_one` for one Q8_0 input, `i8mm::rows` for a batch); with
+//! `avx2` and `simd128`, Q8_0 runs a few rows at a time (`quant::rows_q8`).
+//! `--formats=` also takes Q4_0, Q4_1, Q5_0, Q5_1 and Q5_K.
 
 use airt_engine::blocks::DType;
 use airt_engine::i8mm::{self, Q8Pairs};
-use airt_engine::quant::{dot_row, f32_to_f16_bits, Kernel, Q8Batch, Q8Vec};
+use airt_engine::quant::{dot_row, f32_to_f16_bits, rows_q8, tiles_rows, Kernel, Q8Batch, Q8Vec};
 use std::time::Instant;
 
 /// A row-major matrix of random blocks, `bytes` long at least, whole rows.
@@ -36,8 +38,8 @@ fn matrix(dtype: DType, cols: usize, bytes: usize, seed: u64, scale: f32) -> (Ve
     let d = f32_to_f16_bits(scale).to_le_bytes();
     for blk in m.chunks_exact_mut(dtype.block_bytes()) {
         let at: &[usize] = match dtype {
-            DType::Q8_0 => &[0],
-            DType::Q4K | DType::Q5K => &[0, 2],
+            DType::Q8_0 | DType::Q4_0 | DType::Q5_0 => &[0],
+            DType::Q4K | DType::Q5K | DType::Q4_1 | DType::Q5_1 => &[0, 2],
             DType::Q6K => &[208],
             _ => &[],
         };
@@ -53,17 +55,20 @@ fn matrix(dtype: DType, cols: usize, bytes: usize, seed: u64, scale: f32) -> (Ve
 fn run(kernel: Kernel, dtype: DType, m: &[u8], rows: usize, xs: &[Q8Vec], reps: usize) -> (f64, f32) {
     let row_bytes = m.len() / rows;
     let mut sum = 0f32;
-    let i8mm = kernel == Kernel::I8mm && dtype == DType::Q8_0;
+    let i8mm = kernel == Kernel::I8mm;
     let mut pairs = Q8Pairs::default();
     let batch = Q8Batch::new(xs);
     let t = Instant::now();
     for _ in 0..reps {
-        if i8mm && xs.len() == 1 {
+        if i8mm && xs.len() == 1 && dtype == DType::Q8_0 {
             i8mm::rows_q8_one(m, row_bytes, &xs[0], |_, v| sum += v);
-        } else if i8mm {
+        } else if i8mm && xs.len() > 1 {
             // Laid out per pass over the matrix, as the engine does per matrix call.
             pairs.fill(xs);
-            i8mm::rows_q8(m, row_bytes, &pairs, |_, _, v| sum += v);
+            i8mm::rows(dtype, m, row_bytes, &pairs, |_, _, v| sum += v);
+        } else if dtype == DType::Q8_0 && tiles_rows(kernel) {
+            // A few rows at a time, as the engine does on avx2 and simd128.
+            rows_q8(kernel, m, row_bytes, xs, Some(&batch), |_, _, v| sum += v);
         } else if xs.len() == 1 {
             for r in 0..rows {
                 sum += dot_row(kernel, dtype, &m[r * row_bytes..(r + 1) * row_bytes], &xs[0]);
@@ -121,8 +126,13 @@ fn main() {
     println!("kernel {}, rows of {cols} values, {inputs} input(s), block scales {scale}, one thread; plain reading of {mib} MiB: {gbs:.2} GB/s ({chk})", kernel.describe());
     println!("{:<6} {:<7} {:>10} {:>9} {:>10} {:>9}", "format", "weights", "GMAC/s", "GB/s", "ns/row", "bytes/MAC");
     let mut keep = 0f32;
-    for dtype in [DType::Q8_0, DType::Q4K, DType::Q6K] {
-        if cols % dtype.block_values() != 0 || only.as_ref().is_some_and(|o| !o.contains(&dtype.to_string())) {
+    let all = [DType::Q8_0, DType::Q4K, DType::Q6K, DType::Q4_0, DType::Q4_1, DType::Q5_0, DType::Q5_1, DType::Q5K];
+    for (i, dtype) in all.into_iter().enumerate() {
+        let wanted = match &only {
+            Some(o) => o.contains(&dtype.to_string()),
+            None => i < 3,
+        };
+        if cols % dtype.block_values() != 0 || !wanted {
             continue;
         }
         for (label, bytes) in [("cache", 256 << 10), ("memory", mib << 20)] {

@@ -546,6 +546,12 @@ mod dotprod {
     include!("dots.rs");
 }
 
+/// The formats on the i8mm kernel, for batches (`i8mm::rows`).
+#[cfg(target_arch = "aarch64")]
+pub(crate) mod smmla {
+    include!("smmla.rs");
+}
+
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::*;

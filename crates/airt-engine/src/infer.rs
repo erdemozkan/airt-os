@@ -458,9 +458,7 @@ impl Engine {
                 each_token(&self.pool, n, &|_, t| {
                     // SAFETY: each token is run by one job only.
                     let (gt, qt) = unsafe { (part(gate, t, f), &mut *qx.get().add(t)) };
-                    for (g, u) in gt.iter_mut().zip(&up[t * f..(t + 1) * f]) {
-                        *g = *g / (1.0 + (-*g).exp()) * u;
-                    }
+                    crate::expf::swiglu(gt, &up[t * f..(t + 1) * f]);
                     quantize(model, gt, qt);
                 });
             }

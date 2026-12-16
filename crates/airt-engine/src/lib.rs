@@ -9,6 +9,8 @@
 //! - [`kvcache`]: how the attention cache stores keys and values (f32, int8, rotated int8).
 //! - [`pool`]: the threads the matrix-vector products are shared out between.
 //! - [`draft`]: drafting the next tokens from the context (prompt lookup).
+//! - [`expf`]: e^x for f32, correctly rounded, the same on every target, four
+//!   lanes at a time (softmaxes, SiLU, sampling).
 //! - [`sample`]: choosing tokens (penalties, top-k/p, min-p, temperature, seeds, stop strings).
 //! - [`tokenizer`]: byte-level BPE as llama.cpp does it.
 //! - [`grammar`]: structured output: a JSON Schema compiled to a byte grammar,
@@ -26,6 +28,7 @@ mod attention;
 pub mod blocks;
 pub mod device;
 pub mod draft;
+pub mod expf;
 pub mod gguf;
 pub mod i8mm;
 pub mod grammar;

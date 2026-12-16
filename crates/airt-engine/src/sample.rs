@@ -18,6 +18,7 @@
 //! in both. A temperature of 0 takes the best logit left after steps 1 and 2.
 //! The generator is PWL's (mulberry32), so a seed gives the same draws.
 
+use crate::expf::exp_f32;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -214,7 +215,7 @@ impl Sampler {
         let order = |a: &u32, b: &u32| lg[*b as usize].total_cmp(&lg[*a as usize]).then(a.cmp(b));
         ids.sort_by(order);
         let mut far_sorted = false;
-        let w = |i: u32| ((lg[i as usize] - max) as f64).exp();
+        let w = |i: u32| exp_f32(lg[i as usize] - max) as f64;
 
         if s.top_k > 0 {
             if s.top_k > ids.len() && !far.is_empty() {
@@ -267,7 +268,7 @@ impl Sampler {
             far.clear();
         }
         ids.append(&mut far);
-        let weights: Vec<f64> = ids.iter().map(|&i| (((lg[i as usize] - max) / t) as f64).exp()).collect();
+        let weights: Vec<f64> = ids.iter().map(|&i| exp_f32((lg[i as usize] - max) / t) as f64).collect();
         let total: f64 = weights.iter().sum();
         Some(Candidates { ids, probs: weights.iter().map(|x| x / total).collect() })
     }

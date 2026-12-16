@@ -16,6 +16,7 @@
 //! queries, the values four queries per value read; other formats and targets
 //! call `key_dot` and `add_value`.
 
+use crate::expf;
 use crate::infer::KvStore;
 use crate::kvcache::{KvFormat, KvLayout};
 use crate::pool::{Padded, Pool, SyncPtr};
@@ -40,8 +41,9 @@ struct Query {
 }
 
 /// Each query's scores turned into weights, as for one head alone: the
-/// exponentials of the scores less their maximum, each divided by their sum,
-/// added up in position order. The exponentials come first, query by query
+/// exponentials (`expf`: correctly rounded, the same on every target) of the
+/// scores less their maximum, each divided by their sum, added up in
+/// position order. The exponentials come first, query by query
 /// (nothing carried from one call to the next), then the sums, several queries
 /// side by side so that their additions overlap, then the divisions.
 ///
@@ -52,9 +54,7 @@ unsafe fn softmax(qs: &[Query]) {
     for q in qs {
         let sc = row(q);
         let max = sc.iter().fold(f32::NEG_INFINITY, |m, &s| m.max(s));
-        for s in sc.iter_mut() {
-            *s = (*s - max).exp();
-        }
+        expf::exp_sub(sc, max);
     }
     for g in qs.chunks(SUMS) {
         let mut sums = [0f32; SUMS];
@@ -458,7 +458,7 @@ mod tests {
             let max = sc.iter().fold(f32::NEG_INFINITY, |m, &s| m.max(s));
             let mut sum = 0.0;
             for s in sc.iter_mut() {
-                *s = (*s - max).exp();
+                *s = expf::exp_f32(*s - max);
                 sum += *s;
             }
             for s in sc.iter_mut() {

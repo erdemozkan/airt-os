@@ -29,6 +29,12 @@
  *                         virtio-mmio is a module (Alpine's), which can only
  *                         reach hvc0 after its init has loaded that module
  *   -D FILE               write libkrunfw's kernel (raw Image) to FILE, exit
+ *   -g SHM_MiB            a virtio-gpu device for Vulkan through Venus only
+ *                         (virglrenderer, MoltenVK on the Mac; no virgl
+ *                         OpenGL), with a host window of SHM_MiB MiB of
+ *                         guest-physical address space where the guest's
+ *                         host-visible GPU memory (blobs) is mapped.
+ *                         Without -g: no GPU device
  *   -v LEVEL              libkrun log level 0-5 (default 1)
  */
 #define __STDC_WANT_LIB_EXT1__ 1 /* memset_s */
@@ -82,10 +88,11 @@ int main(int argc, char **argv) {
     const char *exec_path = NULL, *logfile = NULL, *net_stream = NULL;
     int format = 2, no_init = 0, serial = 0, mem = 2048, cpus = 4, loglevel = 1;
     int kaslr_seed = 0;
+    long gpu_shm_mib = 0;
     const char *disks[MAX_LIST]; int ndisks = 0;
     const char *ports[MAX_LIST + 1]; int nports = 0;
     int opt;
-    while ((opt = getopt(argc, argv, "k:f:i:c:Kr:x:nd:m:p:P:S:l:sD:v:")) != -1) {
+    while ((opt = getopt(argc, argv, "k:f:i:c:Kr:x:nd:m:p:P:S:l:sD:v:g:")) != -1) {
         switch (opt) {
         case 'k': kernel = optarg; break;
         case 'f': format = atoi(optarg); break;
@@ -104,6 +111,7 @@ int main(int argc, char **argv) {
         case 's': serial = 1; break;
         case 'D': return dump_krunfw(optarg);
         case 'v': loglevel = atoi(optarg); break;
+        case 'g': gpu_shm_mib = atol(optarg); break;
         default: fprintf(stderr, "run-libkrun: see the comment at the top of run-libkrun.c\n"); return 2;
         }
     }
@@ -111,6 +119,7 @@ int main(int argc, char **argv) {
     if (!kernel && !root) { fprintf(stderr, "run-libkrun: need -k KERNEL or -r DIR\n"); return 2; }
     if (cpus < 1 || cpus > 255 || mem < 128) { fprintf(stderr, "run-libkrun: bad -m or -p\n"); return 2; }
     if (kaslr_seed && !kernel) { fprintf(stderr, "run-libkrun: -K needs -k\n"); return 2; }
+    if (gpu_shm_mib < 0 || gpu_shm_mib > 65536) { fprintf(stderr, "run-libkrun: bad -g\n"); return 2; }
 
     check(krun_set_log_level((uint32_t)loglevel), "krun_set_log_level");
     int32_t ctx = krun_create_ctx();
@@ -172,6 +181,14 @@ int main(int argc, char **argv) {
     } else {
         /* TSI: only the ports asked for (an empty list exposes none; NULL would expose all). */
         check(krun_set_port_map((uint32_t)ctx, ports), "krun_set_port_map");
+    }
+
+    if (gpu_shm_mib > 0) {
+        if (krun_has_feature(KRUN_FEATURE_GPU) != 1) {
+            fprintf(stderr, "run-libkrun: this libkrun was built without GPU support\n"); return 2;
+        }
+        check(krun_set_gpu_options2((uint32_t)ctx, VIRGLRENDERER_VENUS | VIRGLRENDERER_NO_VIRGL,
+                                    (uint64_t)gpu_shm_mib << 20), "krun_set_gpu_options2");
     }
 
     if (serial) {

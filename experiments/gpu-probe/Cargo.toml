@@ -1,0 +1,16 @@
+# GPU phase 0 probe: does Vulkan through Venus work in the
+# libkrun guest? An experiment, outside the workspace on purpose (its own
+# empty [workspace] below): not part of any image, no dependencies.
+[package]
+name = "gpu-probe"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
+
+[workspace]

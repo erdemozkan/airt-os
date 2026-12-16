@@ -1,0 +1,20 @@
+# GPU phase 0 workaround (an experiment, not for images): an LD_PRELOAD
+# library that makes Mesa's Venus driver work on a Mac host by rounding
+# host-visible blobs up to the Mac's 16 KiB page. See src/lib.rs.
+[package]
+name = "blob16k"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+
+[workspace]

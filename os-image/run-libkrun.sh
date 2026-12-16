@@ -35,6 +35,12 @@
 #                        Without it: no network card
 #   --mem MiB            guest memory (default 2048)
 #   --cpus N             guest CPUs (default 4)
+#   --gpu                a virtio-gpu device for Vulkan through Venus
+#                        (experimental; the guest needs Mesa's Venus driver).
+#                        Off by default
+#   --gpu-shm MiB        with --gpu: the host window for GPU memory the guest
+#                        maps (guest-physical address space, not RAM;
+#                        default 8192)
 #   --append "ARGS"      extra kernel arguments
 #   --log FILE           the console to FILE (no input)
 #   --pidfile FILE       the VM process's pid goes there
@@ -52,10 +58,11 @@
 # same one run-qemu.sh --net uses), its port forward on 127.0.0.1 only.
 set -euo pipefail
 
-usage() { sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,58p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 KERNEL=""; MODELS=""; DATA=""; PORT=""; MEM=2048; CPUS=4
 APPEND=""; LOG=""; PIDFILE=""; IMG=""; AIRT_IMAGE="${AIRT_KERNEL_IMAGE:-}"
+GPU=0; GPU_SHM=8192
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --kernel) KERNEL="$2"; shift 2 ;;
@@ -65,6 +72,8 @@ while [ "$#" -gt 0 ]; do
     --port) PORT="$2"; shift 2 ;;
     --mem) MEM="$2"; shift 2 ;;
     --cpus) CPUS="$2"; shift 2 ;;
+    --gpu) GPU=1; shift ;;
+    --gpu-shm) GPU_SHM="$2"; shift 2 ;;
     --append) APPEND="$2"; shift 2 ;;
     --log) LOG="$2"; shift 2 ;;
     --pidfile) PIDFILE="$2"; shift 2 ;;
@@ -86,6 +95,7 @@ if [ -n "$PORT" ]; then
   [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65535 ] || { echo "error: --port must be 1024-65535" >&2; exit 2; }
 fi
 case "$MEM$CPUS" in *[!0-9]*) echo "error: --mem and --cpus need numbers" >&2; exit 2 ;; esac
+case "$GPU_SHM" in ""|0|*[!0-9]*) echo "error: --gpu-shm needs a number above 0" >&2; exit 2 ;; esac
 [ "$(uname -sm)" = "Darwin arm64" ] || { echo "error: needs a Mac with Apple silicon" >&2; exit 2; }
 
 KRUN=/opt/homebrew/opt/libkrun
@@ -189,6 +199,7 @@ fi
 [ -z "$MODELS" ] || ARGS+=(-d "models:$MODELS:ro")
 [ -z "$DATA" ] || ARGS+=(-d "data:$DATA:rw")
 [ -z "$LOG" ] || ARGS+=(-l "$LOG")
+[ "$GPU" = 0 ] || ARGS+=(-g "$GPU_SHM")
 
 if [ -n "$PORT" ]; then
   command -v qemu-system-aarch64 >/dev/null || { echo "error: qemu-system-aarch64 not found (needed for --port)" >&2; exit 2; }

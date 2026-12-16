@@ -9,6 +9,15 @@
 //! weights. A single input (writing an answer) goes through SDOT, four rows at
 //! a time with the input's block loaded once.
 //!
+//! With more than 8 inputs a Q8_0 matrix's four rows meet several tiles, and
+//! interleaving their bytes and converting their f16 scales again for each
+//! one costs about a sixth of the time. So the rows go in strips of 16: the
+//! first tile of each four rows also writes them, interleaved and with their
+//! scales as floats, to a small buffer of the thread's (160 bytes per block of
+//! four rows, about 60 KiB for 3072 values per row), and the strip's other
+//! tiles read them from there. The model's weights are still read in place,
+//! from the mapped file.
+//!
 //! A batch of the 4-, 5- and 6-bit formats takes the same path (`rows`, tiles
 //! in `simd/smmla.rs`): each block is decoded to signed bytes and multiplied
 //! with SMMLA, with each (sub)block's integer sum and the float steps of the
@@ -166,7 +175,8 @@ fn self_test() -> bool {
             rows.extend_from_slice(&crate::quant::f32_to_f16_bits(0.001 + (next() % 1000) as f32 * 1e-5).to_le_bytes());
             rows.extend((0..QK).map(|_| next() as u8));
         }
-        let xs: Vec<Q8Vec> = (0..5)
+        // Nine inputs: five pairs, so the rows are also packed and reused (`rows_q8_pairs`).
+        let xs: Vec<Q8Vec> = (0..9)
             .map(|_| {
                 let v: Vec<f32> = (0..blocks * QK).map(|_| (next() % 2001) as f32 / 400.0 - 2.5).collect();
                 let mut q = Q8Vec::new();
@@ -179,7 +189,7 @@ fn self_test() -> bool {
         let mut pairs = Q8Pairs::default();
         pairs.fill(&xs);
         // SAFETY: as above.
-        unsafe { arm::rows_pairs::<arm::Q8>(&rows, rb, &pairs, |r, t, v| got[t * nrows + r] = v) };
+        unsafe { arm::rows_q8_pairs(&rows, rb, &pairs, |r, t, v| got[t * nrows + r] = v) };
         let want = |r: usize, t: usize| crate::quant::dot_scalar(&rows[r * rb..(r + 1) * rb], &xs[t].qs, &xs[t].d);
         (0..nrows).all(|r| (0..xs.len()).all(|t| got[t * nrows + r].to_bits() == want(r, t).to_bits()))
     }
@@ -285,7 +295,7 @@ pub fn rows(dtype: DType, rows: &[u8], row_bytes: usize, x: &Q8Pairs, put: impl 
         use arm::rows_pairs;
         use crate::simd::smmla::*;
         match dtype {
-            DType::Q8_0 => rows_pairs::<arm::Q8>(rows, row_bytes, x, put),
+            DType::Q8_0 => arm::rows_q8_pairs(rows, row_bytes, x, put),
             DType::Q4_0 => rows_pairs::<Q4_0>(rows, row_bytes, x, put),
             DType::Q4_1 => rows_pairs::<Q4_1>(rows, row_bytes, x, put),
             DType::Q5_0 => rows_pairs::<Q5_0>(rows, row_bytes, x, put),
@@ -378,42 +388,70 @@ pub(crate) mod arm {
         unsafe fn tile<const P: usize>(rows: [*const u8; 4], x: &Q8Pairs, p0: usize) -> [[float32x4_t; P]; 2];
     }
 
-    /// Q8_0 (`tile_q8`).
+    /// Q8_0 (`tile_q8` on the rows as they are).
     pub(crate) struct Q8;
 
     impl Tile for Q8 {
         #[inline(always)]
         unsafe fn tile<const P: usize>(rows: [*const u8; 4], x: &Q8Pairs, p0: usize) -> [[float32x4_t; P]; 2] {
-            // SAFETY: as the trait says.
-            unsafe { tile_q8::<P>(rows, x, p0) }
+            // SAFETY: as the trait says (no packed copy is used).
+            unsafe { tile_q8::<P, FROM_ROWS>(rows, core::ptr::null_mut(), x, p0) }
         }
     }
 
-    /// The Q8_0 tile (see `Tile`).
+    /// Where `tile_q8` takes the weights from: the rows; the rows, also
+    /// writing them to `packed` as `PACKED_BLOCK`s; or `packed`.
+    const FROM_ROWS: u8 = 0;
+    const STORE: u8 = 1;
+    const PACKED: u8 = 2;
+
+    /// Bytes per block of four packed Q8_0 rows: the eight 2x8 byte blocks
+    /// SMMLA takes (row pair 0's four, then row pair 1's), then the scales as
+    /// floats, `[d0, d0, d1, d1]` and `[d2, d2, d3, d3]`.
+    const PACKED_BLOCK: usize = 160;
+
+    /// The Q8_0 tile (see `Tile`), its weights as `W` says.
     #[allow(clippy::needless_range_loop)]
     #[target_feature(enable = "neon,i8mm")]
-    unsafe fn tile_q8<const P: usize>(rows: [*const u8; 4], x: &Q8Pairs, p0: usize) -> [[float32x4_t; P]; 2] {
+    unsafe fn tile_q8<const P: usize, const W: u8>(rows: [*const u8; 4], packed: *mut u8, x: &Q8Pairs, p0: usize) -> [[float32x4_t; P]; 2] {
         let n = x.blocks;
         let (xq, xd) = (x.qs.as_ptr() as *const i8, x.d.as_ptr());
         let mut s = [[vdupq_n_f32(0.0); P]; 2];
         for b in 0..n {
-            // SAFETY: the caller checked that every row holds n blocks and that
-            // pairs p0..p0 + P exist.
+            // SAFETY: the caller checked that every row holds n blocks, that
+            // pairs p0..p0 + P exist and, unless W is FROM_ROWS, that `packed`
+            // holds n packed blocks (written by a STORE tile when W is PACKED).
             unsafe {
                 let mut a = [[vdupq_n_s8(0); 4]; 2];
                 let mut ws = [vdupq_n_f32(0.0); 2];
-                for rp in 0..2 {
-                    let b0 = rows[2 * rp].add(b * Q8_BLOCK_BYTES);
-                    let b1 = rows[2 * rp + 1].add(b * Q8_BLOCK_BYTES);
-                    let (l0, h0) = (vreinterpretq_s64_s8(vld1q_s8(b0.add(2) as *const i8)), vreinterpretq_s64_s8(vld1q_s8(b0.add(18) as *const i8)));
-                    let (l1, h1) = (vreinterpretq_s64_s8(vld1q_s8(b1.add(2) as *const i8)), vreinterpretq_s64_s8(vld1q_s8(b1.add(18) as *const i8)));
-                    a[rp] = [
-                        vreinterpretq_s8_s64(vzip1q_s64(l0, l1)),
-                        vreinterpretq_s8_s64(vzip2q_s64(l0, l1)),
-                        vreinterpretq_s8_s64(vzip1q_s64(h0, h1)),
-                        vreinterpretq_s8_s64(vzip2q_s64(h0, h1)),
-                    ];
-                    ws[rp] = vcombine_f32(vdup_n_f32(scale(b0)), vdup_n_f32(scale(b1)));
+                let o = packed.wrapping_add(b * PACKED_BLOCK);
+                if W == PACKED {
+                    let q = o as *const i8;
+                    for rp in 0..2 {
+                        a[rp] = core::array::from_fn(|c| vld1q_s8(q.add(64 * rp + 16 * c)));
+                        ws[rp] = vld1q_f32(o.add(128 + 16 * rp) as *const f32);
+                    }
+                } else {
+                    for rp in 0..2 {
+                        let b0 = rows[2 * rp].add(b * Q8_BLOCK_BYTES);
+                        let b1 = rows[2 * rp + 1].add(b * Q8_BLOCK_BYTES);
+                        let (l0, h0) = (vreinterpretq_s64_s8(vld1q_s8(b0.add(2) as *const i8)), vreinterpretq_s64_s8(vld1q_s8(b0.add(18) as *const i8)));
+                        let (l1, h1) = (vreinterpretq_s64_s8(vld1q_s8(b1.add(2) as *const i8)), vreinterpretq_s64_s8(vld1q_s8(b1.add(18) as *const i8)));
+                        a[rp] = [
+                            vreinterpretq_s8_s64(vzip1q_s64(l0, l1)),
+                            vreinterpretq_s8_s64(vzip2q_s64(l0, l1)),
+                            vreinterpretq_s8_s64(vzip1q_s64(h0, h1)),
+                            vreinterpretq_s8_s64(vzip2q_s64(h0, h1)),
+                        ];
+                        ws[rp] = vcombine_f32(vdup_n_f32(scale(b0)), vdup_n_f32(scale(b1)));
+                        if W == STORE {
+                            let q = o as *mut i8;
+                            for c in 0..4 {
+                                vst1q_s8(q.add(64 * rp + 16 * c), a[rp][c]);
+                            }
+                            vst1q_f32(o.add(128 + 16 * rp) as *mut f32, ws[rp]);
+                        }
+                    }
                 }
                 for p in 0..P {
                     let base = xq.add(((p0 + p) * n + b) * 64);
@@ -441,6 +479,97 @@ pub(crate) mod arm {
         core::array::from_fn(|i| unsafe { rows.as_ptr().add((first + i).min(count - 1) * row_bytes) })
     }
 
+    /// Four rows' tiles: `P` input pairs from pair `p0`, as `Tile` says.
+    trait Four {
+        unsafe fn tile<const P: usize>(&mut self, x: &Q8Pairs, p0: usize) -> [[float32x4_t; P]; 2];
+    }
+
+    /// Four rows in the format of `T`, as they are.
+    struct Plain<T>([*const u8; 4], core::marker::PhantomData<T>);
+
+    impl<T: Tile> Four for Plain<T> {
+        #[inline(always)]
+        unsafe fn tile<const P: usize>(&mut self, x: &Q8Pairs, p0: usize) -> [[float32x4_t; P]; 2] {
+            // SAFETY: as `Tile` says.
+            unsafe { T::tile::<P>(self.0, x, p0) }
+        }
+    }
+
+    /// Four Q8_0 rows that the first tile also writes to `to` packed, for
+    /// the later tiles to read from there.
+    struct Q8Packing {
+        rows: [*const u8; 4],
+        to: *mut u8,
+        stored: bool,
+    }
+
+    impl Four for Q8Packing {
+        #[inline(always)]
+        unsafe fn tile<const P: usize>(&mut self, x: &Q8Pairs, p0: usize) -> [[float32x4_t; P]; 2] {
+            // SAFETY: as `Tile` says; `to` holds the rows' blocks packed (see `rows_q8_pairs`).
+            unsafe {
+                if self.stored {
+                    tile_q8::<P, PACKED>(self.rows, self.to, x, p0)
+                } else {
+                    self.stored = true;
+                    tile_q8::<P, STORE>(self.rows, self.to, x, p0)
+                }
+            }
+        }
+    }
+
+    /// The rows `r0..r0 + 4` of `count` times input pairs `g0..g1`, four
+    /// pairs per tile, through `put`.
+    #[inline(always)]
+    unsafe fn pairs_of<F: Four>(four: &mut F, r0: usize, count: usize, x: &Q8Pairs, g0: usize, g1: usize, put: &mut impl FnMut(usize, usize, f32)) {
+        let mut p0 = g0;
+        while p0 < g1 {
+            let mut emit = |s: &[[float32x4_t; 4]; 2], np: usize| {
+                for (rp, s) in s.iter().enumerate() {
+                    for (p, v) in s.iter().enumerate().take(np) {
+                        // SAFETY: plain lanes of a float vector.
+                        let v: [f32; 4] = unsafe { core::mem::transmute(*v) };
+                        let (r, t) = (r0 + 2 * rp, 2 * (p0 + p));
+                        for (i, &v) in v.iter().enumerate() {
+                            let (r, t) = (r + i / 2, t + i % 2);
+                            if r < count && t < x.n {
+                                put(r, t, v);
+                            }
+                        }
+                    }
+                }
+            };
+            let zero = || [[vdupq_n_f32(0.0); 4]; 2];
+            // SAFETY: the caller checked the shapes and i8mm; pairs p0..p0 + P exist.
+            unsafe {
+                match g1 - p0 {
+                    1 => {
+                        let t = four.tile::<1>(x, p0);
+                        let mut s = zero();
+                        (s[0][0], s[1][0]) = (t[0][0], t[1][0]);
+                        emit(&s, 1);
+                    }
+                    2 => {
+                        let t = four.tile::<2>(x, p0);
+                        let mut s = zero();
+                        s[0][..2].copy_from_slice(&t[0]);
+                        s[1][..2].copy_from_slice(&t[1]);
+                        emit(&s, 2);
+                    }
+                    3 => {
+                        let t = four.tile::<3>(x, p0);
+                        let mut s = zero();
+                        s[0][..3].copy_from_slice(&t[0]);
+                        s[1][..3].copy_from_slice(&t[1]);
+                        emit(&s, 3);
+                    }
+                    _ => emit(&four.tile::<4>(x, p0), 4),
+                }
+            }
+            p0 += 4;
+        }
+    }
+
     /// See `super::rows`: the rows in tiles of `T`. The caller checks the
     /// shapes and that i8mm runs.
     #[inline]
@@ -454,59 +583,66 @@ pub(crate) mod arm {
             let g1 = (g0 + GROUP_PAIRS).min(pairs);
             for r0 in (0..count).step_by(4) {
                 // SAFETY: the caller checked the shapes.
-                let rs = unsafe { four_rows(rows, row_bytes, r0) };
-                let mut p0 = g0;
-                while p0 < g1 {
-                    let mut emit = |s: &[[float32x4_t; 4]; 2], np: usize| {
-                        for (rp, s) in s.iter().enumerate() {
-                            for (p, v) in s.iter().enumerate().take(np) {
-                                // SAFETY: plain lanes of a float vector.
-                                let v: [f32; 4] = unsafe { core::mem::transmute(*v) };
-                                let (r, t) = (r0 + 2 * rp, 2 * (p0 + p));
-                                for (i, &v) in v.iter().enumerate() {
-                                    let (r, t) = (r + i / 2, t + i % 2);
-                                    if r < count && t < x.n {
-                                        put(r, t, v);
-                                    }
-                                }
-                            }
-                        }
-                    };
-                    let zero = || [[vdupq_n_f32(0.0); 4]; 2];
-                    // SAFETY: the caller checked the shapes and i8mm; pairs p0..p0 + P exist.
-                    unsafe {
-                        match g1 - p0 {
-                            1 => {
-                                let t = T::tile::<1>(rs, x, p0);
-                                let mut s = zero();
-                                (s[0][0], s[1][0]) = (t[0][0], t[1][0]);
-                                emit(&s, 1);
-                            }
-                            2 => {
-                                let t = T::tile::<2>(rs, x, p0);
-                                let mut s = zero();
-                                s[0][..2].copy_from_slice(&t[0]);
-                                s[1][..2].copy_from_slice(&t[1]);
-                                emit(&s, 2);
-                            }
-                            3 => {
-                                let t = T::tile::<3>(rs, x, p0);
-                                let mut s = zero();
-                                s[0][..3].copy_from_slice(&t[0]);
-                                s[1][..3].copy_from_slice(&t[1]);
-                                emit(&s, 3);
-                            }
-                            _ => emit(&T::tile::<4>(rs, x, p0), 4),
-                        }
-                    }
-                    p0 += 4;
-                }
+                let mut four = Plain::<T>(unsafe { four_rows(rows, row_bytes, r0) }, core::marker::PhantomData);
+                // SAFETY: as above.
+                unsafe { pairs_of(&mut four, r0, count, x, g0, g1, &mut put) };
             }
         }
     }
 
     /// Input pairs `rows_pairs` takes over the rows at a time (16 inputs).
     const GROUP_PAIRS: usize = 8;
+
+    /// Q8_0 rows `rows_q8_pairs` packs at a time.
+    const STRIP_ROWS: usize = 16;
+
+    std::thread_local! {
+        /// The calling thread's packed rows (`rows_q8_pairs`), kept between calls.
+        static PACKED_ROWS: core::cell::RefCell<Vec<u128>> = const { core::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// `rows_pairs::<Q8>` with each block's weights interleaved and its scale
+    /// converted once per four rows, not once per tile: rows go in strips of
+    /// `STRIP_ROWS`, and the first tile of each four rows also writes them
+    /// packed to this thread's buffer (`PACKED_BLOCK`s), which the strip's
+    /// other tiles read. With at most four input pairs (one tile per four
+    /// rows) there is nothing to reuse, and the rows are read as they are.
+    /// Same products in the same order: the same bits. The caller checks the
+    /// shapes and that i8mm runs.
+    pub(crate) unsafe fn rows_q8_pairs(rows: &[u8], row_bytes: usize, x: &Q8Pairs, mut put: impl FnMut(usize, usize, f32)) {
+        let pairs = x.n.div_ceil(2);
+        if pairs <= 4 {
+            // SAFETY: as the caller checked.
+            return unsafe { rows_pairs::<Q8>(rows, row_bytes, x, put) };
+        }
+        let count = rows.len() / row_bytes;
+        let four_bytes = x.blocks * PACKED_BLOCK;
+        PACKED_ROWS.with_borrow_mut(|buf| {
+            let need = (STRIP_ROWS / 4 * four_bytes).div_ceil(16);
+            if buf.len() < need {
+                buf.resize(need, 0);
+            }
+            let base = buf.as_mut_ptr() as *mut u8;
+            for s0 in (0..count).step_by(STRIP_ROWS) {
+                let s1 = (s0 + STRIP_ROWS).min(count);
+                // SAFETY: the caller checked the shapes (rows past the end are
+                // never used); each four rows get their own `four_bytes` of the buffer.
+                let mut fours: [Q8Packing; STRIP_ROWS / 4] = core::array::from_fn(|i| Q8Packing {
+                    rows: unsafe { four_rows(rows, row_bytes, s0 + 4 * i) },
+                    to: unsafe { base.add(i * four_bytes) },
+                    stored: false,
+                });
+                // As in `rows_pairs`, a group's inputs over the strip's rows.
+                for g0 in (0..pairs).step_by(GROUP_PAIRS) {
+                    let g1 = (g0 + GROUP_PAIRS).min(pairs);
+                    for (four, r0) in fours.iter_mut().zip((s0..s1).step_by(4)) {
+                        // SAFETY: as above.
+                        unsafe { pairs_of(four, r0, count, x, g0, g1, &mut put) };
+                    }
+                }
+            }
+        });
+    }
 
     /// Four rows times one input with SDOT: per block the four rows' integer
     /// sums gathered into the lanes of one vector (pairwise adds), then
@@ -738,6 +874,69 @@ mod tests {
         }
     }
 
+    /// Rows whose blocks have extreme bytes (-128, 127, all of one sign) and
+    /// odd scales: zero, negative, subnormal in f16 (smallest and largest),
+    /// the largest finite f16.
+    fn odd_rows(rows: usize, blocks: usize, next: &mut impl FnMut() -> u64) -> Vec<u8> {
+        let scales: [u16; 8] = [0x0000, 0x8000, 0x0001, 0x03ff, 0x83ff, 0x7bff, 0xbc00, 0x2e66];
+        let mut m = Vec::new();
+        for i in 0..rows * blocks {
+            let h = if next().is_multiple_of(3) { scales[(next() % 8) as usize] } else { f32_to_f16_bits(-0.01 + (next() % 1000) as f32 * 2e-5) };
+            m.extend_from_slice(&h.to_le_bytes());
+            let kind = i % 4;
+            m.extend((0..QK).map(|j| match kind {
+                0 => 0x80,
+                1 => 0x7f,
+                _ if j % 3 == 0 => [0x80, 0x7f][(next() % 2) as usize],
+                _ => next() as u8,
+            }));
+        }
+        m
+    }
+
+    #[test]
+    fn i8mm_packed_q8_rows_equal_scalar_to_the_bit() {
+        // More than four input pairs: rows packed per strip and reused (`rows_q8_pairs`).
+        if !runs_here() {
+            return;
+        }
+        let mut next = rng(17);
+        for blocks in [1, 2, 3, 5, 8, 13] {
+            for nrows in (1..=9).chain([12, 15, 16, 17, 20, 31, 33, 40]) {
+                let rows = odd_rows(nrows, blocks, &mut next);
+                let rb = blocks * Q8_BLOCK_BYTES;
+                let row = |r: usize| &rows[r * rb..(r + 1) * rb];
+                for n in (1..=17).chain([18, 33, 64]) {
+                    let xs = inputs(n, blocks, &mut next);
+                    let mut pairs = Q8Pairs::default();
+                    pairs.fill(&xs);
+                    let mut got = vec![f32::NAN; n * nrows];
+                    rows_q8(&rows, rb, &pairs, |r, t, v| got[t * nrows + r] = v);
+                    for (t, x) in xs.iter().enumerate() {
+                        for r in 0..nrows {
+                            let want = dot_scalar(row(r), &x.qs, &x.d);
+                            let g = got[t * nrows + r];
+                            assert_eq!(g.to_bits(), want.to_bits(), "{blocks} blocks, {nrows} rows, {n} inputs: row {r} input {t}: {g} vs {want}");
+                        }
+                    }
+                    // Any range of rows, as threads take them, gives the same bits.
+                    for (first, end) in [(0, nrows / 2), (nrows / 3, nrows), (1.min(nrows - 1), nrows), (nrows / 2, nrows / 2 + 1)] {
+                        if first >= end {
+                            continue;
+                        }
+                        let mut part = vec![f32::NAN; n * (end - first)];
+                        rows_q8(&rows[first * rb..end * rb], rb, &pairs, |r, t, v| part[t * (end - first) + r] = v);
+                        for t in 0..n {
+                            for r in first..end {
+                                assert_eq!(part[t * (end - first) + r - first].to_bits(), got[t * nrows + r].to_bits(), "rows {first}..{end} of {nrows}, {n} inputs");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn i8mm_rows_of_a_sub_range_match_the_whole() {
         if !runs_here() {
@@ -748,18 +947,20 @@ mod tests {
         let (nrows, blocks) = (37, 6);
         let rows = random_rows(nrows, blocks, &mut next);
         let rb = blocks * Q8_BLOCK_BYTES;
-        let xs = inputs(9, blocks, &mut next);
-        let mut pairs = Q8Pairs::default();
-        pairs.fill(&xs);
-        let mut whole = vec![0f32; 9 * nrows];
-        rows_q8(&rows, rb, &pairs, |r, t, v| whole[t * nrows + r] = v);
-        for chunk in [1, 3, 8, 16] {
-            let mut parts = vec![f32::NAN; 9 * nrows];
-            for first in (0..nrows).step_by(chunk) {
-                let end = (first + chunk).min(nrows);
-                rows_q8(&rows[first * rb..end * rb], rb, &pairs, |r, t, v| parts[t * nrows + first + r] = v);
+        for n in [9, 64] {
+            let xs = inputs(n, blocks, &mut next);
+            let mut pairs = Q8Pairs::default();
+            pairs.fill(&xs);
+            let mut whole = vec![0f32; n * nrows];
+            rows_q8(&rows, rb, &pairs, |r, t, v| whole[t * nrows + r] = v);
+            for chunk in [1, 3, 8, 16, 24] {
+                let mut parts = vec![f32::NAN; n * nrows];
+                for first in (0..nrows).step_by(chunk) {
+                    let end = (first + chunk).min(nrows);
+                    rows_q8(&rows[first * rb..end * rb], rb, &pairs, |r, t, v| parts[t * nrows + first + r] = v);
+                }
+                assert!(parts.iter().zip(&whole).all(|(a, b)| a.to_bits() == b.to_bits()), "{n} inputs, chunks of {chunk}");
             }
-            assert!(parts.iter().zip(&whole).all(|(a, b)| a.to_bits() == b.to_bits()), "chunks of {chunk}");
         }
     }
 

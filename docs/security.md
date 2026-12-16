@@ -57,14 +57,27 @@ So only the daemon's user and root can open the socket. The console shell is roo
 | Longest request frame (newline included); a longer one gets an error and the connection is closed | 4 MiB | `AIRT_MAX_FRAME_BYTES` | `airt_protocol::read_message_limited` |
 | Bad JSON | answered with an error, then the connection is closed | | `handle_client` |
 | One write to the client | 60 s, then the connection is dropped | fixed (`WRITE_TIMEOUT`) | `handle_client` |
-| Streamed frames waiting for a slow client | 128 frames; if the queue stays full for 1 s the request is cancelled | fixed (`FRAME_QUEUE`, `STALL_GRACE`) | `queue_frame` |
+| Streamed frames waiting for a slow client | 128 frames; if the queue stays full for 1 s the request is cancelled. The scheduler never waits for a client: frames that do not fit wait in the request's backlog, which the connection's own thread sends before the reply | fixed (`FRAME_QUEUE`, `STALL_GRACE`) | `queue_frame`, `flush_backlog` |
 | A client that goes away during a reply | the reply stops (`stop: "cancelled"`) | | `queue_frame`, `handle_client` |
-| A client that goes away during the prompt of a new session (`chat` without `session_id`, every `chat_messages`) | the prompt pass stops at its next batch (at most 16 tokens later), the session and its blocks are let go. A client counts as gone when its socket reads end-of-file (it closed the connection or its sending side) or fails; checked without taking a byte. An existing session's prompt runs to the end, so a session never holds half a turn | | `peer_left`, `handle_client`, `chat_turn`, `Llm::extend_until` |
+| A client that goes away during the prompt of a new session (`chat` without `session_id`, every `chat_messages`) | the prompt pass stops at its next batch (at most 16 tokens later), the session and its blocks are let go. A client counts as gone when its socket reads end-of-file (it closed the connection or its sending side) or fails; checked without taking a byte. An existing session's prompt runs to the end, so a session never holds half a turn | | `peer_left`, `handle_client`, `RuntimeState::advance`, `Extend` |
 
-Every request except `ping` runs under one lock, so requests run one at a time. A request that
-panics is undone and answered with `internal error`; the daemon goes on (`run_request`,
-`RuntimeState::recover`). `ping` is answered without the lock, so a health check is not held up by
-a long chat (`handle_client`).
+Connection threads only read requests and write answers; one scheduler thread runs the requests
+(`schedule`). Up to `AIRT_BATCH` requests that need forward passes (chats, `create_session`,
+`append_tokens`, `generate`) run at once: each pass carries the next tokens of several of them,
+each against its own cache, and every request's reply is exactly the one it gets alone
+(`RuntimeState::round`, `Engine::forward_multi`): its text, streamed pieces, stop reason, prompt
+and generated token counts, and the cache bytes it leaves. What can depend on the requests running
+beside it: `reused_tokens` and `prefix_cache_hits` (which shared prefix blocks exist when it
+starts), the simulated device's `sim` (it counts whole shared passes), and the measured times
+(`prefill_ms`, `generate_ms`, the `AIRT_PROFILE` lines). Other requests are answered between passes.
+Requests on the same session, `load_model` and `device` wait until they can run alone (`admit`).
+When RAM is short for a request's next blocks while other running requests hold theirs pinned, it
+waits until one of them finishes (`ram_waits` counts these); with nobody else to wait for it fails as
+it would alone. A request that panics (or a pass that fails) is undone and answered with
+`internal error`; the daemon goes on (`recover_begin`, `recover_jobs`). A panic in the scheduler
+outside any request's work ends every request it holds or has queued with `internal error`, and it
+goes on (`schedule`). `ping` is answered by the
+connection thread, so a health check is not held up by a long chat (`handle_client`).
 
 ### Requests
 
@@ -112,6 +125,8 @@ Limits on a JSON schema (`json_schema` in a chat, `response_format` in the gatew
 | `AIRT_RAM_BLOCKS` | 64 (the image sets 128) | cache blocks in RAM before a model sets the size | airtd `main` |
 | `AIRT_KV_RAM_MIB` | unset | cache RAM in MiB; with a model, the block count comes from it (at least 4 blocks) | `load_model` |
 | `AIRT_MAX_CONNECTIONS`, `AIRT_IDLE_TIMEOUT_SECS`, `AIRT_MAX_FRAME_BYTES` | 64, 600, 4 MiB | see above | `ServerConfig` |
+| `AIRT_BATCH` | 8 (at least 1; 1 runs requests one at a time) | requests that share forward passes at once | `ServerConfig`, `schedule` |
+| `AIRT_BATCH_TOKENS` | 128 (at least 1) | tokens in one shared pass; decode steps first, then prompt chunks (a request alone may go past it) | `ServerConfig`, `RuntimeState::round` |
 | `AIRT_MODELS_DIR` | the directory of `AIRT_MODEL`, else `/models` | where `load_model` may load from | airtd `main` |
 | `AIRT_MODEL` | unset | a model loaded at start; the operator's choice, from any path | airtd `main` |
 | `AIRT_SOCKET`, `AIRT_SWAP`, `AIRT_AUDIT_LOG`, `AIRT_RUNTIME_DIR` | in the private runtime directory | file places | airtd `main` |

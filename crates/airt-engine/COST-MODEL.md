@@ -199,7 +199,10 @@ device set, every pass of the daemon (`crates/airtd/src/llm.rs`, `forward_batch`
 cache block's end, reused blocks skipped, each generated token, the pass that stores the end-of-reply
 token) adds `device::pass_seconds` for the same position, tokens and logits; `ChatDone` then carries `sim`,
 the prompt and generation parts split as its measured `prefill_ms` and `generate_ms`. The prediction
-depends only on the passes, so a chat with the same tokens gives the same numbers on any host.
+depends only on the passes, so a chat with the same tokens gives the same numbers on any host. A pass
+shared by several requests (`Engine::forward_multi`) adds `device::multi_pass_seconds` (the weights for
+all its tokens at once, attention per request, logits for the rows asked for) once to the daemon's total,
+and the whole of it to each request in it, so with others running a request's `sim` depends on them.
 
 Picking a device: `airt-cli device [NAME|none]` (the `device` request, at run time), `AIRT_DEVICE=NAME` for
 airtd (or `airt.device=NAME` on the AIRT-OS kernel command line), `AIRT_DEVICE_THREADS=N` (default: all of

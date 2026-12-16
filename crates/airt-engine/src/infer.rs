@@ -6,6 +6,7 @@
 //! likes: `VecKv` is a plain buffer; `airtd` keeps it in its shared,
 //! copy-on-write cache blocks.
 
+use crate::attention::AttnSeq;
 use crate::model::Model;
 use crate::pool::{Padded, Pool, SyncPtr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -191,6 +192,9 @@ pub struct Engine {
     pool: Pool,
     /// Some: every forward pass adds its time per phase here.
     pub profile: Option<PhaseTimes>,
+    /// Each step's first token among a pass's tokens, and the tokens whose scores are wanted.
+    starts: Vec<usize>,
+    rows: Vec<usize>,
 }
 
 /// Which next-token scores a forward pass computes.
@@ -234,6 +238,8 @@ impl Engine {
             qx: Vec::new(),
             pool: Pool::new(threads),
             profile: None,
+            starts: Vec::new(),
+            rows: Vec::new(),
         }
     }
 
@@ -267,17 +273,59 @@ impl Engine {
     /// (up to the order of float additions in the attention). An error, and
     /// nothing run, when a token is outside the vocabulary or the positions
     /// run past the model's context.
+    ///
+    /// With `Logits::Last` the scores go to `self.logits`; with `Logits::All`
+    /// to `self.logits_all`, the last token's also to `self.logits`.
     pub fn forward_batch(&mut self, model: &Model, kv: &mut dyn KvStore, tokens: &[u32], pos: usize, want: Logits) -> Result<(), ForwardError> {
-        let n = tokens.len();
+        let mut seq = [SeqStep { kv, tokens, pos, want }];
+        self.run(model, &mut seq, want == Logits::Last)?;
+        if want == Logits::All && !tokens.is_empty() {
+            let v = model.cfg.n_vocab;
+            self.logits.copy_from_slice(&self.logits_all[(tokens.len() - 1) * v..tokens.len() * v]);
+        }
+        Ok(())
+    }
+
+    /// Run several sequences in one pass: each step's `tokens` at its positions
+    /// `pos ..`, over its own cache (as `forward_batch` does for one). The
+    /// tokens of all the steps go through each weight matrix together, so each
+    /// weight row is read once for everyone; each sequence's attention reads
+    /// only its own cache. Every step's scores and cache bytes are the same, to
+    /// the bit, as running that step alone with `forward_batch` (on the integer
+    /// kernels: their products do not depend on the batch).
+    ///
+    /// Afterwards `self.logits_all` holds the scores the steps asked for, step
+    /// by step in order: `Logits::rows(want, tokens.len())` rows of `n_vocab`
+    /// each (`Logits::None` none, `Last` its last token's, `All` every token's);
+    /// `self.logits` is left as it was. An error, and nothing run, when any step
+    /// has a token outside the vocabulary or positions past the context. Steps
+    /// without tokens are left out (and have no rows).
+    pub fn forward_multi(&mut self, model: &Model, steps: &mut [SeqStep]) -> Result<(), ForwardError> {
+        self.run(model, steps, false)
+    }
+
+    /// `forward_batch` and `forward_multi`. `last_into_logits`: one step with
+    /// `Logits::Last`, whose row goes to `self.logits` (as `forward_batch` has it).
+    fn run(&mut self, model: &Model, steps: &mut [SeqStep], last_into_logits: bool) -> Result<(), ForwardError> {
+        let c = &model.cfg;
+        for s in steps.iter() {
+            if let Some(&token) = s.tokens.iter().max().filter(|&&t| t as usize >= c.n_vocab) {
+                return Err(ForwardError::Token { token, n_vocab: c.n_vocab });
+            }
+            let n = s.tokens.len();
+            if n > 0 && s.pos.checked_add(n).is_none_or(|end| end > c.n_ctx) {
+                return Err(ForwardError::Context { pos: s.pos, n, n_ctx: c.n_ctx });
+            }
+        }
+        // Each step's first token among the pass's, and the pass's tokens.
+        self.starts.clear();
+        let mut n = 0;
+        for s in steps.iter() {
+            self.starts.push(n);
+            n += s.tokens.len();
+        }
         if n == 0 {
             return Ok(());
-        }
-        let c = &model.cfg;
-        if let Some(&token) = tokens.iter().max().filter(|&&t| t as usize >= c.n_vocab) {
-            return Err(ForwardError::Token { token, n_vocab: c.n_vocab });
-        }
-        if pos.checked_add(n).is_none_or(|end| end > c.n_ctx) {
-            return Err(ForwardError::Context { pos, n, n_ctx: c.n_ctx });
         }
         let (hd, kvd, qd, e) = (c.head_dim, c.kv_dim(), c.n_head * c.head_dim, c.n_embd);
         let scale = 1.0 / (hd as f32).sqrt();
@@ -286,15 +334,21 @@ impl Engine {
         }
         self.qx.resize_with(n, Q8Vec::new);
         let mut clock: Clock = self.profile.is_some().then(clock_now);
-        for (t, &token) in tokens.iter().enumerate() {
-            model.row(&model.tok_embd, token as usize, &mut self.x[t * e..(t + 1) * e]);
+        let mut t = 0;
+        for s in steps.iter() {
+            for &token in s.tokens {
+                model.row(&model.tok_embd, token as usize, &mut self.x[t * e..(t + 1) * e]);
+                t += 1;
+            }
         }
         lap(&mut clock, &mut self.profile, work::EMBED);
-        // The rotary angles of each position, once for every head and layer.
+        // The rotary angles of each token's position, once for every head and layer.
         let half = hd / 2;
         self.rope_sin_cos.clear();
-        for t in 0..n {
-            self.rope_sin_cos.extend(self.inv_freq.iter().map(|&f| ((pos + t) as f32 * f).sin_cos()));
+        for s in steps.iter() {
+            for p in s.pos..s.pos + s.tokens.len() {
+                self.rope_sin_cos.extend(self.inv_freq.iter().map(|&f| (p as f32 * f).sin_cos()));
+            }
         }
 
         // The per-token steps between the matrix products (norms, rotary
@@ -356,13 +410,20 @@ impl Engine {
             }
             // The cache is written on this thread: `KvStore::slot_mut` takes
             // the whole store mutably (and may grow it).
-            for t in 0..n {
-                model.kv.write(kv.slot_mut(l, pos + t), &k[t * kvd..(t + 1) * kvd], &v[t * kvd..(t + 1) * kvd]);
+            for (s, &t0) in steps.iter_mut().zip(&self.starts) {
+                for i in 0..s.tokens.len() {
+                    let t = t0 + i;
+                    model.kv.write(s.kv.slot_mut(l, s.pos + i), &k[t * kvd..(t + 1) * kvd], &v[t * kvd..(t + 1) * kvd]);
+                }
             }
             lap(&mut clock, &mut self.profile, work::ROPE_CACHE);
 
-            // Attention on the pool's threads, jobs of query heads that share a key/value head.
-            crate::attention::attention(&self.pool, &*kv, &model.kv, l, &self.q, pos, n, c.n_head, scale, &mut self.scores, &mut self.att_out);
+            // Attention on the pool's threads, jobs of query heads that share a key/value head,
+            // each sequence over its own cache.
+            {
+                let seqs: Vec<AttnSeq> = steps.iter().zip(&self.starts).filter(|(s, _)| !s.tokens.is_empty()).map(|(s, &t0)| AttnSeq { kv: &*s.kv, pos: s.pos, n: s.tokens.len(), t0 }).collect();
+                crate::attention::attention(&self.pool, &seqs, &model.kv, l, &self.q, c.n_head, scale, &mut self.scores, &mut self.att_out);
+            }
             lap(&mut clock, &mut self.profile, work::ATTENTION);
             {
                 let (att, qx) = (&self.att_out, SyncPtr(self.qx.as_mut_ptr()));
@@ -421,38 +482,64 @@ impl Engine {
         }
         lap(&mut clock, &mut self.profile, work::NORMS);
 
-        match want {
-            Logits::None => {}
-            Logits::Last => {
-                rmsnorm(&self.x[(n - 1) * e..], &model.out_norm, c.rms_eps, &mut self.h[..e]);
-                quantize_all(model, &self.h[..e], e, &mut self.qx[..1]);
-                model.matmuls(&self.pool, &mut [(&model.out, &mut self.logits)], &self.h[..e], &self.qx[..1], 1);
-            }
-            Logits::All => {
-                {
-                    let (x, h, qx) = (&self.x, SyncPtr(self.h.as_mut_ptr()), SyncPtr(self.qx.as_mut_ptr()));
-                    each_token(&self.pool, n, &|_, t| {
-                        // SAFETY: each token is run by one job only.
-                        let (ht, qt) = unsafe { (part(h, t, e), &mut *qx.get().add(t)) };
-                        rmsnorm(&x[t * e..(t + 1) * e], &model.out_norm, c.rms_eps, ht);
-                        quantize(model, ht, qt);
-                    });
-                }
-                self.logits_all.resize(n * c.n_vocab, 0.0);
-                model.matmuls(&self.pool, &mut [(&model.out, &mut self.logits_all)], &self.h, &self.qx, n);
-                self.logits.copy_from_slice(&self.logits_all[(n - 1) * c.n_vocab..]);
-            }
+        // The tokens whose scores are wanted, in order.
+        self.rows.clear();
+        for (s, &t0) in steps.iter().zip(&self.starts) {
+            let len = s.tokens.len();
+            let rows = s.want.rows(len);
+            self.rows.extend(t0 + len - rows..t0 + len);
         }
-        if want != Logits::None {
+        let rows = self.rows.len();
+        if last_into_logits {
+            let t = self.rows[0];
+            rmsnorm(&self.x[t * e..(t + 1) * e], &model.out_norm, c.rms_eps, &mut self.h[..e]);
+            quantize_all(model, &self.h[..e], e, &mut self.qx[..1]);
+            model.matmuls(&self.pool, &mut [(&model.out, &mut self.logits)], &self.h[..e], &self.qx[..1], 1);
+        } else if rows > 0 {
+            {
+                let (x, h, qx, which) = (&self.x, SyncPtr(self.h.as_mut_ptr()), SyncPtr(self.qx.as_mut_ptr()), &self.rows);
+                each_token(&self.pool, rows, &|_, r| {
+                    // SAFETY: each row is run by one job only, and `rows <= n`.
+                    let (hr, qr) = unsafe { (part(h, r, e), &mut *qx.get().add(r)) };
+                    let t = which[r];
+                    rmsnorm(&x[t * e..(t + 1) * e], &model.out_norm, c.rms_eps, hr);
+                    quantize(model, hr, qr);
+                });
+            }
+            self.logits_all.resize(rows * c.n_vocab, 0.0);
+            model.matmuls(&self.pool, &mut [(&model.out, &mut self.logits_all)], &self.h[..rows * e], &self.qx[..rows], rows);
+        }
+        if rows > 0 {
             lap(&mut clock, &mut self.profile, work::LOGITS);
         }
         if let Some(t) = self.profile.as_mut() {
             t.tokens += n as u64;
-            for (sum, w) in t.work.iter_mut().zip(work::pass_work(model, pos, n, want)) {
+            let shape: Vec<(usize, usize, Logits)> = steps.iter().map(|s| (s.pos, s.tokens.len(), s.want)).collect();
+            for (sum, w) in t.work.iter_mut().zip(work::multi_pass_work(model, &shape)) {
                 *sum += w;
             }
         }
         Ok(())
+    }
+}
+
+/// One sequence of a pass over several (`Engine::forward_multi`): its cache,
+/// its tokens, the position of the first, and the scores wanted.
+pub struct SeqStep<'a> {
+    pub kv: &'a mut dyn KvStore,
+    pub tokens: &'a [u32],
+    pub pos: usize,
+    pub want: Logits,
+}
+
+impl Logits {
+    /// Rows of scores a step of `n` tokens gets: none, one (the last token's), or `n`.
+    pub fn rows(self, n: usize) -> usize {
+        match self {
+            Logits::None => 0,
+            Logits::Last => n.min(1),
+            Logits::All => n,
+        }
     }
 }
 

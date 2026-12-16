@@ -111,7 +111,7 @@ Each request carries the whole conversation (`chat_messages` in `airt-protocol`)
 | `AIRT_GATEWAY_NO_AUTH` | | `1`: no keys; refused unless the address is a loopback one |
 | `AIRT_GATEWAY_KEY_CONCURRENCY` | 2 | requests one key may have in flight (then 429 with `Retry-After`) |
 | `AIRT_GATEWAY_KEY_RPM` | 60 | requests per minute for one key, as a token bucket holding a minute's worth (0: no limit) |
-| `AIRT_GATEWAY_MAX_GENERATIONS` | 4 | chats in flight over all keys (then 503); `airtd` runs them one at a time |
+| `AIRT_GATEWAY_MAX_GENERATIONS` | 4 | chats in flight over all keys (then 503); `airtd` runs up to `AIRT_BATCH` (8) of them in shared forward passes |
 | `AIRT_GATEWAY_MAX_CONNECTIONS` | 32 | connections at once |
 | `AIRT_GATEWAY_MAX_BODY` | 1 MiB | the largest request body (then 413) |
 | `AIRT_GATEWAY_MAX_TOKENS` | 1024 | a reply's length when the request gives none, and the most it may ask for (more is clamped to it) |
@@ -155,6 +155,8 @@ A certificate from a public authority (for a name it can check) works too, and t
 | `i7-7567u` | Intel Core i7-7567U (2017 MacBook Pro) | fitted to measurements: generation within 5% for 40 of its 43 measured runs (mean error 2.4%, largest 7.2%) |
 | `pi5` | Raspberry Pi 5 | estimate from its specifications, not calibrated |
 | `orin-nano` | Jetson Orin Nano 8 GB | estimate from its specifications, not calibrated |
+
+With several requests at once (`AIRT_BATCH`), a pass that carries tokens of several requests is predicted as one pass (`device::multi_pass_seconds`: the weight work for all its tokens together, attention for each request over its own cache), and each request's `sim` counts the whole of every pass it was in, as its wall-clock times count passes shared with others.
 
 The counts are what `cargo run --release --no-default-features -p airt-engine --example calibrate -- --device=NAME` prints for the measurements in the repository (the goal is ±5%). The prediction covers the forward passes only, not tokenizing, sampling or grammar masks.
 

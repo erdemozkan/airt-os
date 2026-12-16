@@ -577,6 +577,30 @@ pub fn pass_seconds(model: &Model, dev: &Device, threads: usize, pos: usize, n: 
     predict(model, dev, threads, pos, n, want).iter().map(PhaseCost::seconds).sum()
 }
 
+/// The predicted seconds of `Engine::forward_multi` with steps of `(pos, tokens, want)`: one
+/// step is `pass_seconds`. With several, every phase but attention and the scores is that of one
+/// pass of all their tokens (the weights are read once for them all; a phase's cost does not
+/// depend on the positions), attention is each step's own (as alone: over its own cache), and
+/// the scores are those of a pass of as many tokens as rows wanted.
+pub fn multi_pass_seconds(model: &Model, dev: &Device, threads: usize, steps: &[(usize, usize, Logits)]) -> f64 {
+    let steps: Vec<(usize, usize, Logits)> = steps.iter().copied().filter(|s| s.1 > 0).collect();
+    match steps[..] {
+        [] => 0.0,
+        [(pos, n, want)] => pass_seconds(model, dev, threads, pos, n, want),
+        _ => {
+            let n: usize = steps.iter().map(|s| s.1).sum();
+            let rows: usize = steps.iter().map(|&(_, n, want)| want.rows(n)).sum();
+            let shared = predict(model, dev, threads, 0, n, Logits::None);
+            let mut secs: f64 = shared.iter().enumerate().filter(|&(p, _)| p != work::ATTENTION).map(|(_, c)| c.seconds()).sum();
+            secs += steps.iter().map(|&(pos, n, _)| predict(model, dev, threads, pos, n, Logits::None)[work::ATTENTION].seconds()).sum::<f64>();
+            if rows > 0 {
+                secs += predict(model, dev, threads, 0, rows, Logits::All)[work::LOGITS].seconds();
+            }
+            secs
+        }
+    }
+}
+
 /// Predicted tokens/s generating `tokens` one at a time from context position `pos`.
 pub fn generation_tok_s(model: &Model, dev: &Device, threads: usize, pos: usize, tokens: usize) -> f64 {
     let secs: f64 = (pos..pos + tokens).map(|p| pass_seconds(model, dev, threads, p, 1, Logits::Last)).sum();

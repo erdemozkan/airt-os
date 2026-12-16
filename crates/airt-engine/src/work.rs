@@ -59,7 +59,15 @@ pub(crate) const LOGITS: usize = 8;
 /// The work of `Engine::forward_batch(model, _, tokens, pos, want)` with
 /// `n = tokens.len()`, per phase.
 pub fn pass_work(model: &Model, pos: usize, n: usize, want: Logits) -> [Work; PHASES] {
+    multi_pass_work(model, &[(pos, n, want)])
+}
+
+/// The work of `Engine::forward_multi` with steps of `(pos, tokens, want)`, per
+/// phase: the matrices once for all the steps' tokens (each weight is read once),
+/// each step's attention over its own positions, and the scores' rows of all.
+pub fn multi_pass_work(model: &Model, steps: &[(usize, usize, Logits)]) -> [Work; PHASES] {
     let mut w = [Work::default(); PHASES];
+    let n: usize = steps.iter().map(|s| s.1).sum();
     if n == 0 {
         return w;
     }
@@ -68,7 +76,7 @@ pub fn pass_work(model: &Model, pos: usize, n: usize, want: Logits) -> [Work; PH
     let (n64, e64) = (n as u64, e as u64);
     let slot = model.kv.slot_bytes() as u64;
     // Positions attended, summed over the batch: token t sees pos + t + 1.
-    let attended = (n * pos + n * (n + 1) / 2) as u64;
+    let attended = steps.iter().map(|&(pos, n, _)| (n * pos + n * (n + 1) / 2) as u64).sum::<u64>();
 
     w[EMBED].weight_bytes = (model.tok_embd.bytes() / model.tok_embd.rows.max(1)) as u64 * n64;
     for l in &model.layers {
@@ -100,11 +108,7 @@ pub fn pass_work(model: &Model, pos: usize, n: usize, want: Logits) -> [Work; PH
         // SwiGLU (an exponential and 3 operations per value).
         w[NORMS].other += n64 * (8 * e64 + 4 * ff as u64);
     }
-    let logit_rows = match want {
-        Logits::None => 0,
-        Logits::Last => 1,
-        Logits::All => n,
-    };
+    let logit_rows: usize = steps.iter().map(|&(_, n, want)| want.rows(n)).sum();
     if logit_rows > 0 {
         w[LOGITS] += Work::matvec(&model.out, logit_rows);
         w[LOGITS].other += 3 * e64 * logit_rows as u64;

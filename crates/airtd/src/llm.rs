@@ -8,11 +8,12 @@
 //! shares every block; the first token it adds to a shared, partly filled
 //! tail block copies that block.
 
-use airt_engine::device::{pass_seconds, Device};
-use airt_engine::infer::{Engine, KvStore, Logits, PhaseTimes, Slots, PHASE_NAMES};
+use airt_engine::device::{multi_pass_seconds, Device};
+use airt_engine::infer::{Engine, KvStore, Logits, PhaseTimes, SeqStep, Slots, PHASE_NAMES};
 use airt_engine::grammar::{GrammarMatcher, TokenTable};
 use airt_engine::json::Json;
 use airt_engine::sample::{stop_scan, Sampler};
+use std::collections::HashSet;
 use std::sync::Arc;
 use airt_engine::model::Model;
 use airt_engine::tokenizer::{Tokenizer, Utf8Stream};
@@ -69,7 +70,14 @@ pub struct Llm {
     /// Whether the current turn needs more new blocks than the pool has free (`plan`): then a
     /// block may evict the least recently used one to stay next to the chain's previous block
     /// (`PagedKvPool::alloc_block_at`), as the pool would evict for this turn anyway.
+    #[cfg_attr(not(test), allow(dead_code))]
     evict_to_place: bool,
+    /// The scores the last serial pass left (`extend`, `refresh_logits`; read by `generate`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    scores: Scores,
+    /// The blocks other running requests hold pinned, while the scheduler works for one
+    /// (`unpin_except`); empty otherwise.
+    pub held: HashSet<BlockId>,
     /// Tokens `generate` drafts at most per pass (`AIRT_DRAFT`, default `DRAFT_TOKENS`; 0: off).
     pub draft_max: usize,
     /// Drafting so far: batched passes, tokens drafted, drafted tokens kept.
@@ -249,10 +257,10 @@ fn take_times(profile: &mut Option<PhaseTimes>) -> Option<PhaseTimes> {
 /// a layer's piece of the next slot follows this one's, so a session in consecutive slots reads
 /// each layer's positions in one contiguous run (`layer_stride` apart from layer to layer).
 struct PoolKv<'a> {
-    /// Held for the whole pass: nothing else can move, evict or replace a block's bytes while
-    /// `bases` points into them. (Read only by the tests.)
-    #[cfg_attr(not(test), allow(dead_code))]
-    pool: &'a mut PagedKvPool,
+    /// The pool, borrowed for the whole pass: nothing else can move, evict or replace a block's
+    /// bytes while `bases` points into them. Several stores (`views`, the chains of one pass)
+    /// share one borrow; each writes only its own private blocks (`Llm::run_pass`).
+    _pool: std::marker::PhantomData<&'a mut PagedKvPool>,
     /// The RAM slot of each of the chain's blocks, looked up once: the blocks are pinned, so
     /// none of them moves. (A map lookup on every read made attention 30-70% slower.) Read
     /// only by the tests now; `bases` is what reads use.
@@ -282,11 +290,23 @@ struct PoolKv<'a> {
 }
 
 // SAFETY: `bases` points into the pool's block buffers, which `PoolKv` borrows mutably for its
-// whole life; reads through `&PoolKv` only read them, and writes need `&mut PoolKv`.
+// whole life; reads through `&PoolKv` only read them, and writes need `&mut PoolKv` (and go only
+// to the chain's own blocks, which no other store of the pass reads or writes).
 unsafe impl Sync for PoolKv<'_> {}
 
 impl<'a> PoolKv<'a> {
+    /// The store of one chain.
+    #[cfg(test)]
     fn new(pool: &'a mut PagedKvPool, blocks: &[BlockId], n_layer: usize, slot_bytes: usize) -> Self {
+        Self::views(pool, &[blocks], n_layer, slot_bytes).pop().expect("one store")
+    }
+
+    /// The stores of several chains for one pass, under one borrow of the pool.
+    fn views(pool: &'a mut PagedKvPool, chains: &[&[BlockId]], n_layer: usize, slot_bytes: usize) -> Vec<Self> {
+        chains.iter().map(|blocks| Self::view(pool, blocks, n_layer, slot_bytes)).collect()
+    }
+
+    fn view(pool: &mut PagedKvPool, blocks: &[BlockId], n_layer: usize, slot_bytes: usize) -> Self {
         let ram_slots: Vec<usize> = blocks.iter().map(|&id| pool.ram_slot_of(id).expect("a pinned cache block left RAM")).collect();
         #[cfg(test)]
         let block_ids = blocks.to_vec();
@@ -316,7 +336,7 @@ impl<'a> PoolKv<'a> {
         Self {
             tokens_per_block,
             block_shift,
-            pool,
+            _pool: std::marker::PhantomData,
             ram_slots,
             bases,
             layer_stride,
@@ -434,16 +454,19 @@ impl Llm {
             }),
             _ => DRAFT_TOKENS,
         };
-        Ok(Self { model, tok, engine, stop, format, default_system, table: None, sim: None, sim_seconds: 0.0, evict_to_place: false, draft_max, draft_stats: (0, 0, 0), #[cfg(test)] passes: Vec::new() })
+        Ok(Self { model, tok, engine, stop, format, default_system, table: None, sim: None, sim_seconds: 0.0, evict_to_place: false, scores: Scores::default(), held: HashSet::new(), draft_max, draft_stats: (0, 0, 0), #[cfg(test)] passes: Vec::new() })
     }
 
-    /// With AIRT_PROFILE: the passes since the last call, as "tokens=N phase=ms ..." (milliseconds
-    /// in each phase, summed over the passes; tokens counts each token of a batch), and start again.
-    /// Without it: None, and profiling stays off.
-    pub fn take_profile(&mut self) -> Option<String> {
-        let p = take_times(&mut self.engine.profile)?;
+    /// Whether every pass is timed (`AIRT_PROFILE`).
+    pub fn profiling(&self) -> bool {
+        self.engine.profile.is_some()
+    }
+
+    /// Profiled passes as "tokens=N phase=ms ..." (milliseconds in each phase, summed over the
+    /// passes; tokens counts each token of a batch).
+    pub fn profile_line(p: &PhaseTimes) -> String {
         let phases: Vec<String> = PHASE_NAMES.iter().zip(p.time).map(|(n, t)| format!("{}={:.3}", n.replace([' ', ','], "_").replace("__", "_"), t.as_secs_f64() * 1e3)).collect();
-        Some(format!("tokens={} {}", p.tokens, phases.join(" ")))
+        format!("tokens={} {}", p.tokens, phases.join(" "))
     }
 
     /// Bytes of one cache block holding `tokens_per_block` tokens.
@@ -532,10 +555,16 @@ impl Llm {
 
     /// Before a turn that adds `adding` tokens to `chain`: whether its new blocks will need more
     /// slots than the pool has free (see `evict_to_place`).
+    #[cfg(test)]
     pub fn plan(&mut self, kv: &PagedKvPool, chain: &Chain, adding: usize) {
+        self.evict_to_place = Self::plan_evict(kv, chain, adding);
+    }
+
+    /// `plan`'s answer, for a request that keeps it itself (`Extend::plan`, `Gen::advance`).
+    pub fn plan_evict(kv: &PagedKvPool, chain: &Chain, adding: usize) -> bool {
         let tpb = kv.config().tokens_per_block;
         let new_blocks = (chain.tokens.len() + adding).div_ceil(tpb).saturating_sub(chain.blocks.len());
-        self.evict_to_place = new_blocks > kv.free_slots();
+        new_blocks > kv.free_slots()
     }
 
     /// Bring every block of `chain` into RAM and keep it there until `unpin`. A block paged back
@@ -553,46 +582,105 @@ impl Llm {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn unpin(kv: &mut PagedKvPool, chain: &Chain) {
-        for &id in &chain.blocks {
+        Self::unpin_except(kv, chain, &HashSet::new());
+    }
+
+    /// `unpin`, but for the blocks in `held` (other running requests' pinned blocks: a block's
+    /// pin is one flag, so a block that chains share stays pinned while one of them runs).
+    pub fn unpin_except(kv: &mut PagedKvPool, chain: &Chain, held: &HashSet<BlockId>) {
+        for &id in chain.blocks.iter().filter(|id| !held.contains(id)) {
             kv.set_pinned(id, false);
         }
     }
 
-    fn forward(&mut self, kv: &mut PagedKvPool, chain: &Chain, token: TokenId, pos: usize, want_logits: bool) -> Result<(), String> {
-        self.forward_batch(kv, chain, &[token], pos, want_logits)
-    }
-
-    /// `tokens` at `pos ..` together; their positions must be in `chain`'s blocks.
-    /// Every forward pass of the daemon runs here (and is counted on the simulated device).
-    fn forward_batch(&mut self, kv: &mut PagedKvPool, chain: &Chain, tokens: &[TokenId], pos: usize, want_logits: bool) -> Result<(), String> {
-        self.forward_want(kv, chain, tokens, pos, if want_logits { Logits::Last } else { Logits::None })
-    }
-
-    /// `forward_batch` with any `Logits` (`All` for a drafted pass).
-    fn forward_want(&mut self, kv: &mut PagedKvPool, chain: &Chain, tokens: &[TokenId], pos: usize, want: Logits) -> Result<(), String> {
-        let mut store = PoolKv::new(kv, &chain.blocks, self.model.cfg.n_layer, self.model.kv.slot_bytes());
-        self.engine.forward_batch(&self.model, &mut store, tokens, pos, want).map_err(|e| e.to_string())?;
+    /// Run one pass of several requests' tokens together (`Engine::forward_multi`): each part's
+    /// tokens on its own chain, whose blocks must hold its positions (pinned, the ones it writes
+    /// its own). Each part's scores, if it asked for any, go to its `scores`, as running it alone
+    /// would leave them. Every forward pass of the daemon runs here.
+    ///
+    /// The simulated device counts the pass once (`device::multi_pass_seconds`: the weights are
+    /// read once for every part's tokens, each part's attention is its own), in `sim_seconds`,
+    /// and the whole pass's time in each part's `sim_seconds`: the time that part waited on the
+    /// device. With `AIRT_PROFILE`, each part with a `profile` gets the pass's times and work
+    /// added, and its own tokens counted.
+    pub fn run_pass(&mut self, kv: &mut PagedKvPool, parts: &mut [PassPart]) -> Result<(), String> {
+        let (n_layer, slot_bytes, v) = (self.model.cfg.n_layer, self.model.kv.slot_bytes(), self.model.cfg.n_vocab);
+        {
+            let chains: Vec<&[BlockId]> = parts.iter().map(|p| &p.chain.blocks[..]).collect();
+            let mut views = PoolKv::views(kv, &chains, n_layer, slot_bytes);
+            let mut steps: Vec<SeqStep> = views
+                .iter_mut()
+                .zip(parts.iter())
+                .map(|(view, p)| SeqStep { kv: view as &mut dyn KvStore, tokens: &p.need.tokens, pos: p.need.pos, want: p.need.want })
+                .collect();
+            self.engine.forward_multi(&self.model, &mut steps).map_err(|e| e.to_string())?;
+        }
+        if let [only] = parts {
+            // One part: its rows are the whole buffer, handed over rather than copied.
+            if only.need.want.rows(only.need.tokens.len()) > 0 {
+                std::mem::swap(&mut self.engine.logits_all, &mut only.scores.rows);
+                only.scores.row = 0;
+            }
+        } else {
+            let mut row = 0;
+            for p in parts.iter_mut() {
+                let rows = p.need.want.rows(p.need.tokens.len());
+                if rows > 0 {
+                    p.scores.rows.clear();
+                    p.scores.rows.extend_from_slice(&self.engine.logits_all[row * v..(row + rows) * v]);
+                    p.scores.row = 0;
+                }
+                row += rows;
+            }
+        }
         if self.sim.is_some() {
-            self.count_sim(pos, tokens.len(), want);
+            self.count_sim(parts);
+        }
+        if parts.iter().any(|p| p.profile.is_some()) {
+            if let Some(t) = take_times(&mut self.engine.profile) {
+                for p in parts.iter_mut() {
+                    if let Some(acc) = p.profile.as_deref_mut() {
+                        add_times(acc, &t, p.need.tokens.len());
+                    }
+                }
+            }
         }
         #[cfg(test)]
-        self.passes.push((pos, tokens.len(), want));
+        self.passes.extend(parts.iter().map(|p| (p.need.pos, p.need.tokens.len(), p.need.want)));
         Ok(())
     }
 
     /// Add one pass's time on the simulated device (out of line: kept off the pass's own code).
     #[inline(never)]
-    fn count_sim(&mut self, pos: usize, n: usize, want: Logits) {
+    fn count_sim(&mut self, parts: &mut [PassPart]) {
         if let Some(sim) = &self.sim {
-            self.sim_seconds += pass_seconds(&self.model, &sim.dev, sim.threads, pos, n, want);
+            let shape: Vec<(usize, usize, Logits)> = parts.iter().map(|p| (p.need.pos, p.need.tokens.len(), p.need.want)).collect();
+            let secs = multi_pass_seconds(&self.model, &sim.dev, sim.threads, &shape);
+            self.sim_seconds += secs;
+            for p in parts.iter_mut() {
+                *p.sim_seconds += secs;
+            }
         }
+    }
+
+    /// One pass of one chain (the serial calls: `extend`, `generate`, `refresh_logits`), its
+    /// scores into `self.scores`.
+    #[cfg(test)]
+    fn run_alone(&mut self, kv: &mut PagedKvPool, chain: &Chain, need: &PassNeed) -> Result<(), String> {
+        let mut scores = std::mem::take(&mut self.scores);
+        let mut sim = 0.0;
+        let result = self.run_pass(kv, &mut [PassPart { chain, need, scores: &mut scores, sim_seconds: &mut sim, profile: None }]);
+        self.scores = scores;
+        result
     }
 
     /// Append `new` to a pinned chain. Whole blocks that another session already
     /// computed are shared; every other token runs through the model. With
-    /// `want_logits` the scores for the token after the last one are left in
-    /// `self.logits()` (so the block holding that last token is always computed).
+    /// `want_logits` the scores for the token after the last one are left for `generate`
+    /// (so the block holding that last token is always computed).
+    #[cfg(test)]
     pub fn extend(&mut self, kv: &mut PagedKvPool, chain: &mut Chain, new: &[TokenId], want_logits: bool) -> Result<Grow, String> {
         self.extend_until(kv, chain, new, want_logits, &mut || false)
     }
@@ -601,102 +689,31 @@ impl Llm {
     /// true stops it with `PROMPT_CANCELLED`. The chain is then consistent up to the tokens
     /// computed so far. The batches are the same as `extend`'s, so the numbers are too (and
     /// the engine's numbers do not depend on the batches anyway).
+    #[cfg(test)]
     pub fn extend_until(&mut self, kv: &mut PagedKvPool, chain: &mut Chain, new: &[TokenId], want_logits: bool, cancelled: &mut dyn FnMut() -> bool) -> Result<Grow, String> {
-        let tpb = kv.config().tokens_per_block;
-        let (n_ctx, n_vocab) = (self.model.cfg.n_ctx, self.model.cfg.n_vocab);
-        if let Some(bad) = new.iter().find(|t| **t as usize >= n_vocab) {
-            return Err(format!("token {bad} is outside the model's vocabulary of {n_vocab}"));
+        let mut ext = Extend::new(new.to_vec(), want_logits);
+        let evict = self.evict_to_place;
+        while let Some(need) = ext.plan(self, kv, chain, evict, cancelled)? {
+            self.run_alone(kv, chain, &need)?;
+            ext.done(kv, chain)?;
         }
-        let mut grow = Grow::default();
-        let mut tail_is_ours = false;
-        let mut i = 0;
-        while i < new.len() {
-            if cancelled() {
-                return Err(PROMPT_CANCELLED.to_string());
-            }
-            let pos = chain.tokens.len();
-            if pos >= n_ctx {
-                return Err(format!("the session is full ({n_ctx} tokens, the model's context length)"));
-            }
-            if pos.is_multiple_of(tpb) {
-                let left = new.len() - i;
-                if left >= tpb && !(want_logits && left == tpb) {
-                    let hash = PagedKvPool::hash_prefix(chain.rolling_hash, &new[i..i + tpb]);
-                    if let Some(id) = kv.lookup_or_reuse_prefix(hash, chain.blocks.last().copied(), &new[i..i + tpb]) {
-                        if let Err(e) = kv.ensure_in_ram_at(id, next_place(chain), self.evict_to_place) {
-                            // The lookup took a reference for the chain, which does not get the block.
-                            kv.release_block(id);
-                            return Err(e.to_string());
-                        }
-                        kv.set_pinned(id, true);
-                        chain.blocks.push(id);
-                        chain.tokens.extend_from_slice(&new[i..i + tpb]);
-                        chain.rolling_hash = hash;
-                        grow.reused += tpb;
-                        i += tpb;
-                        continue;
-                    }
-                }
-                // After the chain's last block, so its positions stay contiguous in the pool.
-                let id = kv.alloc_block_at(next_place(chain), self.evict_to_place, None).map_err(|e| e.to_string())?;
-                kv.set_pinned(id, true);
-                chain.blocks.push(id);
-                tail_is_ours = true;
-            } else if !tail_is_ours {
-                self.own_block(kv, chain, chain.blocks.len() - 1)?;
-                tail_is_ours = true;
-            }
-            // The tokens up to the end of this block, in one batch...
-            let mut run = (tpb - pos % tpb).min(new.len() - i).min(n_ctx - pos);
-            // ...with the blocks after it that would be computed anyway, up to `PASS_TOKENS`.
-            let mut hash = chain.rolling_hash;
-            while (pos + run).is_multiple_of(tpb) && i + run < new.len() && pos + run < n_ctx {
-                let left = new.len() - (i + run);
-                let more = tpb.min(left).min(n_ctx - (pos + run));
-                if run + more > PASS_TOKENS || (run + more) * self.model.cfg.n_head * (pos + run + more) * 4 > PASS_SCORE_BYTES {
-                    break;
-                }
-                // The hash of the block that the pass fills last so far: its tokens from
-                // before the pass (the chain ends at `pos`), then from `new`.
-                let block = pos + run - tpb;
-                let tokens: Vec<TokenId> = chain.tokens[block.min(pos)..].iter().chain(&new[i + block.saturating_sub(pos)..i + run]).copied().collect();
-                hash = PagedKvPool::hash_prefix(hash, &tokens);
-                // A block that the next turn of the loop could take from another session
-                // ends the pass (see the reuse above; no registered hash: no reuse).
-                if left >= tpb && !(want_logits && left == tpb) && kv.has_prefix(PagedKvPool::hash_prefix(hash, &new[i + run..i + run + tpb])) {
-                    break;
-                }
-                // Out of room: the pass stops here, the next turn of the loop finds out.
-                let Ok(id) = kv.alloc_block_at(next_place(chain), self.evict_to_place, None) else { break };
-                kv.set_pinned(id, true);
-                chain.blocks.push(id);
-                run += more;
-            }
-            let last = i + run == new.len();
-            self.forward_batch(kv, chain, &new[i..i + run], pos, want_logits && last)?;
-            chain.tokens.extend_from_slice(&new[i..i + run]);
-            grow.computed += run;
-            i += run;
-
-            // Each block the pass filled, in order, under its prefix hash.
-            let n = chain.tokens.len();
-            for end in (pos / tpb + 1..=n / tpb).map(|b| b * tpb) {
-                Self::register_block(kv, chain, end)?;
-                tail_is_ours = false;
-            }
-        }
-        Ok(grow)
+        Ok(ext.grow())
     }
 
     /// Register the chain's block that ends at token `end` (a multiple of the block size,
     /// at most the chain's length) under its prefix hash, chaining `rolling_hash`.
     fn register_block(kv: &mut PagedKvPool, chain: &mut Chain, end: usize) -> Result<(), String> {
         let tpb = kv.config().tokens_per_block;
-        let hash = PagedKvPool::hash_prefix(chain.rolling_hash, &chain.tokens[end - tpb..end]);
+        let before = chain.rolling_hash;
+        let hash = PagedKvPool::hash_prefix(before, &chain.tokens[end - tpb..end]);
         chain.rolling_hash = hash;
-        if !kv.has_prefix(hash) {
-            let b = end / tpb;
-            let parent = b.checked_sub(2).map(|i| chain.blocks[i]);
+        let b = end / tpb;
+        let parent = b.checked_sub(2).map(|i| chain.blocks[i]);
+        // Only after the block the index has for the prefix before it: a lookup follows one
+        // chain, so two chains that made the same blocks at once (requests running together)
+        // must not each register some of them.
+        let follows = parent.is_none_or(|p| kv.block_meta(p).is_some_and(|m| m.prefix_hash == Some(before)));
+        if follows && !kv.has_prefix(hash) {
             kv.register_prefix(chain.blocks[b - 1], hash, parent, &chain.tokens[end - tpb..end]).map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -714,7 +731,7 @@ impl Llm {
 
     /// Give back the blocks past the chain's tokens: ones a drafted pass took for drafted
     /// tokens that the model did not keep (no prefix hash was registered for them).
-    fn trim_blocks(kv: &mut PagedKvPool, chain: &mut Chain) {
+    pub fn trim_blocks(kv: &mut PagedKvPool, chain: &mut Chain) {
         let need = chain.tokens.len().div_ceil(kv.config().tokens_per_block);
         while chain.blocks.len() > need {
             let id = chain.blocks.pop().expect("more blocks than needed");
@@ -723,55 +740,9 @@ impl Llm {
         }
     }
 
-    /// Run `next` and the drafted tokens after it in one pass (`Logits::All`), appending only
-    /// `next` to the chain: the drafted tokens' keys and values sit past its end until the model
-    /// agrees with them (`commit`) or the next pass overwrites them. Leaves the scores after
-    /// `next` in `self.engine.logits`, and those after each drafted token in `logits_all`.
-    /// `draft` is cut to the blocks there is room for without evicting.
-    fn draft_pass(&mut self, kv: &mut PagedKvPool, chain: &mut Chain, next: TokenId, draft: &mut Vec<TokenId>) -> Result<(), String> {
-        let tpb = kv.config().tokens_per_block;
-        let pos = chain.tokens.len();
-        debug_assert_eq!(chain.blocks.len(), pos.div_ceil(tpb));
-        // `next`'s own block, as `extend` would get it.
-        if pos.is_multiple_of(tpb) {
-            let id = kv.alloc_block_at(next_place(chain), self.evict_to_place, None).map_err(|e| e.to_string())?;
-            kv.set_pinned(id, true);
-            chain.blocks.push(id);
-        } else {
-            self.own_block(kv, chain, chain.blocks.len() - 1)?;
-        }
-        // Blocks for the drafted tokens: only free ones, never evicting for a guess (and none when
-        // the turn is short of room, so `extend` places its blocks as it would have).
-        while chain.blocks.len() * tpb < pos + 1 + draft.len() {
-            let room = !self.evict_to_place && kv.free_slots() > 0;
-            match room.then(|| kv.alloc_block_at(next_place(chain), false, None)) {
-                Some(Ok(id)) => {
-                    kv.set_pinned(id, true);
-                    chain.blocks.push(id);
-                }
-                _ => {
-                    draft.truncate(chain.blocks.len() * tpb - pos - 1);
-                    break;
-                }
-            }
-        }
-        let mut batch = Vec::with_capacity(1 + draft.len());
-        batch.push(next);
-        batch.extend_from_slice(draft);
-        let want = if draft.is_empty() { Logits::Last } else { Logits::All };
-        self.forward_want(kv, chain, &batch, pos, want)?;
-        Self::commit(kv, chain, next)?;
-        if !draft.is_empty() {
-            let v = self.model.cfg.n_vocab;
-            self.engine.logits.copy_from_slice(&self.engine.logits_all[..v]);
-            self.draft_stats.0 += 1;
-            self.draft_stats.1 += draft.len();
-        }
-        Ok(())
-    }
-
     /// Make block `index` of the chain private to it (copying it if it is shared).
-    fn own_block(&mut self, kv: &mut PagedKvPool, chain: &mut Chain, index: usize) -> Result<(), String> {
+    /// The block it leaves stays pinned if it is in `held` (see `unpin_except`).
+    fn own_block(kv: &mut PagedKvPool, chain: &mut Chain, index: usize, held: &HashSet<BlockId>) -> Result<(), String> {
         let old = chain.blocks[index];
         // Already private and in RAM (the usual case for each generated token): nothing to do.
         if kv.block_meta(old).is_some_and(|m| m.ref_count == 1 && matches!(m.tier, BlockTier::Ram(_))) {
@@ -780,56 +751,35 @@ impl Llm {
         let before = index.checked_sub(1).map(|i| chain.blocks[i]);
         let new = kv.ensure_writable_after(old, before).map_err(|e| e.to_string())?;
         if new != old {
-            kv.set_pinned(old, false);
+            if !held.contains(&old) {
+                kv.set_pinned(old, false);
+            }
             kv.set_pinned(new, true);
             chain.blocks[index] = new;
         }
         Ok(())
     }
 
-    /// Compute the scores for the token after the chain's last one (needed when a
-    /// session whose tokens were all appended without them is asked to generate).
-    pub fn refresh_logits(&mut self, kv: &mut PagedKvPool, chain: &mut Chain) -> Result<(), String> {
+    /// Before the pass that computes the scores for the token after the chain's last one
+    /// (needed when a session whose tokens were all appended without them is asked to
+    /// generate): the pass, which rewrites the last token's keys and values with the same numbers.
+    pub fn refresh_pass(kv: &mut PagedKvPool, chain: &mut Chain, held: &HashSet<BlockId>) -> Result<PassNeed, String> {
         let Some(&last) = chain.tokens.last() else {
             return Err("the session has no tokens to continue from".into());
         };
         let pos = chain.tokens.len() - 1;
-        // The pass rewrites the last token's keys and values with the same numbers.
-        self.own_block(kv, chain, pos / kv.config().tokens_per_block)?;
-        self.forward(kv, chain, last, pos, true)
+        Self::own_block(kv, chain, pos / kv.config().tokens_per_block, held)?;
+        Ok(PassNeed { tokens: vec![last], pos, want: Logits::Last })
     }
 
     /// Generate up to `max_tokens` after the chain (whose next-token scores must be
-    /// current), appending them to it. `on_text` gets each piece of text as it is ready and
-    /// returns whether anyone still wants more: false ends generation ("cancelled").
-    /// Returns the tokens, the text, and why it stopped.
-    ///
-    /// Without a grammar, up to `draft_max` tokens are drafted from the context (prompt lookup,
-    /// `airt_engine::draft`) and run in one pass with the picked token. The sampler then picks
-    /// each next token as it would one at a time (the same scores, as the engine's numbers do
-    /// not depend on the batch, the same history, one call per token); a pick that equals the
-    /// drafted token is already computed, the first that differs is the next token and the
-    /// drafted tokens after it are dropped. So the tokens, text, stop, cache and the sampler's
-    /// state are the same as without drafting.
+    /// current: left by `extend`), appending them to it. `on_text` gets each piece of text as it
+    /// is ready and returns whether anyone still wants more: false ends generation
+    /// ("cancelled"). Returns the tokens, the text, and why it stopped. (`Gen` step by step,
+    /// each pass run alone.)
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub fn generate(
-        &mut self,
-        kv: &mut PagedKvPool,
-        chain: &mut Chain,
-        max_tokens: usize,
-        sampler: &mut Sampler,
-        stops: &[&str],
-        grammar: Option<&mut GrammarMatcher>,
-        on_text: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<(Vec<TokenId>, String, &'static str), String> {
-        let result = self.generate_drafting(kv, chain, max_tokens, sampler, stops, grammar, on_text);
-        // Drafted tokens past the end (a stop or an error in a drafted run) give their blocks back.
-        Self::trim_blocks(kv, chain);
-        result
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn generate_drafting(
         &mut self,
         kv: &mut PagedKvPool,
         chain: &mut Chain,
@@ -839,132 +789,30 @@ impl Llm {
         mut grammar: Option<&mut GrammarMatcher>,
         on_text: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(Vec<TokenId>, String, &'static str), String> {
-        let (n_ctx, n_vocab, n_head) = (self.model.cfg.n_ctx, self.model.cfg.n_vocab, self.model.cfg.n_head);
-        // A grammar's matcher would have to walk ahead and back over drafted tokens: no drafting.
-        let drafting = self.draft_max > 0 && grammar.is_none();
-        let mut out = Vec::new();
-        let mut text = String::new();
-        let mut emitted = 0;
-        let mut utf8 = Utf8Stream::default();
-        let mut bytes = Vec::new();
-        // Drafted tokens whose keys and values the last pass wrote past the chain's end; the
-        // first `kept` of them the model agreed with.
-        let mut ahead: Vec<TokenId> = Vec::new();
-        let mut kept = 0;
-        // Tokens the next draft may have: down to what the last draft got right plus one when
-        // the model differed (a rejected pass costs more the more tokens it has, so prose that
-        // drafts now and then stays near one token per pass), doubling while drafts are right.
-        let mut cap = self.draft_max;
-        let stop = loop {
-            if out.len() >= max_tokens {
-                break "max_tokens";
-            }
-            if chain.tokens.len() >= n_ctx {
-                break "context";
-            }
-            let next = match grammar.as_deref_mut() {
-                None => sampler.pick(&self.engine.logits, &chain.tokens, None),
-                Some(m) => match m.next().map_err(|e| e.to_string())? {
-                    // The value is complete and nothing may follow it.
-                    None => break "grammar",
-                    Some(mask) => sampler.pick(&self.engine.logits, &chain.tokens, Some(mask)),
-                },
-            };
-            // Already computed: the drafted token at this position, which the model agrees with.
-            let computed = ahead.get(kept) == Some(&next);
-            if computed {
-                kept += 1;
-                self.draft_stats.2 += 1;
-                if kept == ahead.len() {
-                    cap = (cap * 2).min(self.draft_max);
+        let mut gen = Gen::new(self, max_tokens, grammar.is_some());
+        let evict = self.evict_to_place;
+        let mut scores = std::mem::take(&mut self.scores);
+        let result = loop {
+            let step = gen.advance(self, kv, chain, &mut scores, sampler, grammar.as_deref_mut(), stops, evict, on_text);
+            match step {
+                Ok(GenStep::Pass(need)) => {
+                    let mut sim = 0.0;
+                    let ran = self.run_pass(kv, &mut [PassPart { chain, need: &need, scores: &mut scores, sim_seconds: &mut sim, profile: None }]);
+                    if let Err(e) = ran.and_then(|()| gen.after_pass(self, kv, chain)) {
+                        break Err(e);
+                    }
                 }
-            } else if kept < ahead.len() {
-                // The model differs: the rest of the draft goes, with any block it alone took.
-                cap = kept + 1;
-                ahead.clear();
-                kept = 0;
-                Self::trim_blocks(kv, chain);
-            }
-            if let Some(m) = grammar.as_deref_mut() {
-                m.accept(next).map_err(|e| e.to_string())?;
-            }
-            if self.is_stop(next) {
-                self.append(kv, chain, next, computed)?;
-                break "eos";
-            }
-            out.push(next);
-            bytes.clear();
-            // Markers the model emits (a stray `<|im_start|>`) count as tokens but are not text.
-            if !self.tok.is_control(next) {
-                self.tok.token_bytes(next, &mut bytes);
-            }
-            text.push_str(&utf8.push(&bytes));
-            // Give out what cannot be the start of a stop string; end at one.
-            let (stop_at, safe) = stop_scan(&text, emitted, stops);
-            let mut listening = true;
-            if safe > emitted {
-                listening = on_text(&text[emitted..safe]);
-                emitted = safe;
-            }
-            if let Some(at) = stop_at {
-                text.truncate(at);
-                self.append(kv, chain, next, computed)?;
-                break "stop";
-            }
-            if !listening {
-                // Keep the token (its text went out) without computing what would follow it.
-                self.append(kv, chain, next, computed)?;
-                break "cancelled";
-            }
-            let more = out.len() < max_tokens && chain.tokens.len() + 1 < n_ctx;
-            if computed {
-                Self::commit(kv, chain, next)?;
-                if more {
-                    // The scores after it, from the drafted pass.
-                    self.engine.logits.copy_from_slice(&self.engine.logits_all[kept * n_vocab..(kept + 1) * n_vocab]);
-                }
-                continue;
-            }
-            let draft = if drafting && more { self.draft_after(chain, next, cap.min(max_tokens - out.len()), n_ctx, n_head) } else { Vec::new() };
-            if draft.is_empty() {
-                self.extend(kv, chain, &[next], more)?;
-            } else {
-                ahead = draft;
-                kept = 0;
-                self.draft_pass(kv, chain, next, &mut ahead)?;
+                Ok(GenStep::Done(stop)) => break Ok(stop),
+                Err(e) => break Err(e),
             }
         };
-        if stop != "stop" {
-            text.push_str(&utf8.finish());
-            if text.len() > emitted && stop != "cancelled" {
-                on_text(&text[emitted..]);
-            }
-        }
-        Ok((out, text, stop))
-    }
-
-    /// Append a picked token whose scores after it are not wanted: run it, unless a drafted
-    /// pass already did.
-    fn append(&mut self, kv: &mut PagedKvPool, chain: &mut Chain, next: TokenId, computed: bool) -> Result<(), String> {
-        if computed {
-            Self::commit(kv, chain, next)
-        } else {
-            self.extend(kv, chain, &[next], false).map(|_| ())
-        }
-    }
-
-    /// The cache bytes of the chain's tokens, layer by layer (for the tests).
-    #[cfg(test)]
-    pub(crate) fn cache_bytes(&self, kv: &mut PagedKvPool, chain: &Chain) -> Vec<u8> {
-        let (n_layer, slot_bytes) = (self.model.cfg.n_layer, self.model.kv.slot_bytes());
-        let store = PoolKv::new(kv, &chain.blocks, n_layer, slot_bytes);
-        let mut out = Vec::new();
-        for layer in 0..n_layer {
-            for pos in 0..chain.tokens.len() {
-                out.extend_from_slice(store.slot(layer, pos));
-            }
-        }
-        out
+        self.scores = scores;
+        // Drafted tokens past the end (a stop or an error in a drafted run) give their blocks back.
+        Self::trim_blocks(kv, chain);
+        result.map(|stop| {
+            let (out, text) = gen.into_reply();
+            (out, text, stop)
+        })
     }
 
     /// The tokens drafted after the chain and `next` (prompt lookup, `DRAFT_MIN_MATCH` tokens
@@ -985,6 +833,486 @@ impl Llm {
         chain.tokens.pop();
         draft
     }
+
+    /// The cache bytes of the chain's tokens, layer by layer (for the tests).
+    #[cfg(test)]
+    pub(crate) fn cache_bytes(&self, kv: &mut PagedKvPool, chain: &Chain) -> Vec<u8> {
+        let (n_layer, slot_bytes) = (self.model.cfg.n_layer, self.model.kv.slot_bytes());
+        let store = PoolKv::new(kv, &chain.blocks, n_layer, slot_bytes);
+        let mut out = Vec::new();
+        for layer in 0..n_layer {
+            for pos in 0..chain.tokens.len() {
+                out.extend_from_slice(store.slot(layer, pos));
+            }
+        }
+        out
+    }
+}
+
+/// A forward pass one request needs: its tokens at positions `pos ..` of its chain, and the
+/// scores wanted after them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassNeed {
+    pub tokens: Vec<TokenId>,
+    pub pos: usize,
+    pub want: Logits,
+}
+
+/// The scores a request's last pass left it: rows of `n_vocab`, and the row of the token it
+/// samples from next (after a drafted pass, the row after the last drafted token kept).
+#[derive(Default)]
+pub struct Scores {
+    pub rows: Vec<f32>,
+    pub row: usize,
+}
+
+impl Scores {
+    pub fn current(&self, n_vocab: usize) -> &[f32] {
+        &self.rows[self.row * n_vocab..(self.row + 1) * n_vocab]
+    }
+}
+
+/// One request's part of a pass (`Llm::run_pass`).
+pub struct PassPart<'c> {
+    pub chain: &'c Chain,
+    pub need: &'c PassNeed,
+    pub scores: &'c mut Scores,
+    /// Seconds of the passes this request took part in, on the simulated device.
+    pub sim_seconds: &'c mut f64,
+    /// With `AIRT_PROFILE`: the times and work of the passes this request took part in.
+    pub profile: Option<&'c mut PhaseTimes>,
+}
+
+/// Add one pass's times and work (`t`) to a request's, and its own `tokens`.
+fn add_times(acc: &mut PhaseTimes, t: &PhaseTimes, tokens: usize) {
+    for i in 0..PHASE_NAMES.len() {
+        acc.time[i] += t.time[i];
+        acc.ticks[i] += t.ticks[i];
+        acc.work[i] += t.work[i];
+    }
+    acc.tokens += tokens as u64;
+}
+
+/// Appending tokens to a chain (`Llm::extend`), a pass at a time: `plan` does the block
+/// bookkeeping up to the next pass and says what it runs; after the pass ran, `done` appends
+/// its tokens. A `plan` that fails changes nothing that a later call cannot go on from (a
+/// block it could not get is asked for again), so a request short of RAM can wait and try
+/// again.
+pub struct Extend {
+    new: Vec<TokenId>,
+    want_logits: bool,
+    /// Tokens of `new` appended so far.
+    i: usize,
+    grow: Grow,
+    /// Whether the chain's partly filled last block is already private to it.
+    tail_is_ours: bool,
+    /// Tokens of the pass that `plan` planned.
+    run: usize,
+    checked: bool,
+}
+
+impl Extend {
+    pub fn new(new: Vec<TokenId>, want_logits: bool) -> Self {
+        Self { new, want_logits, i: 0, grow: Grow::default(), tail_is_ours: false, run: 0, checked: false }
+    }
+
+    pub fn grow(&self) -> Grow {
+        self.grow
+    }
+
+    /// Up to the next pass (asking `cancelled` before each batch): its tokens, position and
+    /// scores, or None when every token is in the chain. `evict`: see `Llm::plan`.
+    pub fn plan(&mut self, llm: &Llm, kv: &mut PagedKvPool, chain: &mut Chain, evict: bool, cancelled: &mut dyn FnMut() -> bool) -> Result<Option<PassNeed>, String> {
+        let tpb = kv.config().tokens_per_block;
+        let (n_ctx, n_vocab, n_head) = (llm.model.cfg.n_ctx, llm.model.cfg.n_vocab, llm.model.cfg.n_head);
+        let new = &self.new;
+        if !self.checked {
+            if let Some(bad) = new.iter().find(|t| **t as usize >= n_vocab) {
+                return Err(format!("token {bad} is outside the model's vocabulary of {n_vocab}"));
+            }
+            self.checked = true;
+        }
+        let want_logits = self.want_logits;
+        while self.i < new.len() {
+            let i = self.i;
+            if cancelled() {
+                return Err(PROMPT_CANCELLED.to_string());
+            }
+            let pos = chain.tokens.len();
+            if pos >= n_ctx {
+                return Err(format!("the session is full ({n_ctx} tokens, the model's context length)"));
+            }
+            if pos.is_multiple_of(tpb) {
+                let left = new.len() - i;
+                if left >= tpb && !(want_logits && left == tpb) {
+                    let hash = PagedKvPool::hash_prefix(chain.rolling_hash, &new[i..i + tpb]);
+                    if let Some(id) = kv.lookup_or_reuse_prefix(hash, chain.blocks.last().copied(), &new[i..i + tpb]) {
+                        if let Err(e) = kv.ensure_in_ram_at(id, next_place(chain), evict) {
+                            // The lookup took a reference for the chain, which does not get the block.
+                            kv.release_block(id);
+                            return Err(e.to_string());
+                        }
+                        kv.set_pinned(id, true);
+                        chain.blocks.push(id);
+                        chain.tokens.extend_from_slice(&new[i..i + tpb]);
+                        chain.rolling_hash = hash;
+                        self.grow.reused += tpb;
+                        self.i += tpb;
+                        continue;
+                    }
+                }
+                // After the chain's last block, so its positions stay contiguous in the pool.
+                let id = kv.alloc_block_at(next_place(chain), evict, None).map_err(|e| e.to_string())?;
+                kv.set_pinned(id, true);
+                chain.blocks.push(id);
+                self.tail_is_ours = true;
+            } else if !self.tail_is_ours {
+                Llm::own_block(kv, chain, chain.blocks.len() - 1, &llm.held)?;
+                self.tail_is_ours = true;
+            }
+            // The tokens up to the end of this block, in one batch...
+            let mut run = (tpb - pos % tpb).min(new.len() - i).min(n_ctx - pos);
+            // ...with the blocks after it that would be computed anyway, up to `PASS_TOKENS`.
+            let mut hash = chain.rolling_hash;
+            while (pos + run).is_multiple_of(tpb) && i + run < new.len() && pos + run < n_ctx {
+                let left = new.len() - (i + run);
+                let more = tpb.min(left).min(n_ctx - (pos + run));
+                if run + more > PASS_TOKENS || (run + more) * n_head * (pos + run + more) * 4 > PASS_SCORE_BYTES {
+                    break;
+                }
+                // The hash of the block that the pass fills last so far: its tokens from
+                // before the pass (the chain ends at `pos`), then from `new`.
+                let block = pos + run - tpb;
+                let tokens: Vec<TokenId> = chain.tokens[block.min(pos)..].iter().chain(&new[i + block.saturating_sub(pos)..i + run]).copied().collect();
+                hash = PagedKvPool::hash_prefix(hash, &tokens);
+                // A block that the next turn of the loop could take from another session
+                // ends the pass (see the reuse above; no registered hash: no reuse).
+                if left >= tpb && !(want_logits && left == tpb) && kv.has_prefix(PagedKvPool::hash_prefix(hash, &new[i + run..i + run + tpb])) {
+                    break;
+                }
+                // Out of room: the pass stops here, the next turn of the loop finds out.
+                let Ok(id) = kv.alloc_block_at(next_place(chain), evict, None) else { break };
+                kv.set_pinned(id, true);
+                chain.blocks.push(id);
+                run += more;
+            }
+            let last = i + run == new.len();
+            self.run = run;
+            return Ok(Some(PassNeed { tokens: new[i..i + run].to_vec(), pos, want: if want_logits && last { Logits::Last } else { Logits::None } }));
+        }
+        Ok(None)
+    }
+
+    /// After the pass `plan` planned: its tokens join the chain, and each block it filled is
+    /// registered under its prefix hash.
+    pub fn done(&mut self, kv: &mut PagedKvPool, chain: &mut Chain) -> Result<(), String> {
+        let tpb = kv.config().tokens_per_block;
+        let pos = chain.tokens.len();
+        chain.tokens.extend_from_slice(&self.new[self.i..self.i + self.run]);
+        self.grow.computed += self.run;
+        self.i += self.run;
+        self.run = 0;
+        let n = chain.tokens.len();
+        for end in (pos / tpb + 1..=n / tpb).map(|b| b * tpb) {
+            Llm::register_block(kv, chain, end)?;
+            self.tail_is_ours = false;
+        }
+        Ok(())
+    }
+}
+
+/// What `Gen::advance` asks for next.
+pub enum GenStep {
+    /// A pass to run, then `Gen::after_pass`.
+    Pass(PassNeed),
+    /// Generation ended, for this reason.
+    Done(&'static str),
+}
+
+/// The pass a picked token needs.
+enum Pending {
+    /// The token alone, as `extend` runs it (`Extend` of one token).
+    One(Extend),
+    /// The token with drafted tokens after it, in one pass (`Logits::All`), appending only the
+    /// token to the chain: the drafted tokens' keys and values sit past its end until the model
+    /// agrees with them (`commit`) or the next pass overwrites them.
+    Draft { next: TokenId, draft: Vec<TokenId> },
+}
+
+/// Generating a reply, a pass at a time (`Llm::generate`): `advance` picks tokens from the
+/// current scores, streams their text and does the block bookkeeping, up to the next pass it
+/// needs; after the pass ran, `after_pass` appends to the chain. The sampler, the grammar and
+/// every decision are the same as one call that runs each pass as it goes.
+///
+/// Without a grammar, up to `draft_max` tokens are drafted from the context (prompt lookup,
+/// `airt_engine::draft`) and run in one pass with the picked token. The sampler then picks
+/// each next token as it would one at a time (the same scores, as the engine's numbers do
+/// not depend on the batch, the same history, one call per token); a pick that equals the
+/// drafted token is already computed, the first that differs is the next token and the
+/// drafted tokens after it are dropped. So the tokens, text, stop, cache and the sampler's
+/// state are the same as without drafting.
+pub struct Gen {
+    max_tokens: usize,
+    /// A grammar's matcher would have to walk ahead and back over drafted tokens: no drafting.
+    drafting: bool,
+    out: Vec<TokenId>,
+    text: String,
+    emitted: usize,
+    utf8: Utf8Stream,
+    bytes: Vec<u8>,
+    /// Drafted tokens whose keys and values the last pass wrote past the chain's end; the
+    /// first `kept` of them the model agreed with.
+    ahead: Vec<TokenId>,
+    kept: usize,
+    /// Tokens the next draft may have: down to what the last draft got right plus one when
+    /// the model differed (a rejected pass costs more the more tokens it has, so prose that
+    /// drafts now and then stays near one token per pass), doubling while drafts are right.
+    cap: usize,
+    /// The pass the last picked token needs, until it has run.
+    pending: Option<Pending>,
+    /// After the pending pass: generation ends, for this reason (the stop token's pass)...
+    then_end: Option<&'static str>,
+    /// ...which it now has: the next `advance` ends it.
+    end_now: Option<&'static str>,
+    ended: Option<&'static str>,
+    /// This reply's drafting: batched passes, tokens drafted, drafted tokens kept.
+    pub draft_stats: (usize, usize, usize),
+}
+
+impl Gen {
+    pub fn new(llm: &Llm, max_tokens: usize, grammar: bool) -> Self {
+        Self {
+            max_tokens,
+            drafting: llm.draft_max > 0 && !grammar,
+            out: Vec::new(),
+            text: String::new(),
+            emitted: 0,
+            utf8: Utf8Stream::default(),
+            bytes: Vec::new(),
+            ahead: Vec::new(),
+            kept: 0,
+            cap: llm.draft_max,
+            pending: None,
+            then_end: None,
+            end_now: None,
+            ended: None,
+            draft_stats: (0, 0, 0),
+        }
+    }
+
+    /// The tokens and text so far.
+    pub fn into_reply(self) -> (Vec<TokenId>, String) {
+        (self.out, self.text)
+    }
+
+    /// Pick tokens until one needs a pass, or generation ends; or (re)try the bookkeeping of the
+    /// pass the last pick needs. `scores` are the request's current ones (the chain's next
+    /// token's). An error leaves a picked token's pass pending: when the error is that RAM
+    /// is short (`OUT_OF_RAM`), a later call can try it again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance(
+        &mut self,
+        llm: &mut Llm,
+        kv: &mut PagedKvPool,
+        chain: &mut Chain,
+        scores: &mut Scores,
+        sampler: &mut Sampler,
+        mut grammar: Option<&mut GrammarMatcher>,
+        stops: &[&str],
+        evict: bool,
+        on_text: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<GenStep, String> {
+        if self.pending.is_some() {
+            return self.prepare(llm, kv, chain, evict).map(GenStep::Pass);
+        }
+        if let Some(stop) = self.ended {
+            return Ok(GenStep::Done(stop));
+        }
+        if let Some(stop) = self.end_now.take() {
+            return Ok(GenStep::Done(self.end(stop, on_text)));
+        }
+        let (n_ctx, n_vocab, n_head) = (llm.model.cfg.n_ctx, llm.model.cfg.n_vocab, llm.model.cfg.n_head);
+        let stop = loop {
+            if self.out.len() >= self.max_tokens {
+                break "max_tokens";
+            }
+            if chain.tokens.len() >= n_ctx {
+                break "context";
+            }
+            let logits = scores.current(n_vocab);
+            let next = match grammar.as_deref_mut() {
+                None => sampler.pick(logits, &chain.tokens, None),
+                Some(m) => match m.next().map_err(|e| e.to_string())? {
+                    // The value is complete and nothing may follow it.
+                    None => break "grammar",
+                    Some(mask) => sampler.pick(logits, &chain.tokens, Some(mask)),
+                },
+            };
+            // Already computed: the drafted token at this position, which the model agrees with.
+            let computed = self.ahead.get(self.kept) == Some(&next);
+            if computed {
+                self.kept += 1;
+                llm.draft_stats.2 += 1;
+                self.draft_stats.2 += 1;
+                if self.kept == self.ahead.len() {
+                    self.cap = (self.cap * 2).min(llm.draft_max);
+                }
+            } else if self.kept < self.ahead.len() {
+                // The model differs: the rest of the draft goes, with any block it alone took.
+                self.cap = self.kept + 1;
+                self.ahead.clear();
+                self.kept = 0;
+                Llm::trim_blocks(kv, chain);
+            }
+            if let Some(m) = grammar.as_deref_mut() {
+                m.accept(next).map_err(|e| e.to_string())?;
+            }
+            if llm.is_stop(next) {
+                if let Some(step) = self.append(llm, kv, chain, next, computed, "eos", evict)? {
+                    return Ok(step);
+                }
+                break "eos";
+            }
+            self.out.push(next);
+            self.bytes.clear();
+            // Markers the model emits (a stray `<|im_start|>`) count as tokens but are not text.
+            if !llm.tok.is_control(next) {
+                llm.tok.token_bytes(next, &mut self.bytes);
+            }
+            let piece = self.utf8.push(&self.bytes);
+            self.text.push_str(&piece);
+            // Give out what cannot be the start of a stop string; end at one.
+            let (stop_at, safe) = stop_scan(&self.text, self.emitted, stops);
+            let mut listening = true;
+            if safe > self.emitted {
+                listening = on_text(&self.text[self.emitted..safe]);
+                self.emitted = safe;
+            }
+            if let Some(at) = stop_at {
+                self.text.truncate(at);
+                if let Some(step) = self.append(llm, kv, chain, next, computed, "stop", evict)? {
+                    return Ok(step);
+                }
+                break "stop";
+            }
+            if !listening {
+                // Keep the token (its text went out) without computing what would follow it.
+                if let Some(step) = self.append(llm, kv, chain, next, computed, "cancelled", evict)? {
+                    return Ok(step);
+                }
+                break "cancelled";
+            }
+            let more = self.out.len() < self.max_tokens && chain.tokens.len() + 1 < n_ctx;
+            if computed {
+                Llm::commit(kv, chain, next)?;
+                if more {
+                    // The scores after it, from the drafted pass.
+                    scores.row = self.kept;
+                }
+                continue;
+            }
+            let draft = if self.drafting && more { llm.draft_after(chain, next, self.cap.min(self.max_tokens - self.out.len()), n_ctx, n_head) } else { Vec::new() };
+            if draft.is_empty() {
+                self.pending = Some(Pending::One(Extend::new(vec![next], more)));
+            } else {
+                self.pending = Some(Pending::Draft { next, draft });
+            }
+            return self.prepare(llm, kv, chain, evict).map(GenStep::Pass);
+        };
+        Ok(GenStep::Done(self.end(stop, on_text)))
+    }
+
+    /// The end of generation: the rest of the text (but at a stop string), given out unless
+    /// the client left.
+    fn end(&mut self, stop: &'static str, on_text: &mut dyn FnMut(&str) -> bool) -> &'static str {
+        if stop != "stop" {
+            self.text.push_str(&self.utf8.finish());
+            if self.text.len() > self.emitted && stop != "cancelled" {
+                on_text(&self.text[self.emitted..]);
+            }
+        }
+        self.ended = Some(stop);
+        stop
+    }
+
+    /// Append a picked token whose scores after it are not wanted, then end for `stop`: run
+    /// it (Some: the pass), unless a drafted pass already did (None: ended now).
+    #[allow(clippy::too_many_arguments)]
+    fn append(&mut self, llm: &mut Llm, kv: &mut PagedKvPool, chain: &mut Chain, next: TokenId, computed: bool, stop: &'static str, evict: bool) -> Result<Option<GenStep>, String> {
+        if computed {
+            Llm::commit(kv, chain, next)?;
+            return Ok(None);
+        }
+        self.pending = Some(Pending::One(Extend::new(vec![next], false)));
+        self.then_end = Some(stop);
+        self.prepare(llm, kv, chain, evict).map(|need| Some(GenStep::Pass(need)))
+    }
+
+    /// The bookkeeping of the pending pass: the blocks it writes, then what it runs.
+    fn prepare(&mut self, llm: &mut Llm, kv: &mut PagedKvPool, chain: &mut Chain, evict: bool) -> Result<PassNeed, String> {
+        match self.pending.as_mut().expect("a pending pass") {
+            Pending::One(ext) => ext.plan(llm, kv, chain, evict, &mut || false)?.ok_or_else(|| "internal error: a token without a pass".to_string()),
+            Pending::Draft { next, draft } => {
+                let tpb = kv.config().tokens_per_block;
+                let pos = chain.tokens.len();
+                debug_assert_eq!(chain.blocks.len(), pos.div_ceil(tpb));
+                // `next`'s own block, as `extend` would get it.
+                if pos.is_multiple_of(tpb) {
+                    let id = kv.alloc_block_at(next_place(chain), evict, None).map_err(|e| e.to_string())?;
+                    kv.set_pinned(id, true);
+                    chain.blocks.push(id);
+                } else {
+                    Llm::own_block(kv, chain, chain.blocks.len() - 1, &llm.held)?;
+                }
+                // Blocks for the drafted tokens: only free ones, never evicting for a guess (and none when
+                // the turn is short of room, so `extend` places its blocks as it would have).
+                while chain.blocks.len() * tpb < pos + 1 + draft.len() {
+                    let room = !evict && kv.free_slots() > 0;
+                    match room.then(|| kv.alloc_block_at(next_place(chain), false, None)) {
+                        Some(Ok(id)) => {
+                            kv.set_pinned(id, true);
+                            chain.blocks.push(id);
+                        }
+                        _ => {
+                            draft.truncate(chain.blocks.len() * tpb - pos - 1);
+                            break;
+                        }
+                    }
+                }
+                let mut tokens = Vec::with_capacity(1 + draft.len());
+                tokens.push(*next);
+                tokens.extend_from_slice(draft);
+                let want = if draft.is_empty() { Logits::Last } else { Logits::All };
+                Ok(PassNeed { tokens, pos, want })
+            }
+        }
+    }
+
+    /// After the pending pass ran: its token joins the chain.
+    pub fn after_pass(&mut self, llm: &mut Llm, kv: &mut PagedKvPool, chain: &mut Chain) -> Result<(), String> {
+        match self.pending.take().expect("a pending pass") {
+            Pending::One(mut ext) => ext.done(kv, chain)?,
+            Pending::Draft { next, draft } => {
+                Llm::commit(kv, chain, next)?;
+                if !draft.is_empty() {
+                    llm.draft_stats.0 += 1;
+                    llm.draft_stats.1 += draft.len();
+                    self.draft_stats.0 += 1;
+                    self.draft_stats.1 += draft.len();
+                }
+                self.ahead = draft;
+                self.kept = 0;
+            }
+        }
+        self.end_now = self.then_end.take();
+        Ok(())
+    }
+}
+
+/// The error a pool gives when every RAM block is pinned (`KvError::OutOfRam`): a request that
+/// gets it while others hold blocks can wait for them.
+pub fn out_of_ram() -> String {
+    airt_kv::KvError::OutOfRam.to_string()
 }
 
 #[cfg(test)]
@@ -1012,12 +1340,14 @@ mod tests {
                 let bytes: Vec<u8> = (0..tpb * 3 * 8).map(|i| (b * 131 + i * 7) as u8).collect();
                 pool.write_block(id, &bytes).unwrap();
             }
+            // The pool's bytes of each block, read before the store borrows the pool.
+            let canonical: std::collections::HashMap<BlockId, Vec<u8>> = blocks.iter().map(|&id| (id, pool.block_bytes(id).unwrap())).collect();
             let mut kv = PoolKv::new(&mut pool, &blocks, 3, 8);
             assert_eq!(kv.block_shift.is_some(), tpb.is_power_of_two());
             for pos in 0..5 * tpb {
                 for layer in 0..3 {
                     let (id, range) = kv.place(layer, pos);
-                    let want = kv.pool.block_bytes(id).unwrap()[range.clone()].to_vec();
+                    let want = canonical[&id][range.clone()].to_vec();
                     assert_eq!(kv.slot(layer, pos), &want[..], "tpb {tpb} run {run} pad {pad} pos {pos} layer {layer}");
                     assert_eq!(kv.slot_mut(layer, pos), &want[..], "tpb {tpb} run {run} pad {pad} pos {pos} layer {layer}");
                 }
@@ -1035,10 +1365,6 @@ mod tests {
                     }
                 }
             }
-            // A write through the store lands where the pool has that slot.
-            kv.slot_mut(2, 5 * tpb - 1).copy_from_slice(&[0xee; 8]);
-            let (id, range) = kv.place(2, 5 * tpb - 1);
-            assert_eq!(&kv.pool.block_bytes(id).unwrap()[range], &[0xee; 8]);
             // No two (layer, position) pairs share bytes; within a superblock a layer's positions are contiguous.
             let mut seen = std::collections::HashSet::new();
             for pos in 0..5 * tpb {
@@ -1053,6 +1379,11 @@ mod tests {
                     }
                 }
             }
+            // A write through the store lands where the pool has that slot.
+            kv.slot_mut(2, 5 * tpb - 1).copy_from_slice(&[0xee; 8]);
+            let (id, range) = kv.place(2, 5 * tpb - 1);
+            drop(kv);
+            assert_eq!(&pool.block_bytes(id).unwrap()[range], &[0xee; 8]);
         }
     }
 

@@ -262,3 +262,128 @@ fn bad_tokens_positions_and_kernels_are_errors() {
         assert_eq!(model.kernel(), if k.available() { k } else { before });
     }
 }
+
+/// The scores a step got and its cache's bytes (every layer, positions up to its end).
+type StepResult = (Vec<u32>, Vec<u8>);
+
+fn cache_bytes(model: &Model, kv: &VecKv, end: usize) -> Vec<u8> {
+    use airt_engine::KvStore;
+    let mut out = Vec::new();
+    for l in 0..model.cfg.n_layer {
+        for p in 0..end {
+            out.extend_from_slice(kv.slot(l, p));
+        }
+    }
+    out
+}
+
+/// A cache holding `tokens`, filled in passes of `chunk` without scores.
+fn filled(model: &Model, engine: &mut Engine, tokens: &[u32], chunk: usize) -> VecKv {
+    let mut kv = VecKv::new(model);
+    for (i, c) in tokens.chunks(chunk).enumerate() {
+        engine.forward_batch(model, &mut kv, c, i * chunk, Logits::None).expect("forward pass");
+    }
+    kv
+}
+
+/// Steps `(stream, pos, n, want)`: each step's sequence is `stream` (an offset into the
+/// text's tokens, so that the sequences differ), its cache holding the first `pos` of
+/// them, the pass running the next `n`. Each step alone with `forward_batch`, and all
+/// of them with `forward_multi` on engines of 1 and 3 threads: the same scores and
+/// cache bytes, to the bit.
+fn check_multi(model: &Model, text: &[u32], steps: &[(usize, usize, usize, Logits)]) {
+    use airt_engine::infer::SeqStep;
+    let v = model.cfg.n_vocab;
+    let seq = |stream: usize, len: usize| -> Vec<u32> { text.iter().cycle().skip(stream).take(len).copied().collect() };
+    let mut alone = Engine::with_threads(model, TEST_THREADS);
+    let want: Vec<StepResult> = steps
+        .iter()
+        .map(|&(stream, pos, n, w)| {
+            let tokens = seq(stream, pos + n);
+            let mut kv = filled(model, &mut alone, &tokens[..pos], 7);
+            alone.forward_batch(model, &mut kv, &tokens[pos..], pos, w).expect("forward pass");
+            let scores = match (w, n) {
+                (Logits::None, _) | (_, 0) => Vec::new(),
+                (Logits::Last, _) => alone.logits.clone(),
+                (Logits::All, _) => alone.logits_all[..n * v].to_vec(),
+            };
+            (scores.iter().map(|x| x.to_bits()).collect(), cache_bytes(model, &kv, pos + n))
+        })
+        .collect();
+    for threads in [1, 3] {
+        let mut engine = Engine::with_threads(model, threads);
+        let tokens: Vec<Vec<u32>> = steps.iter().map(|&(stream, pos, n, _)| seq(stream, pos + n)).collect();
+        // The caches filled in other chunks than above: the engine's numbers do not depend on them.
+        let mut kvs: Vec<VecKv> = steps.iter().zip(&tokens).map(|(&(_, pos, _, _), t)| filled(model, &mut engine, &t[..pos], 5)).collect();
+        let before = engine.logits.clone();
+        let mut multi: Vec<SeqStep> = kvs
+            .iter_mut()
+            .zip(steps.iter().zip(&tokens))
+            .map(|(kv, (&(_, pos, _, w), t))| SeqStep { kv, tokens: &t[pos..], pos, want: w })
+            .collect();
+        engine.forward_multi(model, &mut multi).expect("forward pass");
+        assert!(engine.logits == before, "forward_multi changed `logits`");
+        let mut row = 0;
+        for (i, (&(stream, pos, n, w), kv)) in steps.iter().zip(&kvs).enumerate() {
+            let rows = w.rows(n);
+            let got: Vec<u32> = engine.logits_all[row * v..(row + rows) * v].iter().map(|x| x.to_bits()).collect();
+            row += rows;
+            let what = format!("{} kernel, {threads} threads, step {i} of {} (stream {stream}, pos {pos}, n {n}, {w:?})", model.kernel(), steps.len());
+            assert!(got == want[i].0, "{what}: the scores differ from the step alone");
+            assert!(cache_bytes(model, kv, pos + n) == want[i].1, "{what}: the cache differs from the step alone");
+        }
+    }
+}
+
+/// Mixed steps: 1 to 8 sequences, single tokens and prompt chunks, at the start and deep
+/// in a cache, with every kind of scores wanted.
+fn multi_cases() -> Vec<Vec<(usize, usize, usize, Logits)>> {
+    use Logits::{All, Last, None};
+    vec![
+        vec![(0, 0, 1, Last)],
+        vec![(0, 5, 1, Last), (3, 40, 1, Last)],
+        vec![(1, 17, 1, Last), (2, 0, 16, None), (5, 33, 9, All)],
+        vec![(0, 3, 1, Last), (9, 3, 1, Last), (4, 31, 2, All), (6, 16, 33, Last)],
+        (0..8).map(|i| (i * 5, i * 9 + 1, 1, Last)).collect(),
+        (0..8).map(|i| (i * 3, [0, 1, 15, 16, 17, 40, 2, 63][i], [1, 9, 1, 4, 16, 1, 7, 2][i], [Last, All, Last, None, Last, All, Last, All][i])).collect(),
+        // A sequence with no tokens is left out.
+        vec![(0, 4, 0, Last), (2, 4, 3, All)],
+    ]
+}
+
+/// `Engine::forward_multi` gives every sequence what `forward_batch` gives it alone, on
+/// every kernel and any number of threads.
+#[test]
+fn a_multi_sequence_pass_matches_each_sequence_alone() {
+    let Some(mut model) = model() else { return };
+    let (text, _) = reference(BATCHED);
+    let mut tested = 0;
+    for kernel in Kernel::ALL.into_iter().filter(|&k| k.available()) {
+        model.set_kernel(kernel).unwrap();
+        // The float kernel (slow) on two of the cases: its products do not depend on the batch either.
+        let cases: Vec<_> = multi_cases().into_iter().enumerate().filter(|&(i, _)| kernel != Kernel::Float || i == 3 || i == 5).map(|(_, c)| c).collect();
+        for case in cases {
+            check_multi(&model, &text, &case);
+        }
+        tested += 1;
+    }
+    assert!(tested >= 2, "no integer kernel ran");
+}
+
+/// The same on the larger models (Qwen3's head size 128 and per-head norms, Llama 3's
+/// Q4_K/Q6_K), on the default kernel, when they are there.
+#[test]
+fn a_multi_sequence_pass_matches_alone_on_larger_models() {
+    let (text, _) = reference(BATCHED);
+    for file in ["Qwen3-0.6B-Q8_0.gguf", "Llama-3.2-1B-Instruct-Q4_K_M.gguf"] {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dist/cache/models").join(file);
+        if !path.exists() {
+            eprintln!("skipped: no {}", path.display());
+            continue;
+        }
+        let model = Model::open(&path).expect("the model loads");
+        for case in [multi_cases()[3].clone(), multi_cases()[5].clone()] {
+            check_multi(&model, &text, &case);
+        }
+    }
+}

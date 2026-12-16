@@ -88,40 +88,74 @@ const NEON: bool = cfg!(all(target_arch = "aarch64", target_endian = "little"));
 
 const NO_QUERY: Query = Query { q: std::ptr::null(), len: 0, scores: std::ptr::null_mut(), out: std::ptr::null_mut() };
 
-/// The attention of tokens `pos .. pos + n` over layer `l` of `kv`, whose
-/// positions up to `pos + n` hold every token's keys and values. `q` holds each
-/// token's `n_head` query heads (rotated where the cache format asks), `out`
-/// gets each token's outputs in the same places. Token t's head h has its
-/// weights afterwards in `scores[(t * n_head + h) * (pos + n)..][..pos + t + 1]`.
+/// One sequence of a pass, for `attention`: its cache, whose positions up to
+/// `pos + n` hold every one of its tokens' keys and values, its first position
+/// and tokens, and the index of its first token among the pass's tokens.
+#[derive(Clone, Copy)]
+pub(crate) struct AttnSeq<'a> {
+    pub kv: &'a dyn KvStore,
+    pub pos: usize,
+    pub n: usize,
+    pub t0: usize,
+}
+
+/// The attention of each sequence's tokens `pos .. pos + n` over layer `l` of its
+/// own cache. `q` holds each token of the pass's `n_head` query heads (rotated
+/// where the cache format asks), the sequences' tokens one after another (a
+/// sequence's at `t0 ..`); `out` gets each token's outputs in the same places.
+/// A sequence's token t has the weights of its head h afterwards in
+/// `scores[base + (t * n_head + h) * (pos + n)..][..pos + t + 1]`, `base` the sum
+/// of `n * n_head * (pos + n)` over the sequences before it.
+///
+/// The jobs of all the sequences share the pool's threads in one run; each query
+/// is computed as alone (see the module's notes), so a sequence's numbers do not
+/// depend on the others in the pass.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn attention(pool: &Pool, kv: &dyn KvStore, layout: &KvLayout, l: usize, q: &[f32], pos: usize, n: usize, n_head: usize, scale: f32, scores: &mut Vec<f32>, out: &mut [f32]) {
+pub(crate) fn attention(pool: &Pool, seqs: &[AttnSeq], layout: &KvLayout, l: usize, q: &[f32], n_head: usize, scale: f32, scores: &mut Vec<f32>, out: &mut [f32]) {
     let (hd, n_kv) = (layout.head_dim, layout.n_kv_head);
     let group = n_head / n_kv;
     let qd = n_head * hd;
-    assert!(group * n_kv == n_head && q.len() == n * qd && out.len() == n * qd, "attention: shapes");
-    let n_ctx = pos + n;
-    scores.resize(n * n_head * n_ctx, 0.0);
-    // The queries of a key/value head, `n * group`, in jobs of `per`.
-    let per = queries_per_job(n * group, n_kv, pool.threads());
-    let jobs_per_head = (n * group).div_ceil(per);
+    let total: usize = seqs.iter().map(|s| s.n).sum();
+    assert!(group * n_kv == n_head && q.len() == total * qd && out.len() == total * qd, "attention: shapes");
+    assert!(seqs.iter().all(|s| s.t0 + s.n <= total), "attention: a sequence past the pass's tokens");
+    scores.resize(seqs.iter().map(|s| s.n * n_head * (s.pos + s.n)).sum(), 0.0);
+    // The queries of a key/value head, `n * group` per sequence, in jobs of `per` (fewer when
+    // the sequence has fewer): each sequence's jobs after the previous one's.
+    let per = queries_per_job(total * group, n_kv, pool.threads());
+    let jobs_of = |s: &AttnSeq| n_kv * (s.n * group).div_ceil(per.min(s.n * group).max(1));
+    let all_jobs: usize = seqs.iter().map(jobs_of).sum();
     let (sc, o) = (SyncPtr(scores.as_mut_ptr()), SyncPtr(out.as_mut_ptr()));
     let next = Padded(AtomicUsize::new(0));
     pool.run(&|_| loop {
-        let job = next.fetch_add(1, Ordering::Relaxed);
-        if job >= jobs_per_head * n_kv {
+        let mut job = next.fetch_add(1, Ordering::Relaxed);
+        if job >= all_jobs {
             break;
         }
+        // The job's sequence, and where its scores start.
+        let mut base = 0;
+        let mut s = &seqs[0];
+        for seq in seqs {
+            s = seq;
+            let j = jobs_of(seq);
+            if job < j {
+                break;
+            }
+            job -= j;
+            base += seq.n * n_head * (seq.pos + seq.n);
+        }
+        let (pos, n_ctx, per) = (s.pos, s.pos + s.n, per.min(s.n * group).max(1));
         let (kvh, first) = (job % n_kv, job / n_kv * per);
         let mut qs = [NO_QUERY; MAX_Q];
-        let count = per.min(n * group - first);
+        let count = per.min(s.n * group - first);
         for (i, query) in qs[..count].iter_mut().enumerate() {
             let (t, h) = ((first + i) / group, kvh * group + (first + i) % group);
-            // SAFETY: within `scores` (n * n_head rows of n_ctx) and `out`.
-            *query = unsafe { Query { q: q[t * qd + h * hd..].as_ptr(), len: pos + t + 1, scores: sc.get().add((t * n_head + h) * n_ctx), out: o.get().add(t * qd + h * hd) } };
+            let tq = (s.t0 + t) * qd + h * hd;
+            // SAFETY: within `scores` (this sequence's n * n_head rows of n_ctx after `base`) and `out`.
+            *query = unsafe { Query { q: q[tq..].as_ptr(), len: pos + t + 1, scores: sc.get().add(base + (t * n_head + h) * n_ctx), out: o.get().add(tq) } };
         }
         // SAFETY: every query's scores row and output are its own (each
-        // (token, head) is in one job), and `q` is not written meanwhile.
-        unsafe { attend(kv, layout, l, kvh, scale, &qs[..count]) };
+        // (sequence, token, head) is in one job), and `q` is not written meanwhile.
+        unsafe { attend(s.kv, layout, l, kvh, scale, &qs[..count]) };
     });
 }
 
@@ -531,7 +565,7 @@ mod tests {
                         for pool in &pools {
                             let mut scores = Vec::new();
                             let mut got = vec![f32::NAN; n * qd];
-                            attention(pool, &kv, &layout, l, &q, pos, n, n_head, scale, &mut scores, &mut got);
+                            attention(pool, &[AttnSeq { kv: &kv, pos, n, t0: 0 }], &layout, l, &q, n_head, scale, &mut scores, &mut got);
                             let differ = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
                             assert!(differ == 0, "{format} hd {hd} kv {n_kv} group {group} run {run} pos {pos} n {n} threads {}: {differ} outputs differ", pool.threads());
                             for t in 0..n {

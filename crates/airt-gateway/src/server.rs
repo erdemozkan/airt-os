@@ -191,8 +191,8 @@ impl Gateway {
         read_message(&mut BufReader::new(s)).map_err(fail)
     }
 
-    /// The loaded model's name: from `stats`, asked again after `MODEL_NAME_FOR`. While the
-    /// daemon is busy with a chat, `stats` waits for it: then the last name serves for another
+    /// The loaded model's name: from `stats`, asked again after `MODEL_NAME_FOR`. If `stats`
+    /// is slow (the daemon answers it between passes), the last name serves for another
     /// `MODEL_NAME_FOR`.
     pub fn model_name(&self) -> Result<String, ApiError> {
         let mut cached = self.model.lock().unwrap_or_else(PoisonError::into_inner);

@@ -192,6 +192,8 @@ pub struct Gpu {
     /// shaderSignedZeroInfNanPreserveFloat32, and whether the extension is on.
     pub float_controls: (bool, bool, bool, bool),
     pub subgroup_size: u32,
+    /// The device's extension names.
+    pub exts: Vec<String>,
     exec_barriers: bool,
 }
 
@@ -327,7 +329,7 @@ impl Gpu {
         let mut query_pool = 0;
         check((f.vkCreateQueryPool)(dev, &qpi, null(), &mut query_pool), "vkCreateQueryPool");
         let _ = mp.h;
-        Gpu { f, dev, queue, mem_type, desc_pool, cmd_pool, fence, query_pool, ts_period, name, driver, float_controls, subgroup_size, exec_barriers: std::env::var("GPU_BENCH_BARRIER").is_ok_and(|v| v == "exec") }
+        Gpu { f, dev, queue, mem_type, desc_pool, cmd_pool, fence, query_pool, ts_period, name, driver, float_controls, subgroup_size, exts: names, exec_barriers: std::env::var("GPU_BENCH_BARRIER").is_ok_and(|v| v == "exec") }
     }
 
     /// A host-visible buffer of at least `size` bytes (rounded up to 16 KiB,

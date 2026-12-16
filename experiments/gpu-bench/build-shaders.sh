@@ -9,11 +9,12 @@ cargo build --offline --release --quiet --manifest-path "$HERE/shaderc/Cargo.tom
 C="$TDIR/release/gpu-bench-shaderc"
 S="$HERE/shaders"; O="$HERE/spv"
 mkdir -p "$O"
-for f in noop mv_exact mv_fast ops quant exp_int exp_plain ew; do "$C" "$S/$f.wgsl" "$O"; done
+for f in noop rms_rows mv_exact mv_fast ops quant exp_int exp_plain ew; do "$C" "$S/$f.wgsl" "$O"; done
 "$C" "$S/recipe.wgsl" "$O" recipe_raw "const FAST = false; const RAW = true;"
 "$C" "$S/recipe.wgsl" "$O" recipe_exact "const FAST = false; const RAW = false;"
 "$C" "$S/recipe.wgsl" "$O" recipe_fast "const FAST = true; const RAW = false;"
-for f in mm mm8 rms attn_pv attn_scores gemm; do
+for m in 0 1 2 3 4 5 6 7; do "$C" "$S/ceil.wgsl" "$O" "ceil_m$m" "const MODE = ${m}u;"; done
+for f in mm rms attn_pv attn_scores gemm; do
   "$C" "$S/$f.wgsl" "$O" "${f}_exact" "const FAST = false;"
   "$C" "$S/$f.wgsl" "$O" "${f}_fast" "const FAST = true;"
 done

@@ -2,9 +2,12 @@
 //! against the CPU engine (airt-engine, unchanged), the same binary in the
 //! libkrun guest (Venus) and on the Mac (MoltenVK, GPU_BENCH_VULKAN=path).
 //!
-//!   gpu-bench info | calls | exact | exp [full] | attn
-//!             | matmul MODEL | skeleton MODEL | cpu MODEL | iexp-cpu
+//!   gpu-bench info | ceil | calls | exact | exp [full] | attn
+//!             | matmul MODEL | skeleton [prompt] MODEL | cpu MODEL | iexp-cpu
 //!
+//! - info: the device, and its extension names.
+//! - ceil: throughput ceilings (f32 fma, i32, unpacking, workgroup memory,
+//!   buffer reads, a matmul's inner step), shaders/ceil.wgsl.
 //! - calls: submit + wait of a tiny dispatch (fence wait, polling), and many
 //!   dispatches in one command buffer.
 //! - exact: the CPU recipe's float step on adversarial inputs (with and without
@@ -16,12 +19,20 @@
 //! - attn: RMS norm and attention steps with sums in order, against fast forms.
 //! - matmul: Qwen3-0.6B's real Q8_0 matrices, one input (decode) and batches,
 //!   exact and fast shaders, bit-for-bit check against the engine, timings,
-//!   and the engine's own time on 4 threads.
+//!   and the engine's own time on 4 threads. GPU_BENCH_MM=NAME:ROWS:TOKENS,...
+//!   picks the batched shaders (the tile each workgroup computes),
+//!   GPU_BENCH_N one batch size.
 //! - skeleton: one decode step and one 512-token prompt pass of the whole
 //!   model's dispatches (real weights, stand-in small steps) in one command
-//!   buffer: the GPU time an engine would need.
+//!   buffer: the GPU time an engine would need; the prompt pass also with
+//!   causal attention and the q/k norms one thread a row (rms_rows.wgsl).
+//!   `skeleton prompt MODEL`: the prompt pass only; GPU_BENCH_ONLY=CAT,...:
+//!   only those steps, for a breakdown (see skeleton()).
 //! - cpu: the engine's own prompt and decode speed (4 threads).
 //! - iexp-cpu: the integer exp's CPU twin against exp_f32 on all 2^32 inputs.
+//!
+//! GPU_BENCH_SPV_DIR=DIR: take NAME.spv from DIR when it is there, in place
+//! of the built-in shader of that name (for trying a variant).
 
 mod iexp;
 mod vk;
@@ -46,12 +57,18 @@ macro_rules! spv_table {
 }
 
 const SHADERS: &[(&str, &[u8])] = spv_table!(
-    "noop" "mv_exact" "mv_fast" "ops" "quant" "exp_int" "exp_plain" "ew" "mm_exact" "mm_fast"
+    "noop" "ceil_m0" "ceil_m1" "ceil_m2" "ceil_m3" "ceil_m4" "ceil_m5" "ceil_m6" "ceil_m7" "rms_rows" "mv_exact" "mv_fast" "ops" "quant" "exp_int" "exp_plain" "ew" "mm_exact" "mm_fast"
     "recipe_raw" "recipe_exact" "recipe_fast" "rms_exact" "rms_fast" "attn_pv_exact" "attn_pv_fast"
-    "attn_scores_exact" "attn_scores_fast" "gemm_exact" "gemm_fast" "mm8_exact" "mm8_fast"
+    "attn_scores_exact" "attn_scores_fast" "gemm_exact" "gemm_fast"
 );
 
+/// A built-in shader, or NAME.spv from GPU_BENCH_SPV_DIR if that has one (for trying variants).
 fn shader(name: &str) -> &'static [u8] {
+    if let Ok(dir) = std::env::var("GPU_BENCH_SPV_DIR") {
+        if let Ok(b) = std::fs::read(format!("{dir}/{name}.spv")) {
+            return Box::leak(b.into_boxed_slice());
+        }
+    }
     SHADERS.iter().find(|(n, _)| *n == name).map(|(_, b)| *b).unwrap_or_else(|| fail(&format!("no shader {name}")))
 }
 
@@ -190,13 +207,22 @@ fn main() {
         gpu.name, gpu.driver, gpu.ts_period, gpu.subgroup_size
     );
     match cmd {
-        "info" => {}
+        "info" => {
+            let mut e: Vec<&str> = gpu.exts.iter().map(String::as_str).collect();
+            e.sort();
+            println!("info: {} device extensions: {}", e.len(), e.join(" "));
+        }
         "calls" => calls(&gpu),
+        "ceil" => ceil(&gpu),
         "exact" => exact(&gpu),
         "exp" => exp(&gpu, args.get(2).map(String::as_str) == Some("full")),
         "attn" => attn(&gpu),
         "matmul" => matmul(&gpu, &arg(2)),
-        "skeleton" => skeleton(&gpu, &arg(2)),
+        "skeleton" => {
+            // skeleton [prompt] MODEL: "prompt" for the prompt pass only.
+            let prompt_only = args.len() > 3 && args[2] == "prompt";
+            skeleton(&gpu, args.last().unwrap(), prompt_only)
+        }
         _ => fail("unknown command (see the source's header)"),
     }
     println!("gpu-bench {cmd}: done, load {}", load());
@@ -204,6 +230,29 @@ fn main() {
 
 // ---------------------------------------------------------------------------
 // 1. Call cost.
+
+/// The device's throughput ceilings (ceil.wgsl): GPU time back to back,
+/// median of 5, best of a few sizes.
+fn ceil(gpu: &Gpu) {
+    let x = gpu.buffer(256 << 20);
+    let y = gpu.buffer(1 << 20);
+    for (mode, what) in [(0u32, "f32 fma"), (3, "i32 multiply-add"), (4, "i8x4 unpack to f32 (+1 i32 mul-add per word)"), (1, "workgroup-memory read"), (2, "buffer read"), (5, "matmul step from workgroup memory, 4 x 4 a thread"), (6, "matmul step, 8 x 8 a thread, operands read a step ahead"), (7, "the same plus a running sum per output (as an exact Q8_0 product needs)")] {
+        let groups = if mode == 2 { 256u32 } else { 1024 };
+        let n = match mode { 0 | 3 => 2048u32, 1 | 6 | 7 => 4096, 2 => 256, _ => 2048 };
+        let threads = groups as f64 * 256.0;
+        let p = gpu.pipeline(shader(&format!("ceil_m{mode}.plain")), 2, 16);
+        let set = gpu.set(&p, &[&x, &y]);
+        let (g, _) = timed_b(gpu, 4, 5, true, |c| gpu.dispatch(c, &p, set, &[mode, n, 1, groups * 256], (groups, 1, 1)));
+        let per_s = |v: f64| v / (g * 1e-6);
+        match mode {
+            0 | 3 => println!("ceil: {what}: {:.0} G/s ({g:.0} us)", per_s(threads * n as f64 * 32.0) / 1e9),
+            5 => println!("ceil: {what}: {:.0} G fma/s ({g:.0} us)", per_s(threads * n as f64 * 16.0) / 1e9),
+            6 | 7 => println!("ceil: {what}: {:.0} G fma/s ({g:.0} us)", per_s(threads * n as f64 / 4.0 * 64.0) / 1e9),
+            4 => println!("ceil: {what}: {:.0} G values/s ({g:.0} us)", per_s(threads * n as f64 * 4.0) / 1e9),
+            _ => println!("ceil: {what}: {:.0} GB/s ({g:.0} us)", per_s(threads * n as f64 * 16.0) / 1e9),
+        }
+    }
+}
 
 fn calls(gpu: &Gpu) {
     let buf = gpu.buffer(16384);
@@ -578,7 +627,8 @@ fn gemm_cpu(a: &[f32], b: &[f32], p: &[u32; 16], z: u32) -> Vec<f32> {
     for i in 0..m {
         for j in 0..n {
             let mut s = 0f32;
-            for t in 0..k {
+            let kend = if p[14] == 2 { k.min(i / 64 * 64 + 64) } else { k };
+            for t in 0..kend {
                 s += a[ab + i * g(5) + t * g(6)] * b[bb + t * g(9) + j * g(10)];
             }
             c[i * n + j] = s;
@@ -609,6 +659,24 @@ fn attn(gpu: &Gpu) {
             bad += (0..n).filter(|&i| !same(got[r * n + i], (x[i] * sc) * bv[i])).count();
         }
         println!("attn: check rms_exact.fconly, 512 rows of 1024: {bad} of {} outputs differ from the CPU", rows * n);
+        // One thread a row, the q/k norms' shape (rows of 128).
+        let p = gpu.pipeline(shader("rms_rows.fconly"), 3, 16);
+        let set = gpu.set(&p, &[&a, &b, &out]);
+        let (n, rows) = (128usize, 12288usize);
+        once(gpu, |c| gpu.dispatch(c, &p, set, &[n as u32, rows as u32, 0, 0], ((rows as u32).div_ceil(64), 1, 1)));
+        let got = out.as_slice::<f32>();
+        let mut bad = 0;
+        for r in 0..rows {
+            let x = &big[r * n..(r + 1) * n];
+            let ms = x.iter().map(|v| v * v).sum::<f32>() / n as f32;
+            let sc = 1.0 / (ms + 1e-6).sqrt();
+            bad += (0..n).filter(|&i| !same(got[r * n + i], (x[i] * sc) * bv[i])).count();
+        }
+        println!("attn: check rms_rows.fconly, 12288 rows of 128: {bad} of {} outputs differ from the CPU", rows * n);
+        for (what, n, rows) in [("q/k norm prompt: 512 x 24 rows of 128", 128u32, 512 * 24u32), ("prompt: 512 rows of 1024", 1024, 512), ("softmax-sum shape: 512 x 16 rows of 512", 512, 512 * 16)] {
+            let (g, _) = timed_b(gpu, 20, 5, false, |c| gpu.dispatch(c, &p, set, &[n, rows, 0, 0], (rows.div_ceil(64), 1, 1)));
+            println!("attn: rms_rows.fconly {what}: {g:.1} us (GPU per dispatch, back to back)");
+        }
         let (nq, l) = (1u32, 512u32);
         let push = [nq, 16, 8, 128, l, 0, 0, 0];
         let p = gpu.pipeline(shader("attn_scores_exact.fconly"), 3, 32);
@@ -677,8 +745,12 @@ fn attn(gpu: &Gpu) {
     let (q, l) = (512u32, 512u32);
     let scores: [u32; 16] = [q, l, 128, 0, 128, 16 * 128, 1, 2, 128, 1, 8 * 128, l, 16 * l, 1, 0, 0];
     let pv: [u32; 16] = [q, 128, l, 0, l, 16 * l, 1, 2, 128, 8 * 128, 1, 128, 16 * 128, 1, 0, 0];
-    for (what, push) in [("scores Q K^T", scores), ("weighted values W V", pv)] {
-        for sh in ["gemm_exact.fconly", "gemm_exact", "gemm_fast.plain"] {
+    let mut cs = scores;
+    cs[14] = 1;
+    let mut cpv = pv;
+    cpv[14] = 2;
+    for (what, push) in [("scores Q K^T", scores), ("weighted values W V", pv), ("scores Q K^T, causal", cs), ("weighted values W V, causal", cpv)] {
+        for sh in ["gemm_exact.fconly", "gemm_fast.plain"] {
             let p = gpu.pipeline(shader(sh), 3, 64);
             let set = gpu.set(&p, &[&a, &b, &out]);
             let groups = (push[0] / 64, push[1] / 64, 16);
@@ -691,7 +763,7 @@ fn attn(gpu: &Gpu) {
                 let want = gemm_cpu(&big, bv, &push, z);
                 let (m, n) = (push[0] as usize, push[1] as usize);
                 for i in 0..m {
-                    for j in 0..n {
+                    for j in (0..n).filter(|&j| !(push[14] == 1 && j / 64 * 64 > i / 64 * 64 + 63)) {
                         bad += !same(got[z as usize * push[11] as usize + i * push[12] as usize + j * push[13] as usize], want[i * n + j]) as usize;
                     }
                 }
@@ -806,9 +878,11 @@ fn engine_mat<'a>(model: &'a Model, name: &str) -> &'a Mat {
         "blk.0.attn_k.weight" => &l.wk,
         "blk.0.attn_v.weight" => &l.wv,
         "blk.0.attn_output.weight" => &l.wo,
+        "blk.0.ffn_gate.weight" => &l.w_gate,
         "blk.0.ffn_up.weight" => &l.w_up,
         "blk.0.ffn_down.weight" => &l.w_down,
-        _ => &model.out,
+        "output.weight" | "token_embd.weight" => &model.out,
+        _ => fail(&format!("no engine matrix for {name}")),
     }
 }
 
@@ -820,6 +894,9 @@ fn out_name(g: &Gguf) -> &'static str {
     }
 }
 
+/// The batched Q8_0 kernels `matmul` compares, NAME:ROWS:TOKENS.
+const MM_KERNELS: &str = "mm_exact.fconly:64:64,mm_fast.plain:64:64";
+
 fn matmul(gpu: &Gpu, path: &str) {
     let g = Gguf::open(path);
     let model = Model::open(path).unwrap_or_else(|e| fail(&format!("{path}: {e:?}")));
@@ -829,29 +906,58 @@ fn matmul(gpu: &Gpu, path: &str) {
         .iter()
         .filter_map(|n| gpu.try_pipeline(shader(n), 5, 16).ok().map(|p| (*n, p)))
         .collect();
-    let mm: Vec<(&str, Pipe)> = ["mm_exact", "mm_exact.fconly", "mm_fast.plain", "mm8_exact.fconly", "mm8_fast.plain"]
-        .iter()
-        .filter_map(|n| gpu.try_pipeline(shader(n), 5, 16).ok().map(|p| (*n, p)))
+    // Batched kernels as NAME:ROWS:TOKENS (the tile a workgroup computes); GPU_BENCH_MM overrides.
+    let spec = std::env::var("GPU_BENCH_MM").unwrap_or_else(|_| MM_KERNELS.into());
+    let mm: Vec<(String, Pipe, usize, usize)> = spec
+        .split(',')
+        .filter_map(|k| {
+            let f: Vec<&str> = k.split(':').collect();
+            let p = gpu.try_pipeline(shader(f[0]), 5, 16).ok()?;
+            Some((f[0].to_string(), p, f[1].parse().unwrap(), f[2].parse().unwrap()))
+        })
         .collect();
-    let names = ["blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_output.weight", "blk.0.ffn_up.weight", "blk.0.ffn_down.weight", out_name(&g)];
-    for name in names {
-        let m = g.mat(name);
-        let em = engine_mat(&model, name);
-        assert_eq!((em.rows, em.cols), (m.rows, m.cols));
+    let mv: Vec<(String, Pipe, usize, usize)> = mv.into_iter().map(|(n, p)| (n.to_string(), p, if n.starts_with("mv_fast") { 8 } else { 32 }, 1)).collect();
+    let only_n: Option<usize> = std::env::var("GPU_BENCH_N").ok().and_then(|v| v.parse().ok());
+    // Each entry one matrix, or several sharing an input stacked into one (rows independent).
+    let names: Vec<Vec<&str>> = vec![
+        vec!["blk.0.attn_q.weight"],
+        vec!["blk.0.attn_k.weight"],
+        vec!["blk.0.attn_output.weight"],
+        vec!["blk.0.ffn_up.weight"],
+        vec!["blk.0.ffn_down.weight"],
+        vec!["blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight"],
+        vec!["blk.0.ffn_gate.weight", "blk.0.ffn_up.weight"],
+        vec![out_name(&g)],
+    ];
+    for parts in names {
+        let ms: Vec<QMat> = parts.iter().map(|n| g.mat(n)).collect();
+        let ems: Vec<&Mat> = parts.iter().map(|n| engine_mat(&model, n)).collect();
+        let m = QMat { name: parts.join(" + "), rows: ms.iter().map(|m| m.rows).sum(), cols: ms[0].cols, raw: ms.iter().flat_map(|m| m.raw.iter().copied()).collect() };
+        drop(ms);
         let (wq, wd) = upload_w(gpu, &m);
         let nb = m.cols / 32;
         let ns: &[usize] = if m.rows > 100_000 { &[1, 64] } else { &[1, 64, 128, 512] };
-        for &n in ns {
+        for &n in ns.iter().filter(|&&n| only_n.is_none_or(|o| o == n)) {
             let (xs, qxs) = acts(n, m.cols, (m.rows * 31 + n) as u64);
-            let mut want = vec![0f32; n * m.rows];
+            let mut outs: Vec<Vec<f32>> = ems.iter().map(|e| vec![0f32; n * e.rows]).collect();
             let reps = if n == 1 { 50 } else { 7 };
             let ct: Vec<f64> = (0..reps)
                 .map(|_| {
+                    let mut jobs: Vec<(&Mat, &mut [f32])> = ems.iter().copied().zip(outs.iter_mut().map(|o| &mut o[..])).collect();
                     let t = Instant::now();
-                    model.matmuls(&pool, &mut [(em, &mut want[..])], &xs, &qxs, n);
+                    model.matmuls(&pool, &mut jobs, &xs, &qxs, n);
                     us(t)
                 })
                 .collect();
+            // The parts' outputs side by side, as the stacked matrix gives them.
+            let mut want = vec![0f32; n * m.rows];
+            let mut off = 0;
+            for (e, o) in ems.iter().zip(&outs) {
+                for t in 0..n {
+                    want[t * m.rows + off..t * m.rows + off + e.rows].copy_from_slice(&o[t * e.rows..(t + 1) * e.rows]);
+                }
+                off += e.rows;
+            }
             // The engine's numbers are dot_scalar's (checked on a sample).
             let mut rng = Rng(99);
             let rb = nb * 34;
@@ -872,15 +978,10 @@ fn matmul(gpu: &Gpu, path: &str) {
                 if off > 0 { format!(", WARNING {off} of 200 engine outputs differ from dot_scalar") } else { String::new() }
             );
             let kernels = if n == 1 { &mv } else { &mm };
-            for (kname, p) in kernels {
+            for (kname, p, tr, tt) in kernels {
                 let set = gpu.set(p, &[&wq, &wd, &xq, &xd, &y]);
                 let push = [m.rows as u32, nb as u32, n as u32, 0];
-                let groups = match (n, kname.starts_with("mv_fast")) {
-                    (1, false) => ((m.rows / 32) as u32, 1, 1),
-                    (1, true) => ((m.rows / 8) as u32, 1, 1),
-                    _ if kname.starts_with("mm8") => ((m.rows / 128) as u32, (n / 64) as u32, 1),
-                    _ => ((m.rows / 64) as u32, (n / 64) as u32, 1),
-                };
+                let groups = ((m.rows / tr) as u32, n.div_ceil(*tt) as u32, 1);
                 unsafe { std::ptr::write_bytes(y.ptr, 0xff, y.size as usize) };
                 let c = gpu.cmd();
                 gpu.begin(&c);
@@ -917,6 +1018,7 @@ struct Kern {
     mm: Pipe,
     gemm: Pipe,
     rms: Pipe,
+    rows: Pipe,
     quant: Pipe,
     ew: Pipe,
     exp: Pipe,
@@ -924,11 +1026,12 @@ struct Kern {
     pv: Pipe,
 }
 
-fn skeleton(gpu: &Gpu, path: &str) {
+fn skeleton(gpu: &Gpu, path: &str, prompt_only: bool) {
     let g = Gguf::open(path);
     let n_layer = (0..).take_while(|i| g.hdr.tensors.contains_key(&format!("blk.{i}.attn_q.weight"))).count();
     let t = Instant::now();
     let mut layers = Vec::new();
+    let mut fused = Vec::new();
     let mut wbytes = 0;
     for i in 0..n_layer {
         let mut l = Vec::new();
@@ -939,6 +1042,15 @@ fn skeleton(gpu: &Gpu, path: &str) {
             l.push((m.rows, m.cols, q, d));
         }
         layers.push(l);
+        // The same weights with the matrices that share an input stacked (rows
+        // independent): q, k, v as one, gate and up as one.
+        let cat = |names: &[&str]| {
+            let ms: Vec<QMat> = names.iter().map(|t| g.mat(&format!("blk.{i}.{t}.weight"))).collect();
+            let m = QMat { name: names.join("+"), rows: ms.iter().map(|m| m.rows).sum(), cols: ms[0].cols, raw: ms.iter().flat_map(|m| m.raw.iter().copied()).collect() };
+            let (q, d) = upload_w(gpu, &m);
+            (m.rows, m.cols, q, d)
+        };
+        fused.push(vec![cat(&["attn_q", "attn_k", "attn_v"]), cat(&["attn_output"]), cat(&["ffn_gate", "ffn_up"]), cat(&["ffn_down"])]);
     }
     let om = g.mat(out_name(&g));
     wbytes += om.raw.len();
@@ -955,6 +1067,7 @@ fn skeleton(gpu: &Gpu, path: &str) {
             mm: p("mm_exact", "mm_fast", 5, 16),
             gemm: p("gemm_exact", "gemm_fast", 3, 64),
             rms: p("rms_exact", "rms_fast", 3, 16),
+            rows: p("rms_rows", "rms_fast", 3, 16),
             quant: p("quant", "quant", 3, 16),
             ew: p("ew", "ew", 2, 16),
             exp: p("exp_int", "exp_plain", 2, 16),
@@ -965,7 +1078,24 @@ fn skeleton(gpu: &Gpu, path: &str) {
     let cst = upload(gpu, &iexp::consts().words);
     const CTX: usize = 512;
     let fbuf = |n: usize| gpu.buffer((n * 4) as u64);
-    for (label, n) in [("decode step (1 token, 512 positions in the cache)", 1usize), ("prompt pass (512 tokens)", 512)] {
+    // GPU_BENCH_ONLY=CAT[,CAT]: record only
+    // those steps (each still followed by its barrier), for a breakdown by step:
+    // mat (weight matrices), head (output), norm, qknorm, quant, ew (rope, residuals,
+    // SiLU's product), att (scores and weighted values), exp, smsum (softmax sums).
+    let only = std::env::var("GPU_BENCH_ONLY").ok();
+    let on = |cat: &str| only.as_ref().is_none_or(|o| o.split(',').any(|c| c == cat));
+    // (label, tokens, exact, improved: q/k norms and softmax sums one thread a row,
+    // causal attention, q/k/v and gate/up each one matrix)
+    let mut runs = vec![];
+    if !prompt_only {
+        runs.extend([("decode step (1 token, 512 positions in the cache)", 1usize, true, false), ("decode step (1 token, 512 positions in the cache)", 1, false, false)]);
+    }
+    for exact in [true, false] {
+        for improved in [false, true] {
+            runs.push(("prompt pass (512 tokens)", 512, exact, improved));
+        }
+    }
+    for (label, n, exact, improved) in runs {
         let fx = fbuf(n * 3072); // activations (floats)
         let fy = fbuf(n * 3072);
         let w = fbuf(3072);
@@ -975,122 +1105,130 @@ fn skeleton(gpu: &Gpu, path: &str) {
         let q = fbuf(n * 2048);
         let kc = fbuf(CTX * 1024);
         let sc = fbuf(n * 16 * CTX);
-        for exact in [true, false] {
-            let k = kern(exact);
-            let s_rms = gpu.set(&k.rms, &[&fx, &w, &fy]);
-            let s_quant = gpu.set(&k.quant, &[&fx, &xq, &xd]);
-            let s_ew = gpu.set(&k.ew, &[&fx, &fy]);
-            let s_exp = gpu.set(&k.exp, &[&cst, &sc]);
-            let s_scores = gpu.set(&k.scores, &[&q, &kc, &sc]);
-            let s_pv = gpu.set(&k.pv, &[&sc, &kc, &fy]);
-            let s_sm = gpu.set(&k.rms, &[&sc, &w, &sc]);
-            let s_gemm_s = gpu.set(&k.gemm, &[&q, &kc, &sc]);
-            let s_gemm_pv = gpu.set(&k.gemm, &[&sc, &kc, &fy]);
-            let mat_sets: Vec<Vec<u64>> = layers
-                .iter()
-                .map(|l| l.iter().map(|(_, _, wq, wd)| gpu.set(if n == 1 { &k.mv } else { &k.mm }, &[wq, wd, &xq, &xd, &y])).collect())
-                .collect();
-            let out_set = gpu.set(&k.mv, &[&out.2, &out.3, &xq, &xd, &y]);
-            let ndisp = std::cell::Cell::new(0usize);
-            let mat = |c: &Cmd, set: u64, rows: usize, cols: usize, tokens: usize| {
-                let push = [rows as u32, (cols / 32) as u32, tokens as u32, 0];
-                let groups = if tokens == 1 {
-                    if exact { ((rows / 32) as u32, 1, 1) } else { ((rows / 8) as u32, 1, 1) }
-                } else {
-                    ((rows / 64) as u32, (tokens / 64) as u32, 1)
-                };
-                gpu.dispatch(c, if tokens == 1 { &k.mv } else { &k.mm }, set, &push, groups);
-                ndisp.set(ndisp.get() + 1);
+        let k = kern(exact);
+        let s_rms = gpu.set(&k.rms, &[&fx, &w, &fy]);
+        let s_rows = gpu.set(&k.rows, &[&fx, &w, &fy]);
+        let s_quant = gpu.set(&k.quant, &[&fx, &xq, &xd]);
+        let s_ew = gpu.set(&k.ew, &[&fx, &fy]);
+        let s_exp = gpu.set(&k.exp, &[&cst, &sc]);
+        let s_scores = gpu.set(&k.scores, &[&q, &kc, &sc]);
+        let s_pv = gpu.set(&k.pv, &[&sc, &kc, &fy]);
+        let s_sm = gpu.set(&k.rms, &[&sc, &w, &sc]);
+        let s_sm_rows = gpu.set(&k.rows, &[&sc, &w, &sc]);
+        let s_gemm_s = gpu.set(&k.gemm, &[&q, &kc, &sc]);
+        let s_gemm_pv = gpu.set(&k.gemm, &[&sc, &kc, &fy]);
+        // Improved: the stacked matrices (fewer, larger dispatches).
+        let lw = if improved { &fused } else { &layers };
+        let mat_sets: Vec<Vec<u64>> = lw
+            .iter()
+            .map(|l| l.iter().map(|(_, _, wq, wd)| gpu.set(if n == 1 { &k.mv } else { &k.mm }, &[wq, wd, &xq, &xd, &y])).collect())
+            .collect();
+        let out_set = gpu.set(&k.mv, &[&out.2, &out.3, &xq, &xd, &y]);
+        let ndisp = std::cell::Cell::new(0usize);
+        let mat = |c: &Cmd, set: u64, rows: usize, cols: usize, tokens: usize| {
+            let push = [rows as u32, (cols / 32) as u32, tokens as u32, 0];
+            let groups = if tokens == 1 {
+                if exact { ((rows / 32) as u32, 1, 1) } else { ((rows / 8) as u32, 1, 1) }
+            } else {
+                ((rows / 64) as u32, (tokens / 64) as u32, 1)
             };
-            let small = |c: &Cmd, p: &Pipe, set: u64, push: [u32; 8], groups: u32| {
-                gpu.dispatch(c, p, set, &push, (groups, 1, 1));
-                ndisp.set(ndisp.get() + 1);
+            gpu.dispatch(c, if tokens == 1 { &k.mv } else { &k.mm }, set, &push, groups);
+            ndisp.set(ndisp.get() + 1);
+        };
+        let small = |c: &Cmd, p: &Pipe, set: u64, push: [u32; 8], groups: u32| {
+            gpu.dispatch(c, p, set, &push, (groups, 1, 1));
+            ndisp.set(ndisp.get() + 1);
+        };
+        let ew = |c: &Cmd, len: usize| small(c, &k.ew, s_ew, [len as u32, 0, 0, 0, 0, 0, 0, 0], len.div_ceil(256) as u32);
+        let quantize = |c: &Cmd, len: usize| small(c, &k.quant, s_quant, [(len / 32) as u32, 0, 0, 0, 0, 0, 0, 0], (len / 32).div_ceil(64) as u32);
+        let rms = |c: &Cmd, set: u64, len: usize, rows: usize| small(c, &k.rms, set, [len as u32, rows as u32, 0, 0, 0, 0, 0, 0], rows as u32);
+        let rms_rows = |c: &Cmd, set: u64, len: usize, rows: usize| small(c, &k.rows, set, [len as u32, rows as u32, 0, 0, 0, 0, 0, 0], rows.div_ceil(64) as u32);
+        let exp = |c: &Cmd, len: usize| small(c, &k.exp, s_exp, [0xc000_0000, len as u32, 0, 0, 0, 0, 0, 0], len.div_ceil(256) as u32);
+        // With causal attention about half the scores exist (positions up to the query's).
+        let nscores = if improved { n * 16 * (CTX + 64) / 2 } else { n * 16 * CTX };
+        let record = |c: &Cmd, bar: bool| {
+            let barrier = |c: &Cmd| if bar { gpu.barrier(c) };
+            let step = |cat: &str, c: &Cmd, f: &dyn Fn(&Cmd)| {
+                if on(cat) {
+                    f(c);
+                    barrier(c);
+                }
             };
-            let ew = |c: &Cmd, len: usize| small(c, &k.ew, s_ew, [len as u32, 0, 0, 0, 0, 0, 0, 0], len.div_ceil(256) as u32);
-            let quantize = |c: &Cmd, len: usize| small(c, &k.quant, s_quant, [(len / 32) as u32, 0, 0, 0, 0, 0, 0, 0], (len / 32).div_ceil(64) as u32);
-            let rms = |c: &Cmd, set: u64, len: usize, rows: usize| small(c, &k.rms, set, [len as u32, rows as u32, 0, 0, 0, 0, 0, 0], rows as u32);
-            let exp = |c: &Cmd, len: usize| small(c, &k.exp, s_exp, [0xc000_0000, len as u32, 0, 0, 0, 0, 0, 0], len.div_ceil(256) as u32);
-            let record = |c: &Cmd, bar: bool| {
-                let barrier = |c: &Cmd| if bar { gpu.barrier(c) };
-                gpu.begin(c);
-                gpu.stamp(c, 0, true);
-                for (li, l) in layers.iter().enumerate() {
-                    let ms = &mat_sets[li];
-                    rms(c, s_rms, 1024, n);
-                    barrier(c);
-                    quantize(c, n * 1024);
-                    barrier(c);
-                    for j in 0..3 {
+            gpu.begin(c);
+            gpu.stamp(c, 0, true);
+            for (li, l) in lw.iter().enumerate() {
+                let ms = &mat_sets[li];
+                // Matrix j of the plain list, or the stacked ones (qkv, o, gate+up, down).
+                let fm = |c: &Cmd, plain: &[usize]| {
+                    if improved {
+                        let j = match plain[0] { 0 => 0, 3 => 1, 4 => 2, _ => 3 };
                         mat(c, ms[j], l[j].0, l[j].1, n);
+                    } else {
+                        plain.iter().for_each(|&j| mat(c, ms[j], l[j].0, l[j].1, n));
                     }
-                    barrier(c);
-                    rms(c, s_rms, 128, n * 24); // q/k norms
-                    barrier(c);
-                    ew(c, n * 3072); // rope
-                    barrier(c);
-                    let att = [n as u32, 16, 8, 128, CTX as u32, 0, 0, 0];
-                    let (nn, ctx) = (n as u32, CTX as u32);
+                };
+                step("norm", c, &|c| rms(c, s_rms, 1024, n));
+                step("quant", c, &|c| quantize(c, n * 1024));
+                step("mat", c, &|c| fm(c, &[0, 1, 2]));
+                step("qknorm", c, &|c| if improved && exact { rms_rows(c, s_rows, 128, n * 24) } else { rms(c, s_rms, 128, n * 24) });
+                step("ew", c, &|c| ew(c, n * 3072)); // rope
+                let att = [n as u32, 16, 8, 128, CTX as u32, 0, 0, 0];
+                let (nn, ctx, causal) = (n as u32, CTX as u32, improved as u32);
+                step("att", c, &|c| {
                     if n == 1 {
                         small(c, &k.scores, s_scores, att, ((n * 16 * CTX) as u32).div_ceil(128));
                     } else {
                         // Q K^T for the 16 heads as tiled products (see attn).
-                        let push = [nn, ctx, 128, 0, 128, 16 * 128, 1, 2, 128, 1, 8 * 128, ctx, 16 * ctx, 1, 0, 0];
+                        let push = [nn, ctx, 128, 0, 128, 16 * 128, 1, 2, 128, 1, 8 * 128, ctx, 16 * ctx, 1, causal, 0];
                         gpu.dispatch(c, &k.gemm, s_gemm_s, &push, (nn / 64, ctx / 64, 16));
                         ndisp.set(ndisp.get() + 1);
                     }
-                    barrier(c);
-                    exp(c, n * 16 * CTX);
-                    barrier(c);
-                    rms(c, s_sm, CTX, n * 16); // softmax sums in order (stand-in)
-                    barrier(c);
+                });
+                step("exp", c, &|c| exp(c, nscores));
+                // Softmax sums in order (stand-in: an RMS norm of each query's scores).
+                step("smsum", c, &|c| if improved && exact { rms_rows(c, s_sm_rows, CTX, n * 16) } else { rms(c, s_sm, CTX, n * 16) });
+                step("att", c, &|c| {
                     if n == 1 {
                         small(c, &k.pv, s_pv, att, ((n * 16 * 128) as u32).div_ceil(128));
                     } else {
-                        let push = [nn, 128, ctx, 0, ctx, 16 * ctx, 1, 2, 128, 8 * 128, 1, 128, 16 * 128, 1, 0, 0];
+                        let push = [nn, 128, ctx, 0, ctx, 16 * ctx, 1, 2, 128, 8 * 128, 1, 128, 16 * 128, 1, 2 * causal, 0];
                         gpu.dispatch(c, &k.gemm, s_gemm_pv, &push, (nn / 64, 2, 16));
                         ndisp.set(ndisp.get() + 1);
                     }
-                    barrier(c);
-                    quantize(c, n * 2048);
-                    barrier(c);
-                    mat(c, ms[3], l[3].0, l[3].1, n);
-                    barrier(c);
-                    ew(c, n * 1024); // residual
-                    barrier(c);
-                    rms(c, s_rms, 1024, n);
-                    barrier(c);
-                    quantize(c, n * 1024);
-                    barrier(c);
-                    mat(c, ms[4], l[4].0, l[4].1, n);
-                    mat(c, ms[5], l[5].0, l[5].1, n);
-                    barrier(c);
-                    exp(c, n * 3072); // SiLU's exponentials
-                    barrier(c);
-                    ew(c, n * 3072); // times up
-                    barrier(c);
-                    quantize(c, n * 3072);
-                    barrier(c);
-                    mat(c, ms[6], l[6].0, l[6].1, n);
-                    barrier(c);
-                    ew(c, n * 1024); // residual
-                    barrier(c);
-                }
+                });
+                step("quant", c, &|c| quantize(c, n * 2048));
+                step("mat", c, &|c| fm(c, &[3]));
+                step("ew", c, &|c| ew(c, n * 1024)); // residual
+                step("norm", c, &|c| rms(c, s_rms, 1024, n));
+                step("quant", c, &|c| quantize(c, n * 1024));
+                step("mat", c, &|c| fm(c, &[4, 5]));
+                step("exp", c, &|c| exp(c, n * 3072)); // SiLU's exponentials
+                step("ew", c, &|c| ew(c, n * 3072)); // times up
+                step("quant", c, &|c| quantize(c, n * 3072));
+                step("mat", c, &|c| fm(c, &[6]));
+                step("ew", c, &|c| ew(c, n * 1024)); // residual
+            }
+            step("head", c, &|c| {
                 rms(c, s_rms, 1024, 1);
                 barrier(c);
                 quantize(c, 1024);
                 barrier(c);
                 mat(c, out_set, out.0, out.1, 1); // logits of the last token only
-                gpu.stamp(c, 1, false);
-                gpu.end(c);
-            };
-            for bar in [true, false] {
+            });
+            gpu.stamp(c, 1, false);
+            gpu.end(c);
+        };
+        for bar in [true, false] {
+            if !bar && (n > 1 || only.is_some()) {
+                continue; // without barriers: for the decode step only
+            }
             let c = gpu.cmd();
             ndisp.set(0);
             let t = Instant::now();
             record(&c, bar);
             let rec = us(t);
             let nd = ndisp.get();
-            let reps = if n == 1 { 30 } else { 5 };
+            let reps = if n == 1 { 30 } else { 7 };
             gpu.run(&c, false);
             gpu.run(&c, false);
             let mut wv = Vec::new();
@@ -1103,17 +1241,22 @@ fn skeleton(gpu: &Gpu, path: &str) {
             }
             let (wm, gm) = (median(&wv), median(&gv));
             println!(
-                "skeleton: {label}, {}{}: {nd} dispatches; GPU {:.2} ms, submit+wait {:.2} ms (p90 {:.2}), recording {:.2} ms => {:.0} tok/s by wall time, {:.0} by GPU time",
+                "skeleton: {label}, {}{}{}{}: {nd} dispatches; GPU {:.2} ms, submit+wait {:.2} ms (p90 {:.2}, min {:.2}), recording {:.2} ms => {:.0} tok/s by wall time, {:.0} by GPU time",
                 if exact { "A exact" } else { "B fast" },
+                if improved { ", causal attention + q/k norms a thread a row + stacked matrices" } else { "" },
                 if bar { "" } else { ", NO barriers (wrong results; the GPU work alone)" },
+                only.as_ref().map(|o| format!(", ONLY {o}")).unwrap_or_default(),
                 gm / 1e3,
                 wm / 1e3,
                 pct(&wv, 0.9) / 1e3,
+                pct(&wv, 0.0) / 1e3,
                 rec / 1e3,
                 n as f64 / (wm / 1e6),
                 n as f64 / (gm / 1e6)
             );
-            }
+        }
+        for b in [fx, fy, w, xq, xd, y, q, kc, sc] {
+            gpu.free(b);
         }
     }
 }

@@ -1,0 +1,4 @@
+/target/
+/spv/
+/Cargo.lock
+/shaderc/Cargo.lock

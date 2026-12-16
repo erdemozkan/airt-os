@@ -1,0 +1,15 @@
+# WGSL to SPIR-V for experiments/gpu-bench, run on the build machine (the
+# generated .spv files are not checked in). Outside the workspace on purpose (the empty [workspace] below); naga
+# at the version the workspace's Cargo.lock already has, built with
+# `cargo build --offline` (see ../build-shaders.sh).
+[package]
+name = "gpu-bench-shaderc"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+naga = { version = "=24.0.0", features = ["wgsl-in", "spv-out"] }
+
+[workspace]

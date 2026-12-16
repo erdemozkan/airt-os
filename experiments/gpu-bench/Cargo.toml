@@ -1,0 +1,20 @@
+# GPU phase 1 measurements: Vulkan compute benchmarks and exactness checks
+# against the CPU engine, run in the libkrun guest (Venus) and on the host
+# (MoltenVK). An experiment, outside the workspace on purpose (its own empty
+# [workspace] below): not part of any image. Its one dependency is the
+# engine, by path, unchanged. Shaders: shaders/*.wgsl, compiled to spv/ by
+# build-shaders.sh (run it first; spv/ is not checked in).
+[package]
+name = "gpu-bench"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+airt-engine = { path = "../../crates/airt-engine" }
+
+[profile.release]
+opt-level = 3
+
+[workspace]

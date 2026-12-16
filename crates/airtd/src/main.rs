@@ -778,6 +778,7 @@ impl RuntimeState {
             let sim_prefill = llm.sim_seconds;
             let prefill_profile = llm.take_profile();
             let generating = Instant::now();
+            let drafted_before = llm.draft_stats;
             let stops: Vec<&str> = stop.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
             let (out, reply, stop) = llm.generate(kv, chain, max_tokens as usize, &mut sampler, &stops, matcher.as_mut(), &mut |piece| {
                 emit(&Response::Token { text: piece.to_string() })
@@ -791,6 +792,8 @@ impl RuntimeState {
                 );
                 eprintln!("airtd profile prompt: {}", prefill_profile.unwrap_or_default());
                 eprintln!("airtd profile generate: {generate_profile}");
+                let d = llm.draft_stats;
+                eprintln!("airtd profile drafting: {} passes, {} of {} drafted tokens kept", d.0 - drafted_before.0, d.2 - drafted_before.2, d.1 - drafted_before.1);
                 // Where the chain's blocks are: RAM slots, and for layer 0 how many block
                 // boundaries continue at the next address (a contiguous run) and how many jump.
                 let slots: Vec<Option<usize>> = chain.blocks.iter().map(|&b| kv.ram_slot_of(b)).collect();
@@ -2185,6 +2188,8 @@ mod tests {
     #[test]
     fn sim_counts_the_passes_that_ran() {
         let Some(mut s) = with_model("sim") else { return };
+        // One token per pass (drafted passes: `drafting_leaves_the_sampler_and_the_device_time_as_one_at_a_time`).
+        s.llm.as_mut().unwrap().draft_max = 0;
         assert!(matches!(s.handle(me(), Request::Device { name: Some("pi5".into()) }, &mut |_| true), Response::Device { current: Some(_), .. }));
         let (prompt, generated, stop, sim) = match chat(&mut s, "What is the capital of France?", 4) {
             Response::ChatDone { prompt_tokens, generated_tokens, stop, sim, .. } => (prompt_tokens, generated_tokens, stop, sim.expect("sim with a device")),
@@ -2215,5 +2220,189 @@ mod tests {
             .sum();
         assert!((sim.prefill_ms - prefill * 1e3).abs() < 1e-9 * prefill * 1e3, "{} vs {}", sim.prefill_ms, prefill * 1e3);
         assert!((sim.generate_ms - generate * 1e3).abs() < 1e-9 * generate * 1e3, "{} vs {}", sim.generate_ms, generate * 1e3);
+    }
+
+    const TYPO_PARAGRAPH: &str = "The old lighthouse stood on the edge of the clif, its white paint peeling after decades of salt and wind. \
+Every evening the keeper climbed the one hundred and twelve steps to light the lamp, and every morning he climed them again to put it out. \
+He kept a log of the ships that passed, the weather, and the birds that nested in the rocks below. Most days nothing happend at all, \
+and he liked it that way.";
+
+    const RUST_FUNCTION: &str = "fn total(items: &[Item]) -> u64 {\n    let mut sum = 0;\n    for item in items {\n        if item.count > 0 {\n            sum += item.price * item.count;\n        }\n    }\n    sum\n}";
+
+    /// What a turn did, for comparing drafting on and off.
+    #[derive(Debug, PartialEq)]
+    struct Turned {
+        text: String,
+        stop: String,
+        prompt: usize,
+        generated: usize,
+        reused: usize,
+        /// The streamed pieces, joined.
+        pieces: String,
+        /// The session's tokens and their cache bytes after the turn (empty for `chat_messages`).
+        tokens: Vec<u32>,
+        cache: Vec<u8>,
+        /// Blocks in the pool, the pool's kept blocks, and the blocks it evicted so far.
+        blocks: usize,
+        kept: usize,
+        evicted: usize,
+    }
+
+    /// `reqs` one after another on a fresh daemon with `file` loaded, drafting at most `draft`
+    /// tokens; a client that stops reading after `leave_after` pieces when given. Also returns
+    /// the drafted tokens kept.
+    fn drafted_turns(file: &str, draft: usize, reqs: &[Request], leave_after: Option<usize>) -> Option<(Vec<Turned>, usize)> {
+        let mut s = with_model_file(&format!("draft{draft}"), file)?;
+        s.llm.as_mut().unwrap().draft_max = draft;
+        let mut turns = Vec::new();
+        for req in reqs {
+            let mut pieces = String::new();
+            let resp = s.handle(me(), req.clone(), &mut |r| {
+                if let Response::Token { text } = r {
+                    pieces.push_str(text);
+                }
+                leave_after.is_none_or(|n| pieces.len() < n)
+            });
+            let Response::ChatDone { session_id, text, stop, prompt_tokens, generated_tokens, reused_tokens, .. } = resp else { panic!("{resp:?}") };
+            let (tokens, cache) = match s.sessions.get(&session_id) {
+                Some(sess) => (sess.chain.tokens.clone(), s.llm.as_ref().unwrap().cache_bytes(&mut s.kv, &sess.chain)),
+                None => (Vec::new(), Vec::new()),
+            };
+            assert_consistent(&s);
+            let kept = kept_blocks(&mut s);
+            turns.push(Turned { text, stop, prompt: prompt_tokens, generated: generated_tokens, reused: reused_tokens, pieces, tokens, cache, blocks: total_blocks(&s), kept, evicted: s.kv.stats().ssd_evictions as usize });
+        }
+        Some((turns, s.llm.as_ref().unwrap().draft_stats.2))
+    }
+
+    /// The same turns with drafting off and on: everything equal. Returns the drafted tokens kept.
+    fn same_with_drafting(file: &str, reqs: &[Request], leave_after: Option<usize>) -> usize {
+        same_turns(file, reqs, leave_after).map_or(0, |(_, kept)| kept)
+    }
+
+    fn same_turns(file: &str, reqs: &[Request], leave_after: Option<usize>) -> Option<(Vec<Turned>, usize)> {
+        let (off, none) = drafted_turns(file, 0, reqs, leave_after)?;
+        assert_eq!(none, 0);
+        let (on, kept) = drafted_turns(file, llm::DRAFT_TOKENS, reqs, leave_after).unwrap();
+        for (i, (a, b)) in off.iter().zip(&on).enumerate() {
+            assert_eq!(a.text, b.text, "{file} turn {i}: text");
+            assert_eq!((&a.stop, a.prompt, a.generated, a.reused, &a.pieces, &a.tokens), (&b.stop, b.prompt, b.generated, b.reused, &b.pieces, &b.tokens), "{file} turn {i}");
+            assert!(a.cache == b.cache, "{file} turn {i}: cache bytes differ");
+            assert_eq!((a.blocks, a.kept, a.evicted), (b.blocks, b.kept, b.evicted), "{file} turn {i}: blocks");
+            if leave_after.is_none() && a.stop != "cancelled" {
+                assert_eq!(a.pieces, a.text, "{file} turn {i}: pieces");
+            }
+        }
+        eprintln!("{file}: {kept} drafted tokens kept; {:?}", on.iter().map(|t| (t.generated, t.stop.as_str())).collect::<Vec<_>>());
+        Some((on, kept))
+    }
+
+    fn copy_prompt() -> String {
+        format!("Rewrite this paragraph with the typos fixed, and nothing else:\n\n{TYPO_PARAGRAPH}")
+    }
+
+    fn code_prompt() -> String {
+        format!("Rename the variable `sum` to `total_price` in this Rust function and return the whole function:\n\n```rust\n{RUST_FUNCTION}\n```")
+    }
+
+    #[test]
+    fn drafting_gives_the_same_replies_as_one_token_at_a_time() {
+        let mut kept = 0;
+        for file in ["SmolLM2-135M-Instruct-Q8_0.gguf", "Qwen3-0.6B-Q8_0.gguf"] {
+            let reqs = [
+                chat_req(None, &copy_prompt(), 120),
+                // A later turn of the same session, copying from the first.
+                chat_req(Some(1), &format!("Now repeat the first sentence of this:\n\n{TYPO_PARAGRAPH}"), 60),
+                chat_req(None, &code_prompt(), 100),
+                chat_req(None, "Write a short story about a lighthouse keeper.", 60),
+                chat_req(None, "What is the capital of France?", 40),
+                // Cut by max_tokens inside drafted runs.
+                chat_req(None, &copy_prompt(), 7),
+                chat_req(None, &copy_prompt(), 23),
+                // Stop strings that a drafted run reaches.
+                chat_with!(None, &copy_prompt(), 120; stop: vec!["keeper".into()]),
+                chat_with!(None, &copy_prompt(), 120; stop: vec!["steps to".into(), "zzz".into()]),
+                // Seeded sampling with penalties.
+                chat_with!(None, &copy_prompt(), 80; temperature: 0.7, seed: 11, top_k: 40, top_p: 0.95, repeat_penalty: 1.05),
+                chat_with!(None, &code_prompt(), 80; temperature: 1.0, seed: 3, min_p: 0.05, repeat_penalty: 1.2),
+                // A grammar: drafting is off, the reply the same.
+                chat_with!(None, "Give me a JSON object with a name and an age.", 40; json_schema: Some(r#"{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"}},"required":["name","age"]}"#.into())),
+            ];
+            kept += same_with_drafting(file, &reqs, None);
+            // A client that leaves part way, inside a drafted run.
+            for n in [1, 40, 150] {
+                same_with_drafting(file, &[chat_req(None, &copy_prompt(), 120)], Some(n));
+            }
+        }
+        if models().join("SmolLM2-135M-Instruct-Q8_0.gguf").exists() {
+            assert!(kept > 50, "only {kept} drafted tokens kept: the drafted path was hardly tried");
+        }
+    }
+
+    #[test]
+    fn drafting_with_the_pool_full_is_the_same() {
+        // Five sessions of about 16 blocks each in a pool of 64: the later ones find no free
+        // slot and evict earlier sessions' blocks (drafting then takes no extra block).
+        let reqs: Vec<Request> = (0..5).map(|i| chat_req(None, &format!("{i}. {}", copy_prompt()), 120)).collect();
+        let Some((turns, kept)) = same_turns("SmolLM2-135M-Instruct-Q8_0.gguf", &reqs, None) else { return };
+        assert!(turns[4].evicted > 0 && kept > 0, "{} evicted, {kept} kept", turns[4].evicted);
+    }
+
+    #[test]
+    fn a_drafted_reply_is_reused_by_the_next_turn() {
+        let file = "SmolLM2-135M-Instruct-Q8_0.gguf";
+        let first = copy_prompt();
+        let ask = |m: &[(&str, &str)], max| messages_req(m, max);
+        let Some((one, _)) = drafted_turns(file, llm::DRAFT_TOKENS, &[ask(&[("user", &first)], 100)], None) else { return };
+        let reply = one[0].text.clone();
+        let reqs = [ask(&[("user", &first)], 100), ask(&[("user", &first), ("assistant", &reply), ("user", "Thanks. Now the last sentence only.")], 30)];
+        let (turns, kept) = drafted_turns(file, llm::DRAFT_TOKENS, &reqs, None).unwrap();
+        assert!(kept > 0);
+        // The second request reuses the first exchange's full blocks: the prompt's and the
+        // drafted reply's (all but the last, whose reply tokens may be written differently).
+        let (p1, g1) = (turns[0].prompt, turns[0].generated);
+        assert_eq!(g1, one[0].generated);
+        assert!(turns[1].reused >= ((p1 + g1) / TOKENS_PER_BLOCK - 1) * TOKENS_PER_BLOCK && turns[1].reused > p1, "{} reused after {p1} + {g1}", turns[1].reused);
+        same_with_drafting(file, &reqs, None);
+    }
+
+    #[test]
+    fn drafting_leaves_the_sampler_and_the_device_time_as_one_at_a_time() {
+        let Some(mut s) = with_model("draft-sampler") else { return };
+        s.sim = None;
+        let mut dev = device::preset("pi5").unwrap();
+        dev.kv_row_pad = s.kv.row_shape().1;
+        let llm = s.llm.as_mut().unwrap();
+        llm.sim = Some(Sim { dev: dev.clone(), threads: 4 });
+        let prompt = llm.encode_chat(&Chain::default(), None, &copy_prompt());
+        let flat = vec![0.0f32; 64];
+        let mut results = Vec::new();
+        for draft in [0, llm::DRAFT_TOKENS] {
+            llm.draft_max = draft;
+            let kv = &mut s.kv;
+            let mut chain = Chain::default();
+            Llm::pin(kv, &chain).unwrap();
+            llm.plan(kv, &chain, prompt.len() + 100);
+            llm.extend(kv, &mut chain, &prompt, true).unwrap();
+            let mut sampler = Sampler::with(Sampling { temperature: 0.8, top_k: 50, repeat_penalty: 1.05, frequency_penalty: 0.02, presence_penalty: 0.01, seed: 5, ..Sampling::default() });
+            llm.passes.clear();
+            let sim0 = llm.sim_seconds;
+            let (out, text, stop) = llm.generate(kv, &mut chain, 100, &mut sampler, &[], None, &mut |_| true).unwrap();
+            let sim = llm.sim_seconds - sim0;
+            // The device's time is that of the passes that ran, batched ones included.
+            let expect: f64 = llm.passes.iter().map(|&(pos, n, want)| device::pass_seconds(&llm.model, &dev, 4, pos, n, want)).sum();
+            assert!((sim - expect).abs() <= 1e-9 * expect, "{sim} vs {expect}");
+            let batched = llm.passes.iter().filter(|p| p.1 > 1).count();
+            assert_eq!(batched > 0, draft > 0, "{:?}", llm.passes);
+            // The sampler's generator is where it would be: its next draws are the same.
+            let draws: Vec<u32> = (0..16).map(|_| sampler.pick(&flat, &[], None)).collect();
+            let cache = llm.cache_bytes(kv, &chain);
+            Llm::unpin(kv, &chain);
+            for &b in &chain.blocks {
+                kv.release_block(b);
+            }
+            results.push((out, text, stop, draws, chain.tokens, cache));
+        }
+        assert!(results[0] == results[1], "drafting changed the reply or the sampler");
     }
 }

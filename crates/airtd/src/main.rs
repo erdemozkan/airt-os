@@ -197,9 +197,15 @@ struct RuntimeState {
     active_jobs: usize,
     /// Times a job found RAM short while others held it, and waited (`RuntimeState::round`).
     ram_waits: u64,
-    /// Tests: the scheduler's next turn panics outside any request's work.
+    /// Tests: the scheduler's next turn panics outside any request's work. Shared, so a test
+    /// sets it without the state's lock, which it could wait long for while passes run back
+    /// to back (the scheduler takes it again at once).
     #[cfg(test)]
-    fail_turn: bool,
+    fail_turn: Arc<AtomicBool>,
+    /// Tests: called after each job's pass in the scheduler's turn, with the state locked, so
+    /// a test can act at a known point between passes.
+    #[cfg(test)]
+    on_pass: Option<Box<dyn FnMut() + Send>>,
     #[cfg(feature = "gpu")]
     gpu: Option<WgpuEngine>,
 }
@@ -1245,6 +1251,10 @@ impl RuntimeState {
                 job.need = None;
                 job.passes += 1;
                 job.shared_passes += usize::from(shared);
+                #[cfg(test)]
+                if let Some(f) = self.on_pass.as_mut() {
+                    f();
+                }
                 if let Err(e) = ran.clone().and_then(|()| self.after_pass(job)) {
                     job.done = Some(self.finish(job, Err(e)));
                     batch.epoch += 1;
@@ -1303,7 +1313,7 @@ impl RuntimeState {
     /// no job runs, and no new job starts before it.
     fn admit(&mut self, waiting: &mut VecDeque<Incoming>, batch: &mut Batch<'static>, max_jobs: usize) {
         #[cfg(test)]
-        if std::mem::take(&mut self.fail_turn) {
+        if self.fail_turn.swap(false, Ordering::SeqCst) {
             panic!("a test's failed scheduler turn");
         }
         let mut busy: HashSet<SessionId> = batch.jobs.iter().filter_map(|j| j.session).collect();
@@ -2040,7 +2050,9 @@ fn main() {
         active_jobs: 0,
         ram_waits: 0,
         #[cfg(test)]
-        fail_turn: false,
+        fail_turn: Arc::default(),
+        #[cfg(test)]
+        on_pass: None,
         #[cfg(feature = "gpu")]
         gpu,
     };
@@ -2116,7 +2128,10 @@ mod tests {
 
     /// A daemon's state with nothing loaded, its cache files in a directory of its own.
     fn state(tag: &str) -> RuntimeState {
-        let dir = std::env::temp_dir().join(format!("airtd-test-{tag}-{}", std::process::id()));
+        // Numbered, as tests running at once may use the same tag (`drafted_turns`): two pools
+        // opening one swap path race (each removes the file the other just made).
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("airtd-test-{tag}-{}-{}", std::process::id(), MADE.fetch_add(1, Ordering::SeqCst)));
         private_dir(&dir);
         let swap_path = dir.join("kv.swap");
         RuntimeState {
@@ -2138,7 +2153,8 @@ mod tests {
             client_gone: None,
             active_jobs: 0,
             ram_waits: 0,
-            fail_turn: false,
+            fail_turn: Arc::default(),
+            on_pass: None,
             #[cfg(feature = "gpu")]
             gpu: None,
         }
@@ -2543,7 +2559,8 @@ mod tests {
 
     fn ask(path: &Path, req: &Request) -> Response {
         let mut c = UnixStream::connect(path).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        // Only against a hang: a long prompt can take minutes on a busy machine.
+        c.set_read_timeout(Some(Duration::from_secs(600))).unwrap();
         write_message(&mut c, req).unwrap();
         let mut r = BufReader::new(c);
         loop {
@@ -2638,18 +2655,24 @@ mod tests {
         write_message(&mut one, &Request::Ping).unwrap();
         assert!(matches!(airt_protocol::read_message(&mut BufReader::new(one)).unwrap(), Response::Pong { .. }));
         let fifth = UnixStream::connect(&path).unwrap();
+        // A fifth one served would wait for a request: a limit, not a hang. (macOS refuses the
+        // option on a socket the daemon has already closed: then the answer is there to read.)
+        let _ = fifth.set_read_timeout(Some(Duration::from_secs(60)));
         assert!(error_of(airt_protocol::read_message(&mut BufReader::new(fifth)).unwrap()).contains("too many connections"));
         drop(held);
-        // Room again once they close.
-        let mut ok = false;
-        for _ in 0..100 {
-            if let Response::Pong { .. } = ask(&path, &Request::Ping) {
-                ok = true;
-                break;
-            }
+        // Room again once they close (their threads see them go). A connection still turned
+        // away may be closed before its ping is written or read: that is a "not yet", not a
+        // failure. The time limit only guards against a hang.
+        let pong = || {
+            let Ok(mut c) = UnixStream::connect(&path) else { return false };
+            let _ = c.set_read_timeout(Some(Duration::from_secs(60)));
+            write_message(&mut c, &Request::Ping).is_ok() && matches!(airt_protocol::read_message(&mut BufReader::new(c)), Ok(Response::Pong { .. }))
+        };
+        let t = Instant::now();
+        while !pong() {
+            assert!(t.elapsed() < Duration::from_secs(120), "no room after the connections closed");
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(ok);
     }
 
     fn messages_req(messages: &[(&str, &str)], max_tokens: u32) -> Request {
@@ -2883,33 +2906,40 @@ mod tests {
         s.ram_blocks = 512;
         assert!(matches!(s.load_model(path.to_str().unwrap(), "smollm2"), Response::ModelLoaded { .. }));
         let (sock, state) = serving(s, "leave");
-        // How long the whole prompt takes for a client that stays.
-        let t = Instant::now();
+        // The passes the whole prompt takes for a client that stays.
+        let passes = Arc::new(AtomicUsize::new(0));
+        let p = Arc::clone(&passes);
+        lock(&state).on_pass = Some(Box::new(move || {
+            p.fetch_add(1, Ordering::SeqCst);
+        }));
         assert!(matches!(ask(&sock, &long_messages("Gamma", 1800)), Response::ChatDone { .. }));
-        let whole = t.elapsed();
-        // Another prompt as long (sharing no block with the first), its client gone once it runs.
-        let mut c = UnixStream::connect(&sock).unwrap();
-        write_message(&mut c, &long_messages("Delta", 1800)).unwrap();
+        let whole = passes.load(Ordering::SeqCst);
+        assert!(whole >= 10, "{whole} passes: the prompt is too short to show a stop");
+        // Another prompt as long (sharing no block with the first), its client gone after its
+        // first pass. It leaves inside the scheduler's turn, before the next pass is planned
+        // (counted, not timed: a busy machine changes the time a pass takes, not their number).
+        let c = Arc::new(Mutex::new(Some(UnixStream::connect(&sock).unwrap())));
+        let passes = Arc::new(AtomicUsize::new(0));
+        let (p, client) = (Arc::clone(&passes), Arc::clone(&c));
+        lock(&state).on_pass = Some(Box::new(move || {
+            p.fetch_add(1, Ordering::SeqCst);
+            drop(client.lock().unwrap().take());
+        }));
+        write_message(c.lock().unwrap().as_mut().unwrap(), &long_messages("Delta", 1800)).unwrap();
+        // The client leaves, and the daemon is free again (its session gone). The time limits
+        // only guard against a hang.
         let t = Instant::now();
-        while !busy(&state) {
-            assert!(t.elapsed() < Duration::from_secs(60));
+        while c.lock().unwrap().is_some() {
+            assert!(t.elapsed() < Duration::from_secs(600), "the prompt ran no pass");
             std::thread::sleep(Duration::from_millis(1));
         }
-        drop(c);
-        let left = Instant::now();
-        // The daemon is free again well before the whole prompt's time (its session gone).
         while !matches!(ask(&sock, &Request::Stats), Response::Stats(st) if st.active_sessions == 0) {
-            assert!(left.elapsed() < whole, "the prompt ran on after its client left");
+            assert!(t.elapsed() < Duration::from_secs(600), "the prompt ran on after its client left");
             std::thread::sleep(Duration::from_millis(1));
         }
-        let freed = left.elapsed();
-        eprintln!("whole prompt {whole:?}; freed {freed:?} after the client left");
-        assert!(freed < whole / 2, "freed after {freed:?}, the whole prompt takes {whole:?}");
-    }
-
-    /// Whether a request holds the state's lock.
-    fn busy(state: &Mutex<RuntimeState>) -> bool {
-        state.try_lock().is_err()
+        let ran = passes.load(Ordering::SeqCst);
+        eprintln!("whole prompt {whole} passes; {ran} with its client leaving after the first");
+        assert_eq!(ran, 1, "the prompt ran on after its client left ({ran} of {whole} passes)");
     }
 
     #[test]
@@ -3430,7 +3460,7 @@ and he liked it that way.";
         write_message(&mut stuck, &chat_with!(None, "Write a very long story about the sea, with many chapters.", 3000; temperature: 1.0, seed: 7)).unwrap();
         let started = Instant::now();
         while lock(&state).sessions.is_empty() {
-            assert!(started.elapsed() < Duration::from_secs(120));
+            assert!(started.elapsed() < Duration::from_secs(600));
             std::thread::sleep(Duration::from_millis(5));
         }
         // Another client streams while the stuck one fills its queue, waits out its grace
@@ -3442,8 +3472,9 @@ and he liked it that way.";
         let mut stuck_ended = None;
         while started.elapsed() < Duration::from_secs(6) || stuck_ended.is_none() {
             // Slow on a busy machine: the stuck chat makes about 500 tokens before its queue
-            // and socket are full.
-            assert!(started.elapsed() < Duration::from_secs(300), "the stuck chat was not cancelled");
+            // and socket are full, at a pass each. The limit only guards against a hang: that
+            // it was cancelled is shown by its tokens, below.
+            assert!(started.elapsed() < Duration::from_secs(1800), "the stuck chat was not cancelled");
             write_message(&mut c, &chat_req(None, "Count from one to twenty.", 40)).unwrap();
             let mut last = Instant::now();
             loop {
@@ -3460,7 +3491,9 @@ and he liked it that way.";
                 stuck_ended = Some(started.elapsed());
             }
         }
-        eprintln!("the stuck chat ended by {stuck_ended:?}; the longest wait between the other's frames: {worst:?}");
+        let made = lock(&state).sessions.values().map(|s| s.chain.tokens.len()).max().unwrap();
+        eprintln!("the stuck chat ended by {stuck_ended:?} at {made} tokens; the longest wait between the other's frames: {worst:?}");
+        assert!(made < 2000, "{made} tokens: not cancelled");
         // The gap is only shown: on a busy machine a pass can take as long as the grace. That
         // the scheduler never waits for a client is `queue_frame`'s test below.
         drop(stuck);
@@ -3523,17 +3556,22 @@ and he liked it that way.";
     fn a_scheduler_that_panics_answers_its_requests_and_goes_on() {
         let Some(s) = daemon("sched-panic", SMOL, 256, llm::DRAFT_TOKENS) else { return };
         let (sock, state) = serving_with(s, "sched-panic", 8, 16);
-        // A long chat running, then a turn that fails.
+        // A long chat running (a pass of it ran), then a turn that fails. Both are seen and
+        // set without the state's lock: while the chat runs, the scheduler holds it but for
+        // moments, and a test waiting for it may get it only once the chat is over.
+        let (fail, ran) = (Arc::clone(&lock(&state).fail_turn), Arc::new(AtomicBool::new(false)));
+        let r = Arc::clone(&ran);
+        lock(&state).on_pass = Some(Box::new(move || r.store(true, Ordering::SeqCst)));
         let running = {
             let sock = sock.clone();
             std::thread::spawn(move || on_socket(&sock, &[chat_req(None, "Write a very long story about the sea.", 2000)], None))
         };
         let t = Instant::now();
-        while lock(&state).active_jobs == 0 {
-            assert!(t.elapsed() < Duration::from_secs(60));
+        while !ran.load(Ordering::SeqCst) {
+            assert!(t.elapsed() < Duration::from_secs(600), "the chat ran no pass");
             std::thread::sleep(Duration::from_millis(5));
         }
-        lock(&state).fail_turn = true;
+        fail.store(true, Ordering::SeqCst);
         let got = running.join().unwrap();
         assert_eq!(got.len(), 1);
         assert!(got[0].reply.contains("internal error"), "{:?}", got[0].reply);

@@ -583,7 +583,8 @@ mod tests {
 
     #[test]
     fn q8_block_dot_matches_plain_sum() {
-        let q: Vec<u8> = (0..32).map(|i| (i as i8 * 7 - 100) as u8).collect();
+        // Wrapping, as a release build computes it: the bytes cover the whole i8 range.
+        let q: Vec<u8> = (0..32).map(|i| (i as i8).wrapping_mul(7).wrapping_sub(100) as u8).collect();
         let x: Vec<f32> = (0..32).map(|i| (i as f32 - 15.5) * 0.25).collect();
         let want: f32 = q.iter().zip(&x).map(|(&a, &b)| (a as i8) as f32 * b).sum();
         assert!((dot_q8_block(&q, &x) - want).abs() < 1e-2);

@@ -10,8 +10,10 @@
 //! `--draft=N` drafts up to N tokens from the context per step and checks them
 //! in one batched pass (the text is the same as without).
 //! `--threads=N` sets the engine's threads (default `AIRT_THREADS`, or every
-//! CPU). `--profile` times each phase of the forward pass and prints where the
-//! time went, for the prompt and for generation apart. `--warm` runs one pass of
+//! CPU), `--write-threads=N` those of passes of one token (default the same
+//! as `--threads`, or without either the performance cores). `--profile` times
+//! each phase of the forward pass and prints where the time went, for the
+//! prompt and for generation apart. `--warm` runs one pass of
 //! the whole prompt before the timed one, on a cache of its own, so the timed
 //! prompt does not include the first touch of the mapped weights (page faults).
 //! `--window=N` (with `--profile`): every N generated tokens, one line
@@ -388,14 +390,20 @@ fn main() {
         return;
     }
 
-    let mut engine = match flag("--threads=") {
-        Some(n) => Engine::with_threads(&model, n.parse().unwrap_or_else(|_| {
-            eprintln!("--threads takes a number");
-            std::process::exit(2)
-        })),
-        None => Engine::new(&model),
+    let number = |name: &str| {
+        flag(name).map(|n| {
+            n.parse::<usize>().unwrap_or_else(|_| {
+                eprintln!("{name} takes a number");
+                std::process::exit(2)
+            })
+        })
     };
-    eprintln!("threads: {}", engine.threads());
+    let mut engine = match (number("--threads="), number("--write-threads=")) {
+        (Some(n), w) => Engine::with_thread_counts(&model, n, w.unwrap_or(n)),
+        (None, Some(w)) => Engine::with_thread_counts(&model, airt_engine::pool::Pool::default_threads(), w),
+        (None, None) => Engine::new(&model),
+    };
+    eprintln!("threads: {} ({} for writing)", engine.threads(), engine.write_threads());
     let kv_layout = flag("--kv-layout=").unwrap_or("layer").to_string();
     let mut kv = new_store(&model, &kv_layout, &flags);
     if kv_layout != "layer" {

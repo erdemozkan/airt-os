@@ -163,6 +163,11 @@ fn rmsnorm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
     }
 }
 
+/// The most tokens in a pass that runs on `Engine::write_threads` (one sequence
+/// writing); a larger pass (a prompt, several sequences, drafted tokens) uses
+/// every thread.
+pub const WRITE_INPUTS: usize = 1;
+
 /// Scratch space and tables for running one model. Holds no conversation state.
 pub struct Engine {
     // Per-token buffers, `n` tokens of each in a batch.
@@ -190,6 +195,9 @@ pub struct Engine {
     qx: Vec<Q8Vec>,
     /// Threads for the matrix-vector products, the attention and (in a batch) the per-token steps.
     pool: Pool,
+    /// Threads for a pass of at most `WRITE_INPUTS` tokens (writing); larger
+    /// passes use all of the pool's.
+    write_threads: usize,
     /// Some: every forward pass adds its time per phase here.
     pub profile: Option<PhaseTimes>,
     /// Each step's first token among a pass's tokens, and the tokens whose scores are wanted.
@@ -209,12 +217,21 @@ pub enum Logits {
 }
 
 impl Engine {
-    /// An engine on `Pool::default_threads()` threads (`AIRT_THREADS`, or every CPU).
+    /// An engine on `Pool::default_threads()` threads (`AIRT_THREADS`, or every
+    /// CPU), of which passes of one token use `Pool::default_write_threads()`
+    /// (the performance cores, unless `AIRT_THREADS` is set).
     pub fn new(model: &Model) -> Self {
-        Self::with_threads(model, Pool::default_threads())
+        Self::with_thread_counts(model, Pool::default_threads(), Pool::default_write_threads())
     }
 
+    /// An engine on `threads` threads for every pass.
     pub fn with_threads(model: &Model, threads: usize) -> Self {
+        Self::with_thread_counts(model, threads, threads)
+    }
+
+    /// An engine on `threads` threads, of which passes of at most
+    /// `WRITE_INPUTS` tokens (writing) use the first `write_threads`.
+    pub fn with_thread_counts(model: &Model, threads: usize, write_threads: usize) -> Self {
         let c = &model.cfg;
         let half = c.head_dim / 2;
         let inv_freq = (0..half)
@@ -237,6 +254,7 @@ impl Engine {
             logits_all: Vec::new(),
             qx: Vec::new(),
             pool: Pool::new(threads),
+            write_threads: write_threads.clamp(1, threads.max(1)),
             profile: None,
             starts: Vec::new(),
             rows: Vec::new(),
@@ -249,9 +267,14 @@ impl Engine {
         [("outputs", self.att_out.as_ptr() as usize), ("scores", self.scores.as_ptr() as usize)]
     }
 
-    /// Threads the matrix-vector products run on.
+    /// Threads the matrix-vector products run on (in a pass of more than `WRITE_INPUTS` tokens).
     pub fn threads(&self) -> usize {
-        self.pool.threads()
+        self.pool.max_threads()
+    }
+
+    /// Threads a pass of at most `WRITE_INPUTS` tokens runs on.
+    pub fn write_threads(&self) -> usize {
+        self.write_threads
     }
 
 
@@ -327,6 +350,7 @@ impl Engine {
         if n == 0 {
             return Ok(());
         }
+        self.pool.set_threads(if n <= WRITE_INPUTS { self.write_threads } else { self.pool.max_threads() });
         let (hd, kvd, qd, e) = (c.head_dim, c.kv_dim(), c.n_head * c.head_dim, c.n_embd);
         let scale = 1.0 / (hd as f32).sqrt();
         for (buf, len) in [(&mut self.x, e), (&mut self.h, e), (&mut self.q, qd), (&mut self.kv, 2 * kvd), (&mut self.att_out, qd), (&mut self.proj, e), (&mut self.gate, c.n_ff), (&mut self.up, c.n_ff)] {
